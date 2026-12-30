@@ -4,7 +4,19 @@ dist/
 coverage/
 .DS_Store
 *.log
+
+# Environment files & secrets (never commit real credentials)
+.env
+.env.local
+.env.production
+.env.development
+.env.staging
+.env*.local
 .env*
 !.env.example
-.data/
+render.env
+*.pem
+*.key
+secrets.*
 
+.data/

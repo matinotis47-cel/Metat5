@@ -2,28 +2,47 @@ services:
   - type: web
     name: metat5-terminal
     runtime: node
-    plan: starter
+    plan: free
     buildCommand: npm install && npm run build
     startCommand: npm start
     healthCheckPath: /api/health
     autoDeploy: true
     envVars:
+      # Core runtime & canonical domain
       - key: NODE_ENV
         value: production
+      - key: METAT5_URL
+        value: https://metat5.onrender.com
+
+      # Neon PostgreSQL (pooled app URL + direct migration URL)
       - key: DATABASE_URL
         sync: false
       - key: DIRECT_URL
         sync: false
+
+      # Independent METAT5 security secrets
       - key: AUTH_SECRET
         sync: false
       - key: ENCRYPTION_KEY
         sync: false
-      - key: APP_URL
+      - key: CRON_SECRET
         sync: false
-      - key: METAT5_URL
-        value: https://metat5.onrender.com
+
+      # Optional platform admin bootstrap
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+
+      # Official Deriv public market data ONLY (prices & charts)
       - key: DERIV_WS_URL
         value: wss://api.derivws.com/trading/v1/options/ws/public
+      - key: ALLOW_LEGACY_DERIV_WS
+        value: "false"
+      - key: TWELVEDATA_API_KEY
+        sync: false
+
+      # Canonical TRADE DERIV SSO (shared secret must match TRADE DERIV)
       - key: STRICT_SSO_VALIDATION
         value: "true"
       - key: AUTO_GRANT_DEMO_CAPITAL
@@ -36,53 +55,27 @@ services:
         sync: false
       - key: METAT5_SSO_TICKET_TTL_SEC
         value: "120"
+
+      # TRADE DERIV server-to-server broker API (HMAC-SHA256)
       - key: TRADE_DERIV_API_BASE_URL
         value: https://app.dqianalyser.site
-      - key: ENABLE_BACKGROUND_STRATEGY_ENGINE
-        value: "false"
-      - key: FORCE_ALWAYS_ON_MARKET_DATA
-        value: "false"
-      - key: TRADE_DERIV_AUTH_LOGIN_PATH
+      - key: TRADE_DERIV_S2S_SECRET
         sync: false
-      - key: TRADE_DERIV_EVENTS_PATH
-        sync: false
-      - key: TRADE_DERIV_ORDER_CANCEL_PATH
-        sync: false
+      - key: TRADE_DERIV_S2S_KEY_ID
+        value: metat5-primary
       - key: TRADE_DERIV_EXECUTION_MODE
         value: broker_authoritative
       - key: TRADE_DERIV_REJECT_STALE_QUOTES
         value: "true"
-      - key: TRADE_DERIV_S2S_SECRET
+
+      # Unresolved contract paths (leave unset until confirmed by TRADE DERIV)
+      - key: TRADE_DERIV_AUTH_LOGIN_PATH
         sync: false
-      - key: TRADE_DERIV_S2S_KEY_ID
+      - key: TRADE_DERIV_EVENTS_PATH
         sync: false
-      - key: TRADE_DERIV_WALLET_BALANCE_PATH
-        sync: false
-      - key: TRADE_DERIV_WALLET_SETTLE_PATH
-        sync: false
-      - key: TRADE_DERIV_WALLET_WITHDRAW_VERIFY_PATH
-        sync: false
-      - key: TRADE_DERIV_CLIENT_ID
-        sync: false
-      - key: TRADE_DERIV_CLIENT_SECRET
-        sync: false
-      - key: TRADE_DERIV_OAUTH_AUTHORIZE_URL
-        sync: false
-      - key: TRADE_DERIV_OAUTH_TOKEN_URL
-        sync: false
-      - key: TRADE_DERIV_OAUTH_USERINFO_URL
-        sync: false
-      - key: TRADE_DERIV_SCOPES
-        sync: false
-      - key: TRADE_DERIV_SSO_JWT_SECRET
-        sync: false
-      - key: TRADE_DERIV_SSO_ISSUER
-        sync: false
-      - key: TRADE_DERIV_SSO_AUDIENCE
-        sync: false
-      - key: CRON_SECRET
-        sync: false
-      - key: ADMIN_EMAIL
-        sync: false
-      - key: ADMIN_PASSWORD
-        sync: false
+
+      # Render Free & Neon Free efficiency flags
+      - key: ENABLE_BACKGROUND_STRATEGY_ENGINE
+        value: "false"
+      - key: FORCE_ALWAYS_ON_MARKET_DATA
+        value: "false"
