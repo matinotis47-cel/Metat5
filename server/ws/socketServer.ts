@@ -17,6 +17,20 @@ class TerminalWebSocketHub {
   private clients = new Set<ClientSocket>();
   private tickListenerAttached = false;
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private seq = 0;
+
+  private nextEnvelope(payload: Record<string, unknown>): Record<string, unknown> {
+    this.seq += 1;
+    return { ...payload, seq: this.seq, serverTime: new Date().toISOString() };
+  }
+
+  private annotateQuote(quote: LiveQuote): LiveQuote & { stale: boolean } {
+    const quoteTsMs = quote.timestamp ? Date.parse(quote.timestamp) : NaN;
+    const stale =
+      quote.isLive === false ||
+      (Number.isFinite(quoteTsMs) && Date.now() - quoteTsMs > 60_000);
+    return { ...quote, stale };
+  }
 
   private async authenticateToken(token: string): Promise<{ userId: string; isAdmin: boolean } | null> {
     const payload = verifyToken(token);
@@ -61,13 +75,22 @@ class TerminalWebSocketHub {
         // anonymous quote stream only
       }
 
-      // Send initial snapshot of all quotes + current visibility mode
+      // Send initial snapshot of all quotes (annotated with stale status) + resync signal for auth clients
       const adminSettings = await store.getAdminSettings();
-      this.sendSafe(ws, {
-        type: 'init',
-        quotes: marketData.getQuotes(),
-        accountClassificationVisibility: adminSettings.accountClassificationVisibility,
-      });
+      this.sendSafe(
+        ws,
+        this.nextEnvelope({
+          type: 'init',
+          quotes: marketData.getQuotes().map((q) => this.annotateQuote(q)),
+          accountClassificationVisibility: adminSettings.accountClassificationVisibility,
+        })
+      );
+      if (client.userId) {
+        this.sendSafe(
+          ws,
+          this.nextEnvelope({ type: 'trade:resync_required', reason: 'ws_connected' })
+        );
+      }
 
       ws.on('message', async (raw) => {
         try {
@@ -126,7 +149,7 @@ class TerminalWebSocketHub {
       this.tickListenerAttached = true;
       marketData.on('tick', (quote: LiveQuote) => {
         if (this.clients.size > 0) {
-          this.broadcastAll({ type: 'tick', quote });
+          this.broadcastAll({ type: 'tick', quote: this.annotateQuote(quote) });
         }
         void processLiveTickForSymbol(quote, (userId, event) => {
           this.sendToUser(userId, event);
@@ -163,9 +186,13 @@ class TerminalWebSocketHub {
   public broadcastAll(payload: unknown): void {
     if (this.clients.size === 0) return;
     let encoded: string | null = null;
+    const envelope =
+      payload && typeof payload === 'object'
+        ? this.nextEnvelope(payload as Record<string, unknown>)
+        : payload;
     for (const c of this.clients) {
       if (c.ws.readyState === WebSocket.OPEN) {
-        if (encoded === null) encoded = JSON.stringify(payload);
+        if (encoded === null) encoded = JSON.stringify(envelope);
         c.ws.send(encoded);
       }
     }
@@ -174,9 +201,13 @@ class TerminalWebSocketHub {
   public sendToUser(userId: string, payload: unknown): void {
     if (this.clients.size === 0) return;
     let encoded: string | null = null;
+    const envelope =
+      payload && typeof payload === 'object'
+        ? this.nextEnvelope(payload as Record<string, unknown>)
+        : payload;
     for (const c of this.clients) {
       if (c.userId === userId && c.ws.readyState === WebSocket.OPEN) {
-        if (encoded === null) encoded = JSON.stringify(payload);
+        if (encoded === null) encoded = JSON.stringify(envelope);
         c.ws.send(encoded);
       }
     }

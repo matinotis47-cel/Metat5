@@ -31,10 +31,12 @@ export interface IntegrationConfigReport {
     ssoAudience: boolean;
     tradeDerivApiBaseUrl: boolean;
     tradeDerivS2SSecret: boolean;
+    directBrokerLogin: boolean;
     derivWsUrl: boolean;
   };
   ticketTtlSeconds: number;
   brokerAuthority: 'trade_deriv';
+  executionMode: 'broker_authoritative' | 'local_internal';
   autoGrantDemoCapital: boolean;
 }
 
@@ -86,6 +88,12 @@ export function validateIntegrationConfig(): IntegrationConfigReport {
   );
   const tradeDerivApiBaseUrl = Boolean(process.env.TRADE_DERIV_API_BASE_URL?.trim());
   const tradeDerivS2SSecret = (process.env.TRADE_DERIV_S2S_SECRET?.trim() || '').length >= 16;
+  const authLoginPathConfigured = Boolean(process.env.TRADE_DERIV_AUTH_LOGIN_PATH?.trim());
+  const directBrokerLogin = tradeDerivApiBaseUrl && tradeDerivS2SSecret && authLoginPathConfigured;
+  const executionMode =
+    process.env.TRADE_DERIV_EXECUTION_MODE?.trim().toLowerCase() === 'local_internal'
+      ? 'local_internal'
+      : 'broker_authoritative';
   const derivWsUrlRaw = (process.env.DERIV_WS_URL || '').trim();
   const derivWsUrl = derivWsUrlRaw.startsWith('wss://');
   const autoGrantDemoCapital = process.env.AUTO_GRANT_DEMO_CAPITAL === 'true';
@@ -103,6 +111,11 @@ export function validateIntegrationConfig(): IntegrationConfigReport {
   if (!tradeDerivApiBaseUrl) missingRequired.push('TRADE_DERIV_API_BASE_URL');
   if (!tradeDerivS2SSecret) missingRequired.push('TRADE_DERIV_S2S_SECRET');
 
+  if (!authLoginPathConfigured) {
+    warnings.push(
+      'TRADE_DERIV_AUTH_LOGIN_PATH is unset; direct credential login federation to TRADE DERIV is disabled until the contract endpoint path is supplied.'
+    );
+  }
   if (!derivWsUrl) {
     warnings.push(
       'DERIV_WS_URL is unset; defaulting to wss://api.derivws.com/trading/v1/options/ws/public (public market data only).'
@@ -138,10 +151,12 @@ export function validateIntegrationConfig(): IntegrationConfigReport {
       ssoAudience: Boolean(sso.audience),
       tradeDerivApiBaseUrl,
       tradeDerivS2SSecret,
+      directBrokerLogin,
       derivWsUrl,
     },
     ticketTtlSeconds: sso.ticketTtlSeconds,
     brokerAuthority: 'trade_deriv',
+    executionMode,
     autoGrantDemoCapital: false,
   };
 }

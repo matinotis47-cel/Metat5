@@ -41,11 +41,16 @@ export const CANONICAL_TRADE_DERIV_PATHS: CanonicalTradeDerivPaths = {
   internalFundsTransfer: '/api/metat5/internal/funds/transfer',
 };
 
+export type TradeDerivExecutionMode = 'broker_authoritative' | 'local_internal';
+
 export interface TradeDerivS2SConfig {
   configured: boolean;
   baseUrl: string | null;
   secretConfigured: boolean;
   keyId: string;
+  authLoginPath: string | null;
+  directLoginConfigured: boolean;
+  executionMode: TradeDerivExecutionMode;
   balancePath: string;
   settlePath: string;
   withdrawVerifyPath: string;
@@ -54,6 +59,13 @@ export interface TradeDerivS2SConfig {
 
 function normalizePath(raw: string | undefined, fallback: string): string {
   const val = (raw?.trim() || fallback).replace(/\/{2,}/g, '/');
+  return val.startsWith('/') ? val : `/${val}`;
+}
+
+function normalizeOptionalPath(raw: string | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  const val = trimmed.replace(/\/{2,}/g, '/');
   return val.startsWith('/') ? val : `/${val}`;
 }
 
@@ -81,11 +93,20 @@ export function getTradeDerivS2SConfig(): TradeDerivS2SConfig {
     CANONICAL_TRADE_DERIV_PATHS.internalFundsTransfer
   );
 
+  const authLoginPath = normalizeOptionalPath(process.env.TRADE_DERIV_AUTH_LOGIN_PATH);
+  const executionMode: TradeDerivExecutionMode =
+    process.env.TRADE_DERIV_EXECUTION_MODE?.trim().toLowerCase() === 'local_internal'
+      ? 'local_internal'
+      : 'broker_authoritative';
+
   return {
     configured: Boolean(baseUrl && secretConfigured),
     baseUrl,
     secretConfigured,
     keyId,
+    authLoginPath,
+    directLoginConfigured: Boolean(baseUrl && secretConfigured && authLoginPath),
+    executionMode,
     balancePath,
     settlePath,
     withdrawVerifyPath,
@@ -267,11 +288,134 @@ class TradeDerivS2SClient {
     return getTradeDerivS2SConfig().configured;
   }
 
+  public isDirectLoginConfigured(): boolean {
+    return getTradeDerivS2SConfig().directLoginConfigured;
+  }
+
+  public isBrokerAuthoritativeExecutionEnabled(): boolean {
+    const cfg = getTradeDerivS2SConfig();
+    return cfg.configured && cfg.executionMode === 'broker_authoritative';
+  }
+
   public isSsoRedeemConfigured(): boolean {
     const baseUrl = validateExternalHttpsUrl(process.env.TRADE_DERIV_API_BASE_URL);
     const sso = resolveSsoConfig();
     const s2sSecret = process.env.TRADE_DERIV_S2S_SECRET?.trim() || '';
     return Boolean(baseUrl && (sso.sharedSecretConfigured || s2sSecret.length >= 16));
+  }
+
+  /**
+   * Federates direct customer email/password verification to TRADE DERIV's authoritative auth endpoint.
+   * Requires explicit TRADE_DERIV_AUTH_LOGIN_PATH (never fabricates an unverified endpoint path).
+   * Never logs, persists, or returns plaintext passwords.
+   */
+  public async verifyCustomerCredentials(params: {
+    email: string;
+    password: string;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<
+    | {
+        ok: true;
+        externalUserId: string;
+        email: string;
+        fullName: string;
+        currency?: string;
+        leverage?: number;
+        cfdAccountId?: string;
+        status?: string;
+      }
+    | { ok: false; configured: boolean; status: number; error: string }
+  > {
+    const cfg = getTradeDerivS2SConfig();
+    if (!cfg.configured || !cfg.authLoginPath) {
+      return {
+        ok: false,
+        configured: false,
+        status: 503,
+        error:
+          'Direct TRADE DERIV credential login endpoint (TRADE_DERIV_AUTH_LOGIN_PATH) is not configured.',
+      };
+    }
+
+    const result = await this.request<Record<string, any>>({
+      method: 'POST',
+      path: cfg.authLoginPath,
+      body: {
+        email: params.email.trim().toLowerCase(),
+        password: params.password,
+        ...(params.ipAddress ? { ipAddress: params.ipAddress } : {}),
+        ...(params.userAgent ? { userAgent: params.userAgent.slice(0, 240) } : {}),
+      },
+    });
+
+    if (!result.ok) {
+      return {
+        ok: false,
+        configured: result.configured,
+        status: result.status === 500 ? 502 : result.status,
+        error:
+          result.status === 401
+            ? 'Invalid TRADE DERIV email or password.'
+            : result.status === 403
+              ? result.error || 'TRADE DERIV account is disabled or suspended.'
+              : result.error,
+      };
+    }
+
+    const d = result.data;
+    const userObj = d.user && typeof d.user === 'object' ? d.user : d;
+    const externalUserId = String(
+      userObj.externalUserId ??
+        userObj.external_user_id ??
+        userObj.userId ??
+        userObj.user_id ??
+        userObj.sub ??
+        userObj.id ??
+        ''
+    ).trim();
+    const email = String(userObj.email ?? d.email ?? params.email).trim().toLowerCase();
+    const status = typeof userObj.status === 'string' ? userObj.status.trim().toLowerCase() : 'active';
+    if (!externalUserId || !email) {
+      return {
+        ok: false,
+        configured: true,
+        status: 502,
+        error: 'TRADE DERIV authentication response missing required user identifier or email.',
+      };
+    }
+    if (status !== 'active' && status !== 'enabled' && status !== 'verified') {
+      return {
+        ok: false,
+        configured: true,
+        status: 403,
+        error: `TRADE DERIV account is ${status}. Contact support.`,
+      };
+    }
+
+    const fullName =
+      String(userObj.fullName ?? userObj.full_name ?? userObj.name ?? '').trim() ||
+      email.split('@')[0] ||
+      'TRADE DERIV Trader';
+    const rawLeverage = Number(d.leverage ?? userObj.leverage);
+    const currencyRaw = d.currency ?? userObj.currency;
+
+    return {
+      ok: true,
+      externalUserId,
+      email,
+      fullName,
+      currency: typeof currencyRaw === 'string' ? currencyRaw.trim().toUpperCase().slice(0, 8) : undefined,
+      leverage:
+        Number.isFinite(rawLeverage) && rawLeverage > 0
+          ? Math.min(2000, Math.floor(rawLeverage))
+          : undefined,
+      cfdAccountId:
+        typeof (d.cfdAccountId ?? d.cfd_account_id ?? d.accountId) === 'string'
+          ? String(d.cfdAccountId ?? d.cfd_account_id ?? d.accountId).trim()
+          : undefined,
+      status,
+    };
   }
 
   private async request<T>(params: {

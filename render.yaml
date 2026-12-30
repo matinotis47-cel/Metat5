@@ -38,6 +38,12 @@ services:
         value: "120"
       - key: TRADE_DERIV_API_BASE_URL
         value: https://app.dqianalyser.site
+      - key: TRADE_DERIV_AUTH_LOGIN_PATH
+        sync: false
+      - key: TRADE_DERIV_EXECUTION_MODE
+        value: broker_authoritative
+      - key: TRADE_DERIV_REJECT_STALE_QUOTES
+        value: "true"
       - key: TRADE_DERIV_S2S_SECRET
         sync: false
       - key: TRADE_DERIV_S2S_KEY_ID

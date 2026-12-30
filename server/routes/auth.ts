@@ -3,7 +3,15 @@ import { z } from 'zod';
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.ts';
 import { validateBody } from '../middleware/validate.ts';
 import { generateId, hashPassword, signToken, verifyPassword } from '../services/crypto.ts';
+import {
+  OAUTH_SESSION_COOKIE,
+  appendSetCookie,
+  isSecureRequest,
+  serializeCookie,
+} from '../services/oauthHelpers.ts';
 import { store } from '../services/store.ts';
+import { tradeDerivClient } from '../services/tradeDerivClient.ts';
+import { provisionSsoUserAndSession } from './sso.ts';
 
 export const authRouter = Router();
 
@@ -151,6 +159,67 @@ authRouter.post('/register', validateBody(registerSchema), async (req, res) => {
 authRouter.post('/login', validateBody(loginSchema), async (req, res) => {
   try {
     const { email, password } = req.body as z.infer<typeof loginSchema>;
+
+    // Authoritative broker-federated login when TRADE_DERIV_AUTH_LOGIN_PATH is configured.
+    // Never stores TRADE DERIV passwords and never falls back to local password DB on failure.
+    if (tradeDerivClient.isDirectLoginConfigured()) {
+      const authRes = await tradeDerivClient.verifyCustomerCredentials({
+        email,
+        password,
+        ipAddress: req.ip ?? null,
+        userAgent: req.headers['user-agent'] ?? null,
+      });
+
+      if (!authRes.ok) {
+        await store.recordLoginActivity({
+          userId: null,
+          email,
+          eventType: 'login',
+          success: false,
+          ipAddress: req.ip ?? null,
+          userAgent: req.headers['user-agent'] ?? null,
+          failureReason: `TRADE DERIV auth rejected (${authRes.status})`,
+        });
+        res.status(authRes.status).json({ error: authRes.error });
+        return;
+      }
+
+      const { token, user, cfdAccount } = await provisionSsoUserAndSession({
+        identity: {
+          provider: 'trade_deriv_oidc',
+          externalUserId: authRes.externalUserId,
+          email: authRes.email,
+          fullName: authRes.fullName,
+          currency: authRes.currency,
+          leverage: authRes.leverage,
+        },
+        ipAddress: req.ip ?? null,
+        userAgent: req.headers['user-agent'] ?? null,
+      });
+
+      const secure = isSecureRequest(req);
+      appendSetCookie(
+        res,
+        serializeCookie(OAUTH_SESSION_COOKIE, token, {
+          maxAgeSeconds: 60 * 60 * 24,
+          path: '/',
+          httpOnly: true,
+          secure,
+          sameSite: secure ? 'None' : 'Lax',
+        })
+      );
+
+      const adminSettings = await store.getAdminSettings();
+      res.json({
+        token,
+        user: sanitizeUser(user),
+        account: store.sanitizeAccountForUser(cfdAccount, adminSettings.accountClassificationVisibility),
+        brokerAuthority: 'trade_deriv',
+        authMode: 'broker_federated',
+      });
+      return;
+    }
+
     const user = await store.getUserByEmail(email);
     if (!user || !verifyPassword(password, user.passwordHash)) {
       await store.recordLoginActivity({

@@ -47,6 +47,8 @@ tradeDerivRouter.get('/status', (_req, res: Response) => {
     marketDataSource: 'deriv_public_ws_only',
     s2sInboundConfigured: cfg.secretConfigured,
     s2sOutboundConfigured: cfg.configured,
+    directBrokerLoginConfigured: cfg.directLoginConfigured,
+    executionMode: cfg.executionMode,
     endpoints: {
       ssoRedeem: '/api/auth/sso/redeem',
       ssoHandoff: '/api/auth/sso/handoff',

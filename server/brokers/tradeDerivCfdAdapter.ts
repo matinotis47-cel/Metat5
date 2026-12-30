@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type {
   OrderRecord,
   PositionRecord,
@@ -25,6 +26,15 @@ function isVolumeStepAligned(volume: number, step: number): boolean {
 }
 
 const DEFAULT_WITHDRAWAL_SAFE_MARGIN_LEVEL_PCT = 120;
+const STALE_QUOTE_MAX_AGE_MS = 60_000;
+
+function isQuoteStale(updatedAt: string | undefined): boolean {
+  if (process.env.TRADE_DERIV_REJECT_STALE_QUOTES === 'false') return false;
+  if (!updatedAt) return false;
+  const ts = Date.parse(updatedAt);
+  if (!Number.isFinite(ts)) return false;
+  return Date.now() - ts > STALE_QUOTE_MAX_AGE_MS;
+}
 
 export function calculateWithdrawableAmount(
   balance: number,
@@ -99,6 +109,11 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
         `Live public market quote for ${symbol} is not yet available. Wait for the Deriv public feed to initialize.`
       );
     }
+    if (isQuoteStale(quote.timestamp)) {
+      throw new Error(
+        `Market quote for ${symbol} is stale (>60s old). Order rejected until live pricing resumes.`
+      );
+    }
     if (!Number.isFinite(volume) || volume < spec.minVolume || volume > spec.maxVolume) {
       throw new Error(`Volume must be between ${spec.minVolume} and ${spec.maxVolume} lots.`);
     }
@@ -165,6 +180,146 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
     const feeConfig = await store.getPaperTradingConfig();
     const commission = Number((-volume * feeConfig.commissionPerLotUsd).toFixed(2));
     const ticket = generateTicketNumber();
+    const idempotencyKey = params.idempotencyKey?.trim() || `ord-${crypto.randomUUID()}`;
+
+    // Authoritative broker execution: when TRADE DERIV S2S is configured in broker_authoritative mode,
+    // transmit customer instruction to TRADE DERIV FIRST and NEVER fall back to local execution on error.
+    if (tradeDerivClient.isBrokerAuthoritativeExecutionEnabled() && account.tradeDerivUserId) {
+      const payload: Record<string, unknown> = {
+        externalUserId: account.tradeDerivUserId,
+        accountNumber: account.accountNumber,
+        symbol,
+        side,
+        type,
+        volume,
+        requestedPrice: execPrice,
+        limitPrice,
+        stopLoss: params.stopLoss ?? null,
+        takeProfit: params.takeProfit ?? null,
+        deviation: params.deviation ?? 10,
+        comment: params.comment ?? '',
+        marketQuote: {
+          bid: quote.bid,
+          ask: quote.ask,
+          feedSource: quote.feedSource,
+          timestamp: quote.timestamp ?? new Date().toISOString(),
+        },
+      };
+
+      const brokerRes =
+        type === 'market'
+          ? await tradeDerivClient.openPosition(payload, idempotencyKey)
+          : await tradeDerivClient.createOrder(payload, idempotencyKey);
+
+      if (!brokerRes.ok) {
+        throw new Error(`TRADE DERIV rejected order: ${brokerRes.error}`);
+      }
+
+      const d = brokerRes.data as Record<string, any>;
+      const brokerOrderStatusRaw = String(d.status ?? (type === 'market' ? 'filled' : 'pending')).toLowerCase();
+      if (brokerOrderStatusRaw === 'rejected') {
+        throw new Error(
+          typeof d.reason === 'string'
+            ? `TRADE DERIV rejected order: ${d.reason}`
+            : 'TRADE DERIV rejected order.'
+        );
+      }
+
+      const confirmedFillPrice = Number(d.filledPrice ?? d.openPrice ?? d.price ?? marketFillPrice);
+      const brokerOrderStatus =
+        brokerOrderStatusRaw === 'filled' ||
+        brokerOrderStatusRaw === 'pending' ||
+        brokerOrderStatusRaw === 'cancelled'
+          ? brokerOrderStatusRaw
+          : type === 'market'
+            ? 'filled'
+            : 'pending';
+      const externalPosUid =
+        typeof (d.positionUid ?? d.position_uid ?? d.positionId ?? d.orderId ?? d.id) === 'string'
+          ? String(d.positionUid ?? d.position_uid ?? d.positionId ?? d.orderId ?? d.id)
+          : null;
+      const confirmedCommission = Number.isFinite(Number(d.commission))
+        ? Number(Number(d.commission).toFixed(2))
+        : commission;
+
+      const order = await store.createOrder({
+        ticketNumber: ticket,
+        accountId: account.id,
+        userId: account.userId,
+        symbol,
+        side,
+        type,
+        volume,
+        requestedPrice: execPrice,
+        limitPrice,
+        stopTriggeredAt: null,
+        stopLoss: params.stopLoss ?? null,
+        takeProfit: params.takeProfit ?? null,
+        deviation: params.deviation ?? 10,
+        comment: params.comment ?? '',
+        status: brokerOrderStatus,
+        filledPrice: brokerOrderStatus === 'filled' ? confirmedFillPrice : null,
+        filledAt: brokerOrderStatus === 'filled' ? new Date().toISOString() : null,
+        externalOrderId: externalPosUid,
+      });
+
+      let position: PositionRecord | undefined;
+      if (type === 'market' && brokerOrderStatus === 'filled') {
+        const currentExit = side === 'buy' ? quote.bid : quote.ask;
+        position = await store.createPosition({
+          ticketNumber: ticket,
+          accountId: account.id,
+          userId: account.userId,
+          orderId: order.id,
+          symbol,
+          side,
+          volume: Number.isFinite(Number(d.volume)) ? Number(d.volume) : volume,
+          openPrice: confirmedFillPrice,
+          currentPrice: currentExit,
+          stopLoss: params.stopLoss ?? null,
+          takeProfit: params.takeProfit ?? null,
+          swap: Number.isFinite(Number(d.swap)) ? Number(d.swap) : 0,
+          commission: confirmedCommission,
+          profit: calculatePositionProfitUsd(symbol, side, volume, confirmedFillPrice, currentExit),
+          comment: params.comment ?? '',
+          externalPositionId: externalPosUid,
+        });
+      }
+
+      await store.appendPaperLedgerEntry({
+        idempotencyKey: `broker_exec:${idempotencyKey}`,
+        userId: account.userId,
+        accountId: account.id,
+        accountNumber: account.accountNumber,
+        eventType: 'order_execution',
+        amount: 0,
+        balanceBefore: account.balance,
+        balanceAfter: Number.isFinite(Number(d.balanceAfter ?? d.balance))
+          ? Number(Number(d.balanceAfter ?? d.balance).toFixed(2))
+          : account.balance,
+        currency: account.currency,
+        symbol,
+        ticketNumber: ticket,
+        referenceId: externalPosUid ?? order.id,
+        notes: `Broker-confirmed ${side.toUpperCase()} ${volume} ${symbol} (${brokerOrderStatus})`,
+        metadata: {
+          idempotencyKey,
+          brokerOrderStatus,
+          externalPositionId: externalPosUid,
+          confirmedFillPrice,
+          commission: confirmedCommission,
+          executionVenue: 'trade_deriv_authoritative',
+        },
+      });
+
+      let workingAccount = account;
+      if (Number.isFinite(Number(d.balanceAfter ?? d.balance))) {
+        const bal = Number(Number(d.balanceAfter ?? d.balance).toFixed(2));
+        workingAccount = (await store.updateAccount(account.id, { balance: bal })) ?? account;
+      }
+      const updatedAccount = await this.recalculateAccount(workingAccount);
+      return { order, position, updatedAccount };
+    }
 
     const order = await store.createOrder({
       ticketNumber: ticket,
@@ -288,6 +443,22 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
         throw new Error('Invalid T/P: Sell Take Profit must be below current market price.');
       }
     }
+    if (tradeDerivClient.isBrokerAuthoritativeExecutionEnabled() && params.account.tradeDerivUserId) {
+      const positionUid = position.externalPositionId || String(position.ticketNumber);
+      const idempotencyKey = params.idempotencyKey?.trim() || `mod-${crypto.randomUUID()}`;
+      const brokerRes = await tradeDerivClient.modifyPosition(
+        positionUid,
+        {
+          externalUserId: params.account.tradeDerivUserId,
+          stopLoss,
+          takeProfit,
+        },
+        idempotencyKey
+      );
+      if (!brokerRes.ok) {
+        throw new Error(`TRADE DERIV rejected position modify: ${brokerRes.error}`);
+      }
+    }
     const updated = await store.updatePosition(position.id, { stopLoss, takeProfit });
     if (!updated) throw new Error('Position not found');
     return updated;
@@ -318,6 +489,44 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
     let closeVolume = position.volume;
     let realizedSwap = position.swap;
     let realizedCommission = position.commission;
+
+    // Broker-authoritative close: wait for TRADE DERIV confirmation before mutating local read model
+    let brokerConfirmedClosePrice: number | null = null;
+    let brokerConfirmedProfit: number | null = null;
+    let brokerConfirmedBalanceAfter: number | null = null;
+    const closeIdemKey = params.idempotencyKey?.trim() || `cls-${crypto.randomUUID()}`;
+    if (tradeDerivClient.isBrokerAuthoritativeExecutionEnabled() && account.tradeDerivUserId) {
+      const positionUid = position.externalPositionId || String(position.ticketNumber);
+      const brokerRes = await tradeDerivClient.closePosition(
+        positionUid,
+        {
+          externalUserId: account.tradeDerivUserId,
+          volume: requestedVolume,
+          partial: isPartialClose,
+          marketClosePrice: closePrice,
+        },
+        closeIdemKey
+      );
+      if (!brokerRes.ok) {
+        throw new Error(`TRADE DERIV rejected position close: ${brokerRes.error}`);
+      }
+      const d = brokerRes.data as Record<string, any>;
+      if (Number.isFinite(Number(d.closePrice ?? d.price))) {
+        brokerConfirmedClosePrice = Number(d.closePrice ?? d.price);
+      }
+      if (Number.isFinite(Number(d.realizedPnl ?? d.realized_pnl ?? d.profit))) {
+        brokerConfirmedProfit = Number(Number(d.realizedPnl ?? d.realized_pnl ?? d.profit).toFixed(2));
+      }
+      if (Number.isFinite(Number(d.balanceAfter ?? d.balance))) {
+        brokerConfirmedBalanceAfter = Number(Number(d.balanceAfter ?? d.balance).toFixed(2));
+      }
+      if (Number.isFinite(Number(d.commission))) {
+        realizedCommission = Number(Number(d.commission).toFixed(2));
+      }
+      if (Number.isFinite(Number(d.swap))) {
+        realizedSwap = Number(Number(d.swap).toFixed(2));
+      }
+    }
 
     if (isPartialClose) {
       if (spec && requestedVolume < spec.minVolume) {
@@ -364,13 +573,16 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
       position.openPrice,
       account.leverage
     );
-    const realizedProfit = calculatePositionProfitUsd(
-      position.symbol,
-      position.side,
-      closeVolume,
-      position.openPrice,
-      closePrice
-    );
+    const effectiveClosePrice = brokerConfirmedClosePrice ?? closePrice;
+    const realizedProfit =
+      brokerConfirmedProfit ??
+      calculatePositionProfitUsd(
+        position.symbol,
+        position.side,
+        closeVolume,
+        position.openPrice,
+        effectiveClosePrice
+      );
 
     const history = await store.createHistoryRecord({
       dealTicket: generateTicketNumber(),
@@ -383,7 +595,7 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
       entryType: 'out',
       volume: closeVolume,
       openPrice: position.openPrice,
-      closePrice,
+      closePrice: effectiveClosePrice,
       stopLoss: position.stopLoss,
       takeProfit: position.takeProfit,
       swap: realizedSwap,
@@ -398,30 +610,63 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
       params.ledgerEventType ?? (isPartialClose ? 'partial_close' : 'full_close');
     const netDelta = Number((realizedProfit + realizedSwap + realizedCommission).toFixed(2));
 
-    const txResult = await store.applyPaperBalanceTransaction({
-      accountId: account.id,
-      userId: account.userId,
-      idempotencyKey: `close:${history.dealTicket}`,
-      eventType: ledgerEventType,
-      amount: netDelta,
-      symbol: position.symbol,
-      ticketNumber: position.ticketNumber,
-      referenceId: String(history.dealTicket),
-      notes: `${ledgerEventType === 'stop_out_close' ? 'Stop-out closed' : isPartialClose ? 'Partially closed' : 'Closed'} CFD #${position.ticketNumber} ${position.side.toUpperCase()} ${closeVolume} ${position.symbol} @ ${closePrice} (net ${netDelta >= 0 ? '+' : ''}${netDelta.toFixed(2)} ${account.currency})`,
-      metadata: {
-        dealTicket: history.dealTicket,
-        side: position.side,
-        volume: closeVolume,
-        openPrice: position.openPrice,
-        closePrice,
-        realizedProfit,
-        swap: realizedSwap,
-        commission: realizedCommission,
-        releasedMargin,
-        partial: isPartialClose,
-        executionVenue: 'trade_deriv_cfd',
-      },
-    });
+    const txResult =
+      brokerConfirmedBalanceAfter !== null
+        ? {
+            account:
+              (await store.updateAccount(account.id, { balance: brokerConfirmedBalanceAfter })) ??
+              account,
+          }
+        : await store.applyPaperBalanceTransaction({
+            accountId: account.id,
+            userId: account.userId,
+            idempotencyKey: `close:${history.dealTicket}`,
+            eventType: ledgerEventType,
+            amount: netDelta,
+            symbol: position.symbol,
+            ticketNumber: position.ticketNumber,
+            referenceId: String(history.dealTicket),
+            notes: `${ledgerEventType === 'stop_out_close' ? 'Stop-out closed' : isPartialClose ? 'Partially closed' : 'Closed'} CFD #${position.ticketNumber} ${position.side.toUpperCase()} ${closeVolume} ${position.symbol} @ ${effectiveClosePrice} (net ${netDelta >= 0 ? '+' : ''}${netDelta.toFixed(2)} ${account.currency})`,
+            metadata: {
+              dealTicket: history.dealTicket,
+              side: position.side,
+              volume: closeVolume,
+              openPrice: position.openPrice,
+              closePrice: effectiveClosePrice,
+              realizedProfit,
+              swap: realizedSwap,
+              commission: realizedCommission,
+              releasedMargin,
+              partial: isPartialClose,
+              executionVenue: 'trade_deriv_cfd',
+            },
+          });
+
+    if (brokerConfirmedBalanceAfter !== null) {
+      await store.appendPaperLedgerEntry({
+        idempotencyKey: `close:${closeIdemKey}`,
+        userId: account.userId,
+        accountId: account.id,
+        accountNumber: account.accountNumber,
+        eventType: ledgerEventType,
+        amount: netDelta,
+        balanceBefore: account.balance,
+        balanceAfter: brokerConfirmedBalanceAfter,
+        currency: account.currency,
+        symbol: position.symbol,
+        ticketNumber: position.ticketNumber,
+        referenceId: String(history.dealTicket),
+        notes: `Broker-confirmed close #${position.ticketNumber} ${closeVolume} ${position.symbol} @ ${effectiveClosePrice}`,
+        metadata: {
+          dealTicket: history.dealTicket,
+          idempotencyKey: closeIdemKey,
+          realizedProfit,
+          swap: realizedSwap,
+          commission: realizedCommission,
+          executionVenue: 'trade_deriv_authoritative',
+        },
+      });
+    }
 
     await store.appendPaperLedgerEntry({
       idempotencyKey: `margin_rel:${history.dealTicket}`,

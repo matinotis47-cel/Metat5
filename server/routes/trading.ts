@@ -29,11 +29,13 @@ const placeOrderSchema = z.object({
   takeProfit: z.number().positive().nullable().optional(),
   deviation: z.number().int().min(0).max(500).optional(),
   comment: z.string().max(120).optional(),
+  idempotencyKey: z.string().min(8).max(160).optional(),
 });
 
 const modifyPositionSchema = z.object({
   stopLoss: z.number().positive().nullable(),
   takeProfit: z.number().positive().nullable(),
+  idempotencyKey: z.string().min(8).max(160).optional(),
 });
 
 tradingRouter.get('/overview', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -100,6 +102,7 @@ tradingRouter.post(
         return;
       }
 
+      const headerIdem = String(req.headers['x-idempotency-key'] || '').trim();
       const adapter = getBrokerAdapter(account.adapterType);
       const result = await adapter.placeOrder({
         account,
@@ -113,6 +116,7 @@ tradingRouter.post(
         takeProfit: body.takeProfit ?? null,
         deviation: body.deviation ?? 10,
         comment: body.comment ?? '',
+        idempotencyKey: body.idempotencyKey || (headerIdem.length >= 8 ? headerIdem : undefined),
       });
 
       await store.createJournalLog({
@@ -161,9 +165,16 @@ tradingRouter.patch(
         res.status(404).json({ error: 'Account not found' });
         return;
       }
-      const { stopLoss, takeProfit } = req.body as z.infer<typeof modifyPositionSchema>;
+      const { stopLoss, takeProfit, idempotencyKey } = req.body as z.infer<typeof modifyPositionSchema>;
+      const headerIdem = String(req.headers['x-idempotency-key'] || '').trim();
       const adapter = getBrokerAdapter(account.adapterType);
-      const updated = await adapter.modifyPosition({ account, position, stopLoss, takeProfit });
+      const updated = await adapter.modifyPosition({
+        account,
+        position,
+        stopLoss,
+        takeProfit,
+        idempotencyKey: idempotencyKey || (headerIdem.length >= 8 ? headerIdem : undefined),
+      });
 
       await store.createJournalLog({
         userId: req.auth!.sub,
@@ -197,11 +208,17 @@ tradingRouter.post('/positions/:id/close', requireAuth, async (req: Authenticate
       req.body && typeof req.body.volume === 'number' && Number.isFinite(req.body.volume)
         ? Number(req.body.volume)
         : undefined;
+    const headerIdem = String(req.headers['x-idempotency-key'] || '').trim();
+    const bodyIdem =
+      req.body && typeof req.body.idempotencyKey === 'string' && req.body.idempotencyKey.trim().length >= 8
+        ? req.body.idempotencyKey.trim()
+        : undefined;
     const adapter = getBrokerAdapter(account.adapterType);
     const { history, updatedAccount } = await adapter.closePosition({
       account,
       position,
       volume: requestedVolume,
+      idempotencyKey: bodyIdem || (headerIdem.length >= 8 ? headerIdem : undefined),
     });
 
     await store.createJournalLog({

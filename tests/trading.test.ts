@@ -4470,3 +4470,403 @@ test('Canonical TRADE DERIV /api/metat5/* contract: METAT5_* env config, sso_cod
     }
   }
 });
+
+test('Direct TRADE DERIV login federation, broker-authoritative execution, stale-quote guard & WS sequencing/resync', async () => {
+  const savedEnv = {
+    METAT5_URL: process.env.METAT5_URL,
+    METAT5_SSO_ISSUER: process.env.METAT5_SSO_ISSUER,
+    METAT5_SSO_AUDIENCE: process.env.METAT5_SSO_AUDIENCE,
+    METAT5_SSO_SHARED_SECRET: process.env.METAT5_SSO_SHARED_SECRET,
+    TRADE_DERIV_API_BASE_URL: process.env.TRADE_DERIV_API_BASE_URL,
+    TRADE_DERIV_S2S_SECRET: process.env.TRADE_DERIV_S2S_SECRET,
+    TRADE_DERIV_AUTH_LOGIN_PATH: process.env.TRADE_DERIV_AUTH_LOGIN_PATH,
+    TRADE_DERIV_EXECUTION_MODE: process.env.TRADE_DERIV_EXECUTION_MODE,
+    TRADE_DERIV_REJECT_STALE_QUOTES: process.env.TRADE_DERIV_REJECT_STALE_QUOTES,
+  };
+
+  const s2sSecret = 'broker-auth-exec-s2s-secret-32chars!';
+  const ssoSecret = 'broker-auth-exec-sso-secret-32chars!';
+  const loginPath = '/api/metat5/internal/auth/login-test';
+
+  process.env.METAT5_URL = 'https://metat5.onrender.com';
+  process.env.METAT5_SSO_ISSUER = 'https://app.dqianalyser.site';
+  process.env.METAT5_SSO_AUDIENCE = 'https://metat5.onrender.com';
+  process.env.METAT5_SSO_SHARED_SECRET = ssoSecret;
+  process.env.TRADE_DERIV_API_BASE_URL = 'https://app.dqianalyser.site';
+  process.env.TRADE_DERIV_S2S_SECRET = s2sSecret;
+  process.env.TRADE_DERIV_EXECUTION_MODE = 'broker_authoritative';
+  process.env.TRADE_DERIV_REJECT_STALE_QUOTES = 'true';
+
+  // Confirm default unset TRADE_DERIV_AUTH_LOGIN_PATH reports directBrokerLoginConfigured = false
+  delete process.env.TRADE_DERIV_AUTH_LOGIN_PATH;
+  assert.equal(tradeDerivClient.isDirectLoginConfigured(), false);
+  const unsetReport = validateIntegrationConfig();
+  assert.equal(unsetReport.configured.directBrokerLogin, false);
+  assert.equal(unsetReport.executionMode, 'broker_authoritative');
+
+  process.env.TRADE_DERIV_AUTH_LOGIN_PATH = loginPath;
+  assert.equal(tradeDerivClient.isDirectLoginConfigured(), true);
+  assert.equal(tradeDerivClient.isBrokerAuthoritativeExecutionEnabled(), true);
+
+  const extUserId = `td-fed-${crypto.randomBytes(5).toString('hex')}`;
+  const fedEmail = `fed-${crypto.randomBytes(4).toString('hex')}@dqianalyser.test`;
+  const fedPassword = 'BrokerOnlyPassword!99';
+
+  const app = createApp();
+  const server = app.listen(0);
+  wsHub.attach(server);
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const originalFetch = globalThis.fetch;
+  const upstreamCalls: Array<{
+    method: string;
+    path: string;
+    headers: Record<string, string>;
+    body: Record<string, any>;
+  }> = [];
+
+  let mockAuthMode: 'ok' | 'invalid' | 'disabled' | 'down' = 'ok';
+  let mockOpenMode: 'fill' | 'rejected' | 'error500' = 'fill';
+  let mockModifyOk = true;
+  let mockCloseMode: 'ok' | 'error500' = 'ok';
+  let brokerBalance = 2500.0;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.startsWith('https://app.dqianalyser.site/')) {
+      const parsed = new URL(urlStr);
+      const method = (init?.method || 'GET').toUpperCase();
+      const rawBody = typeof init?.body === 'string' ? init.body : '';
+      const hdrs: Record<string, string> = {};
+      if (init?.headers && typeof init.headers === 'object') {
+        for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
+          hdrs[k.toLowerCase()] = String(v);
+        }
+      }
+      const parsedBody = rawBody ? (JSON.parse(rawBody) as Record<string, any>) : {};
+      upstreamCalls.push({ method, path: parsed.pathname, headers: hdrs, body: parsedBody });
+
+      if (parsed.pathname === loginPath) {
+        if (mockAuthMode === 'invalid') {
+          return new Response(JSON.stringify({ error: 'Bad credentials' }), { status: 401 });
+        }
+        if (mockAuthMode === 'disabled') {
+          return new Response(JSON.stringify({ error: 'Account suspended' }), { status: 403 });
+        }
+        if (mockAuthMode === 'down') {
+          return new Response(JSON.stringify({ error: 'Auth service unavailable' }), { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({
+            user: {
+              externalUserId: extUserId,
+              email: fedEmail,
+              fullName: 'Federated Broker Trader',
+              status: 'active',
+            },
+            currency: 'USD',
+            leverage: 100,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (parsed.pathname === CANONICAL_TRADE_DERIV_PATHS.internalAccount) {
+        return new Response(
+          JSON.stringify({
+            account: {
+              externalUserId: extUserId,
+              currency: 'USD',
+              allocatedBalance: brokerBalance,
+              freeMargin: brokerBalance,
+              equity: brokerBalance,
+              leverage: 100,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (parsed.pathname === CANONICAL_TRADE_DERIV_PATHS.internalPositionOpen) {
+        if (mockOpenMode === 'error500') {
+          return new Response(JSON.stringify({ error: 'Execution engine down' }), { status: 500 });
+        }
+        if (mockOpenMode === 'rejected') {
+          return new Response(JSON.stringify({ status: 'rejected', reason: 'Margin check failed at broker' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            status: 'filled',
+            positionUid: 'td-pos-uid-9001',
+            filledPrice: 1.0952,
+            volume: parsedBody.volume,
+            commission: -0.7,
+            balanceAfter: brokerBalance,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (parsed.pathname.endsWith('/modify')) {
+        if (!mockModifyOk) {
+          return new Response(JSON.stringify({ error: 'SL/TP rejected by broker' }), { status: 422 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+
+      if (parsed.pathname.endsWith('/close')) {
+        if (mockCloseMode === 'error500') {
+          return new Response(JSON.stringify({ error: 'Close unavailable at broker' }), { status: 500 });
+        }
+        const isPartial = Boolean(parsedBody.partial);
+        const realizedPnl = isPartial ? 18.5 : 22.25;
+        brokerBalance = Number((brokerBalance + realizedPnl - 0.35).toFixed(2));
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            closePrice: 1.0972,
+            realizedPnl,
+            commission: -0.35,
+            swap: 0,
+            balanceAfter: brokerBalance,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  marketData.updateExternalQuote('EURUSD', 1.0950, 1.0952, 'UnitTest Broker Feed');
+  const liveQuoteRef = marketData.getQuote('EURUSD');
+  const origQuoteTs = liveQuoteRef?.timestamp;
+
+  try {
+    // 1. Direct status reflects configured direct login & broker_authoritative mode
+    const statusRes = await originalFetch(`${baseUrl}/api/trade-deriv/status`);
+    assert.equal(statusRes.status, 200);
+    const statusJson = (await statusRes.json()) as any;
+    assert.equal(statusJson.directBrokerLoginConfigured, true);
+    assert.equal(statusJson.executionMode, 'broker_authoritative');
+
+    // 2. Valid direct login federates to TRADE DERIV, syncs $2,500 balance, and NEVER stores submitted password
+    const loginRes = await originalFetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: fedEmail, password: fedPassword }),
+    });
+    assert.equal(loginRes.status, 200);
+    const loginJson = (await loginRes.json()) as any;
+    assert.equal(loginJson.brokerAuthority, 'trade_deriv');
+    assert.equal(loginJson.authMode, 'broker_federated');
+    assert.equal(loginJson.account.balance, 2500);
+    assert.ok((loginRes.headers.get('set-cookie') || '').includes('oauth_session='));
+
+    const storedUser = await store.getUserByEmail(fedEmail);
+    assert.ok(storedUser);
+    assert.equal(storedUser.externalUserId, extUserId);
+    assert.equal(verifyPassword(fedPassword, storedUser.passwordHash), false);
+
+    const token = loginJson.token as string;
+    const cfdAccountId = loginJson.account.id as string;
+
+    // 3. Invalid credentials -> 401, disabled -> 403, upstream 503 -> 503 (never falls back to local DB)
+    mockAuthMode = 'invalid';
+    const invRes = await originalFetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: fedEmail, password: 'wrong' }),
+    });
+    assert.equal(invRes.status, 401);
+
+    mockAuthMode = 'disabled';
+    const disRes = await originalFetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: fedEmail, password: fedPassword }),
+    });
+    assert.equal(disRes.status, 403);
+
+    mockAuthMode = 'down';
+    const downRes = await originalFetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: fedEmail, password: fedPassword }),
+    });
+    assert.equal(downRes.status, 503);
+
+    // 4. Broker rejected order and upstream HTTP 500 NEVER create local positions or fake fills
+    mockOpenMode = 'rejected';
+    const rejOrdRes = await originalFetch(`${baseUrl}/api/trading/orders`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-Idempotency-Key': 'idem-rej-001',
+      },
+      body: JSON.stringify({ accountId: cfdAccountId, symbol: 'EURUSD', side: 'buy', type: 'market', volume: 0.1 }),
+    });
+    assert.ok(rejOrdRes.status >= 400);
+    assert.equal((await store.listPositionsByAccount(cfdAccountId)).length, 0);
+
+    mockOpenMode = 'error500';
+    const errOrdRes = await originalFetch(`${baseUrl}/api/trading/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ accountId: cfdAccountId, symbol: 'EURUSD', side: 'buy', type: 'market', volume: 0.1 }),
+    });
+    assert.ok(errOrdRes.status >= 400);
+    assert.equal((await store.listPositionsByAccount(cfdAccountId)).length, 0);
+
+    // 5. Stale quote (>60s) rejects market order before contacting broker
+    mockOpenMode = 'fill';
+    const openCallsBeforeStale = upstreamCalls.filter((c) => c.path === CANONICAL_TRADE_DERIV_PATHS.internalPositionOpen).length;
+    if (liveQuoteRef) liveQuoteRef.timestamp = new Date(Date.now() - 120_000).toISOString();
+    const staleRes = await originalFetch(`${baseUrl}/api/trading/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ accountId: cfdAccountId, symbol: 'EURUSD', side: 'buy', type: 'market', volume: 0.1 }),
+    });
+    assert.ok(staleRes.status >= 400);
+    const staleJson = (await staleRes.json()) as any;
+    assert.ok(String(staleJson.error || '').toLowerCase().includes('stale'));
+    assert.equal(
+      upstreamCalls.filter((c) => c.path === CANONICAL_TRADE_DERIV_PATHS.internalPositionOpen).length,
+      openCallsBeforeStale
+    );
+    if (liveQuoteRef) liveQuoteRef.timestamp = new Date().toISOString();
+
+    // 6. Broker-confirmed open sends X-Idempotency-Key & stores broker positionUid
+    const openRes = await originalFetch(`${baseUrl}/api/trading/orders`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-Idempotency-Key': 'idem-open-auth-1',
+      },
+      body: JSON.stringify({ accountId: cfdAccountId, symbol: 'EURUSD', side: 'buy', type: 'market', volume: 0.1 }),
+    });
+    assert.equal(openRes.status, 201);
+    const openJson = (await openRes.json()) as any;
+    assert.equal(openJson.position.externalPositionId, 'td-pos-uid-9001');
+    const lastOpenCall = [...upstreamCalls]
+      .reverse()
+      .find((c) => c.path === CANONICAL_TRADE_DERIV_PATHS.internalPositionOpen);
+    assert.equal(lastOpenCall?.headers['x-idempotency-key'], 'idem-open-auth-1');
+
+    const posId = openJson.position.id as string;
+
+    // 7. Broker-authoritative modify forwards to /modify and fails cleanly on rejection
+    mockModifyOk = false;
+    const modFail = await originalFetch(`${baseUrl}/api/trading/positions/${posId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ stopLoss: 1.09, takeProfit: 1.105 }),
+    });
+    assert.ok(modFail.status >= 400);
+
+    mockModifyOk = true;
+    const modOk = await originalFetch(`${baseUrl}/api/trading/positions/${posId}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-Idempotency-Key': 'idem-mod-auth-1',
+      },
+      body: JSON.stringify({ stopLoss: 1.09, takeProfit: 1.105 }),
+    });
+    assert.equal(modOk.status, 200);
+    const modCall = [...upstreamCalls]
+      .reverse()
+      .find((c) => c.path.includes('/td-pos-uid-9001/modify'));
+    assert.ok(modCall);
+    assert.equal(modCall.headers['x-idempotency-key'], 'idem-mod-auth-1');
+
+    // 8. Broker-authoritative close rejects cleanly on upstream 500 without deleting position, then supports partial + full close
+    mockCloseMode = 'error500';
+    const clsFail = await originalFetch(`${baseUrl}/api/trading/positions/${posId}/close`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ volume: 0.05 }),
+    });
+    assert.ok(clsFail.status >= 400);
+    assert.equal((await store.listPositionsByAccount(cfdAccountId)).length, 1);
+
+    mockCloseMode = 'ok';
+    const partCls = await originalFetch(`${baseUrl}/api/trading/positions/${posId}/close`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-Idempotency-Key': 'idem-cls-part-1',
+      },
+      body: JSON.stringify({ volume: 0.04 }),
+    });
+    assert.equal(partCls.status, 200);
+    const partJson = (await partCls.json()) as any;
+    assert.equal(partJson.history.closePrice, 1.0972);
+    assert.equal(partJson.history.profit, 18.5);
+    assert.equal(partJson.account.balance, 2518.15);
+
+    const fullCls = await originalFetch(`${baseUrl}/api/trading/positions/${posId}/close`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-Idempotency-Key': 'idem-cls-full-1',
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(fullCls.status, 200);
+    const fullJson = (await fullCls.json()) as any;
+    assert.equal(fullJson.history.profit, 22.25);
+    assert.equal(fullJson.account.balance, 2540.05);
+    assert.equal((await store.listPositionsByAccount(cfdAccountId)).length, 0);
+
+    // 9. WebSocket envelope: monotonic seq, stale quote flag, and trade:resync_required on authenticated connect
+    if (liveQuoteRef) liveQuoteRef.timestamp = new Date(Date.now() - 120_000).toISOString();
+    const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/ws?token=${encodeURIComponent(token)}`);
+    const received: Array<Record<string, any>> = [];
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for WS messages')), 3000);
+      ws.on('message', (raw) => {
+        received.push(JSON.parse(raw.toString()) as Record<string, any>);
+        if (received.length >= 2) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      ws.once('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    ws.close();
+
+    const initMsg = received.find((m) => m.type === 'init');
+    const resyncMsg = received.find((m) => m.type === 'trade:resync_required');
+    assert.ok(initMsg);
+    assert.ok(resyncMsg);
+    assert.equal(typeof initMsg.seq, 'number');
+    assert.equal(typeof initMsg.serverTime, 'string');
+    assert.equal(resyncMsg.reason, 'ws_connected');
+    assert.ok(resyncMsg.seq > initMsg.seq);
+    const eurQuote = (initMsg.quotes as Array<Record<string, any>>).find((q) => q.symbol === 'EURUSD');
+    assert.equal(eurQuote?.stale, true);
+  } finally {
+    if (liveQuoteRef && origQuoteTs !== undefined) liveQuoteRef.timestamp = origQuoteTs;
+    wsHub.close();
+    globalThis.fetch = originalFetch;
+    server.close();
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});

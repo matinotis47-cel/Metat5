@@ -44,6 +44,7 @@ export interface PlaceOrderParams {
   takeProfit?: number | null;
   deviation?: number;
   comment?: string;
+  idempotencyKey?: string;
 }
 
 export interface ModifyPositionParams {
@@ -51,6 +52,7 @@ export interface ModifyPositionParams {
   position: PositionRecord;
   stopLoss: number | null;
   takeProfit: number | null;
+  idempotencyKey?: string;
 }
 
 export interface ClosePositionParams {
@@ -58,6 +60,7 @@ export interface ClosePositionParams {
   position: PositionRecord;
   volume?: number;
   ledgerEventType?: 'partial_close' | 'full_close' | 'stop_out_close';
+  idempotencyKey?: string;
 }
 
 export interface IBrokerAdapter {
