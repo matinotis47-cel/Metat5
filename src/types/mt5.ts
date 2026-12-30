@@ -1,0 +1,250 @@
+export type AccountVisibilityMode = 'hide_classification' | 'show_actual';
+export type AccountClassification = 'demo' | 'real';
+export type AdapterType = 'metaapi' | 'oanda' | 'alpaca' | 'paper_clearing';
+export type TradingPlatform = 'mt4' | 'mt5';
+export type ExecutionEngine = 'METAAPI_G1' | 'WINDOWS_VPS' | 'NONE';
+
+export interface UserPreferences {
+  theme?: 'light' | 'dark' | 'system' | 'pure_black';
+  chartColorScheme?: 'color_on_white' | 'black_on_white' | 'green_on_black' | 'custom';
+  chartType?: 'candlesticks' | 'bars' | 'line';
+  showOhlc?: boolean;
+  showAskLine?: boolean;
+  showTradeLevels?: boolean;
+  showVolumes?: boolean;
+  oneClickTrading?: boolean;
+  confirmChartTrades?: boolean;
+  defaultLotSize?: number;
+  defaultDeviation?: number;
+  confirmOrders?: boolean;
+  quoteSounds?: boolean;
+  vibration?: boolean;
+  advancedQuotes?: boolean;
+  symbolLogos?: boolean;
+  accountInfoInBottomMenu?: boolean;
+  enableNews?: boolean;
+  tabletInterface?: boolean;
+  alwaysOnDisplay?: boolean;
+  lockScreen?: boolean;
+  mql5Login?: string | null;
+}
+
+export interface UserProfile {
+  id: string;
+  email: string;
+  fullName: string;
+  roleId: string;
+  roleName: string;
+  status: 'active' | 'suspended' | 'pending';
+  watchlistSymbols: string[];
+  preferences: UserPreferences;
+  lastLoginAt: string | null;
+  lastActivityAt: string | null;
+  createdAt: string;
+}
+
+export interface BrokerServerItem {
+  id: string;
+  brokerId: string;
+  serverName: string;
+  displayName: string;
+  platform?: TradingPlatform;
+  region: string;
+  latencyMs: number;
+  classification: AccountClassification | null;
+}
+
+export interface BrokerItem {
+  id: string;
+  code: string;
+  name: string;
+  company: string;
+  adapterType: AdapterType;
+  website: string;
+  requiresApiCredentials: boolean;
+  metaapiConfigured: boolean;
+  servers: BrokerServerItem[];
+}
+
+export interface TradingAccountClient {
+  id: string;
+  userId: string;
+  brokerId: string;
+  brokerName: string;
+  serverId: string;
+  serverName: string;
+  adapterType: AdapterType;
+  platform?: TradingPlatform;
+  metaapiCloudType?: 'cloud-g1' | 'cloud-g2' | null;
+  executionEngine?: ExecutionEngine;
+  accountNumber: string;
+  accountName: string;
+  displayAccountType: AccountClassification | null;
+  classificationHidden: boolean;
+  currency: string;
+  leverage: number;
+  balance: number;
+  credit: number;
+  equity: number;
+  margin: number;
+  freeMargin: number;
+  marginLevel: number;
+  connectionStatus: 'connected' | 'disconnected' | 'error' | 'connecting';
+  isActive: boolean;
+  isSelected: boolean;
+  lastSyncedAt: string;
+}
+
+export interface SymbolSpecClient {
+  symbol: string;
+  description: string;
+  category: 'Forex' | 'Metals' | 'Crypto' | 'Indices' | 'Stocks';
+  digits: number;
+  contractSize: number;
+  pipSize: number;
+  spreadPoints: number;
+  tickSize: number;
+  marginRate: number;
+  swapLong: number;
+  swapShort: number;
+  minVolume: number;
+  maxVolume: number;
+  volumeStep: number;
+  baseCurrency: string;
+  quoteCurrency: string;
+}
+
+export interface LiveQuoteClient {
+  symbol: string;
+  bid: number;
+  ask: number;
+  spread: number;
+  high: number;
+  low: number;
+  open: number;
+  changePct: number;
+  timestamp: string;
+  direction: 'up' | 'down' | 'flat';
+  feedSource: string;
+}
+
+export interface CandleBarClient {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface PositionClient {
+  id: string;
+  ticketNumber: number;
+  accountId: string;
+  symbol: string;
+  side: 'buy' | 'sell';
+  volume: number;
+  openPrice: number;
+  currentPrice: number;
+  stopLoss: number | null;
+  takeProfit: number | null;
+  swap: number;
+  commission: number;
+  profit: number;
+  comment: string;
+  openedAt: string;
+}
+
+export interface OrderClient {
+  id: string;
+  ticketNumber: number;
+  accountId: string;
+  symbol: string;
+  side: 'buy' | 'sell';
+  type:
+    | 'market'
+    | 'buy_limit'
+    | 'sell_limit'
+    | 'buy_stop'
+    | 'sell_stop'
+    | 'buy_stop_limit'
+    | 'sell_stop_limit';
+  volume: number;
+  requestedPrice: number;
+  stopLoss: number | null;
+  takeProfit: number | null;
+  deviation: number;
+  comment: string;
+  status: 'pending' | 'filled' | 'cancelled' | 'rejected' | 'expired';
+  filledPrice: number | null;
+  filledAt: string | null;
+  createdAt: string;
+}
+
+export interface HistoryDealClient {
+  id: string;
+  dealTicket: number;
+  orderTicket: number;
+  positionTicket: number;
+  accountId: string;
+  symbol: string;
+  side: 'buy' | 'sell';
+  entryType: 'in' | 'out' | 'balance';
+  volume: number;
+  openPrice: number;
+  closePrice: number;
+  stopLoss: number | null;
+  takeProfit: number | null;
+  swap: number;
+  commission: number;
+  profit: number;
+  comment: string;
+  openedAt: string;
+  closedAt: string;
+}
+
+export interface NotificationClient {
+  id: string;
+  title: string;
+  body: string;
+  category: 'trade' | 'account' | 'system' | 'security';
+  isRead: boolean;
+  createdAt: string;
+}
+
+export interface JournalLogClient {
+  id: string;
+  source: string;
+  level: 'info' | 'warn' | 'error';
+  message: string;
+  createdAt: string;
+}
+
+export type Mt5Tab =
+  | 'quotes'
+  | 'chart'
+  | 'trade'
+  | 'history'
+  | 'messages'
+  | 'settings'
+  | 'news'
+  | 'mailbox'
+  | 'journal'
+  | 'calendar'
+  | 'community'
+  | 'algo'
+  | 'guide'
+  | 'about';
+
+export type SettingsSubView =
+  | 'root'
+  | 'general'
+  | 'quotes'
+  | 'charts'
+  | 'trading'
+  | 'messages'
+  | 'journal'
+  | 'security'
+  | 'news'
+  | 'interface'
+  | 'about';

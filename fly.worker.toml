@@ -1,0 +1,19 @@
+# Economical always-on persistent background worker configuration for Fly.io
+# Deploy with: fly deploy --config fly.worker.toml
+app = "metat5-strategy-worker"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile.worker"
+
+[env]
+  NODE_ENV = "production"
+  STRATEGY_WORKER_ID = "backend-strategy-worker-01"
+  WORKER_REGION = "Fly-iad"
+  STRATEGY_TICK_INTERVAL_MS = "15000"
+  HEARTBEAT_INTERVAL_MS = "30000"
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory_mb = 512

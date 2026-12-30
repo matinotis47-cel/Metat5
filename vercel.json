@@ -1,0 +1,38 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "version": 2,
+  "framework": "vite",
+  "installCommand": "npm install",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "functions": {
+    "api/index.ts": {
+      "maxDuration": 30,
+      "includeFiles": "{public/assets/aistudio/*.txt,mt5-ea/**,db/migrations/**}"
+    }
+  },
+  "crons": [
+    {
+      "path": "/api/cron/worker-health",
+      "schedule": "0 0 * * *"
+    },
+    {
+      "path": "/api/cron/strategy-reconcile",
+      "schedule": "0 1 * * *"
+    }
+  ],
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/index.ts"
+    },
+    {
+      "source": "/auth/callback/?",
+      "destination": "/api/index.ts"
+    },
+    {
+      "source": "/((?!api/|auth/callback).*)",
+      "destination": "/index.html"
+    }
+  ]
+}

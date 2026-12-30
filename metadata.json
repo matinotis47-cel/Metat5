@@ -1,0 +1,6 @@
+{
+  "name": "MetaTrader 5 Mobile Terminal",
+  "description": "Production MetaTrader 5 mobile trading terminal with multi-broker connectivity, live market quotes, interactive charts, and secure administration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

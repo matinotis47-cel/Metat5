@@ -1,0 +1,32 @@
+{
+  "name": "XMT-MT5",
+  "version": "1.0.0",
+  "platform": "MetaTrader 5",
+  "strict": true,
+  "entrypoint": "Experts\\XMT_Configurable_EA.mq5",
+  "includes": [
+    "Include\\XMT\\Core\\AccountIdentity.mqh",
+    "Include\\XMT\\Core\\Authorization.mqh",
+    "Include\\XMT\\Core\\ConfigManager.mqh",
+    "Include\\XMT\\Core\\EAController.mqh",
+    "Include\\XMT\\Core\\StateManager.mqh",
+    "Include\\XMT\\Market\\MarketData.mqh",
+    "Include\\XMT\\Market\\MarketFilters.mqh",
+    "Include\\XMT\\Market\\SymbolScanner.mqh",
+    "Include\\XMT\\Strategies\\IStrategy.mqh",
+    "Include\\XMT\\Strategies\\TrendStrategy.mqh",
+    "Include\\XMT\\Strategies\\BreakoutStrategy.mqh",
+    "Include\\XMT\\Strategies\\MeanReversionStrategy.mqh",
+    "Include\\XMT\\Strategies\\MomentumStrategy.mqh",
+    "Include\\XMT\\Trading\\SignalEngine.mqh",
+    "Include\\XMT\\Trading\\RiskManager.mqh",
+    "Include\\XMT\\Trading\\PositionSizer.mqh",
+    "Include\\XMT\\Trading\\ExecutionEngine.mqh",
+    "Include\\XMT\\Trading\\PositionManager.mqh",
+    "Include\\XMT\\Integration\\APIClient.mqh",
+    "Include\\XMT\\Integration\\Heartbeat.mqh",
+    "Include\\XMT\\Integration\\EventReporter.mqh",
+    "Include\\XMT\\Utilities\\Logger.mqh",
+    "Include\\XMT\\Utilities\\Validation.mqh"
+  ]
+}

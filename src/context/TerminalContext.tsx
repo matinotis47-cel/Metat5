@@ -1,0 +1,660 @@
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import type {
+  AccountVisibilityMode,
+  BrokerItem,
+  HistoryDealClient,
+  JournalLogClient,
+  LiveQuoteClient,
+  Mt5Tab,
+  NotificationClient,
+  OrderClient,
+  PositionClient,
+  SettingsSubView,
+  SymbolSpecClient,
+  TradingAccountClient,
+  UserPreferences,
+  UserProfile,
+} from '../types/mt5';
+
+interface TerminalContextValue {
+  token: string | null;
+  adminToken: string | null;
+  adminProfile: { id: string; email: string; fullName: string; roleName: string } | null;
+  user: UserProfile | null;
+  accounts: TradingAccountClient[];
+  activeAccount: TradingAccountClient | null;
+  brokers: BrokerItem[];
+  specs: Record<string, SymbolSpecClient>;
+  quotes: Record<string, LiveQuoteClient>;
+  positions: PositionClient[];
+  orders: OrderClient[];
+  history: HistoryDealClient[];
+  notifications: NotificationClient[];
+  journalLogs: JournalLogClient[];
+  accountVisibilityMode: AccountVisibilityMode;
+  wsConnected: boolean;
+  metaquotesId: string;
+
+  activeTab: Mt5Tab;
+  setActiveTab: (tab: Mt5Tab) => void;
+  settingsView: SettingsSubView;
+  setSettingsView: (view: SettingsSubView) => void;
+  selectedSymbol: string;
+  setSelectedSymbol: (symbol: string) => void;
+  chartTimeframe: string;
+  setChartTimeframe: (tf: string) => void;
+
+  drawerOpen: boolean;
+  setDrawerOpen: (open: boolean) => void;
+  accountManagerOpen: boolean;
+  setAccountManagerOpen: (open: boolean) => void;
+  brokerLoginOpen: boolean;
+  setBrokerLoginOpen: (open: boolean) => void;
+  mql5AuthOpen: boolean;
+  setMql5AuthOpen: (open: boolean) => void;
+  newOrderSymbol: string | null;
+  setNewOrderSymbol: (symbol: string | null) => void;
+  adminLoginOpen: boolean;
+  setAdminLoginOpen: (open: boolean) => void;
+  adminDashboardOpen: boolean;
+  setAdminDashboardOpen: (open: boolean) => void;
+  recordQuotesAdminTap: () => void;
+  resetQuotesAdminTap: () => void;
+
+  isDark: boolean;
+  isPureBlack: boolean;
+  setTheme: (theme: 'light' | 'dark' | 'system' | 'pure_black') => Promise<void>;
+  updatePreferences: (patch: Partial<UserPreferences>, watchlistSymbols?: string[]) => Promise<void>;
+  loginWithToken: (token: string, user: UserProfile) => Promise<void>;
+  logout: () => Promise<void>;
+  setAdminSession: (
+    token: string | null,
+    admin: { id: string; email: string; fullName: string; roleName: string } | null
+  ) => void;
+  refreshTradingState: () => Promise<void>;
+  refreshAccounts: () => Promise<void>;
+  refreshBrokers: () => Promise<void>;
+  selectAccount: (accountId: string) => Promise<void>;
+  apiFetch: (url: string, init?: RequestInit, useAdminToken?: boolean) => Promise<Response>;
+}
+
+const TerminalContext = createContext<TerminalContextValue | null>(null);
+
+function deriveMetaquotesId(seed?: string | null): string {
+  if (!seed) return '6AFB9334';
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < seed.length; i++) {
+    hash ^= seed.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).toUpperCase().padStart(8, '0').slice(0, 8);
+}
+
+export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  // Tokens held strictly in React state (never localStorage/sessionStorage)
+  const [token, setToken] = useState<string | null>(null);
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [adminProfile, setAdminProfile] = useState<{
+    id: string;
+    email: string;
+    fullName: string;
+    roleName: string;
+  } | null>(null);
+
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [accounts, setAccounts] = useState<TradingAccountClient[]>([]);
+  const [activeAccount, setActiveAccount] = useState<TradingAccountClient | null>(null);
+  const [brokers, setBrokers] = useState<BrokerItem[]>([]);
+  const [specs, setSpecs] = useState<Record<string, SymbolSpecClient>>({});
+  const [quotes, setQuotes] = useState<Record<string, LiveQuoteClient>>({});
+  const [positions, setPositions] = useState<PositionClient[]>([]);
+  const [orders, setOrders] = useState<OrderClient[]>([]);
+  const [history, setHistory] = useState<HistoryDealClient[]>([]);
+  const [notifications, setNotifications] = useState<NotificationClient[]>([]);
+  const [journalLogs, setJournalLogs] = useState<JournalLogClient[]>([]);
+  const [accountVisibilityMode, setAccountVisibilityMode] =
+    useState<AccountVisibilityMode>('hide_classification');
+  const [wsConnected, setWsConnected] = useState(false);
+
+  const [activeTab, setActiveTab] = useState<Mt5Tab>('quotes');
+  const [settingsView, setSettingsView] = useState<SettingsSubView>('root');
+  const [selectedSymbol, setSelectedSymbol] = useState<string>('Step Index');
+  const [chartTimeframe, setChartTimeframe] = useState<string>('M5');
+
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [accountManagerOpen, setAccountManagerOpen] = useState(false);
+  const [brokerLoginOpen, setBrokerLoginOpen] = useState(false);
+  const [mql5AuthOpen, setMql5AuthOpen] = useState(false);
+  const [newOrderSymbol, setNewOrderSymbol] = useState<string | null>(null);
+  const [adminLoginOpen, setAdminLoginOpen] = useState(false);
+  const [adminDashboardOpen, setAdminDashboardOpen] = useState(false);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const wsConnectedRef = useRef(false);
+  const wsFailuresRef = useRef(0);
+  const lastInitialMarketKeyRef = useRef<string | null>(null);
+  const quotesTapCountRef = useRef(0);
+  const lastQuotesTapAtRef = useRef(0);
+  const activeAccountIdRef = useRef<string | null>(null);
+  activeAccountIdRef.current = activeAccount?.id ?? null;
+
+  const resetQuotesAdminTap = useCallback(() => {
+    quotesTapCountRef.current = 0;
+  }, []);
+
+  const recordQuotesAdminTap = useCallback(() => {
+    const now = Date.now();
+    if (now - lastQuotesTapAtRef.current > 4000) {
+      quotesTapCountRef.current = 0;
+    }
+    lastQuotesTapAtRef.current = now;
+    quotesTapCountRef.current += 1;
+
+    if (quotesTapCountRef.current >= 20) {
+      quotesTapCountRef.current = 0;
+      setAdminLoginOpen(true);
+    }
+  }, []);
+
+  const apiFetch = useCallback(
+    async (url: string, init: RequestInit = {}, useAdminToken = false): Promise<Response> => {
+      const activeTok = useAdminToken ? adminToken : token;
+      const headers = new Headers(init.headers);
+      if (activeTok) {
+        headers.set('Authorization', `Bearer ${activeTok}`);
+      }
+      if (typeof init.body === 'string' && !headers.has('Content-Type')) {
+        headers.set('Content-Type', 'application/json');
+      }
+      return fetch(url, { ...init, headers });
+    },
+    [token, adminToken]
+  );
+
+  // Sync theme to document root (Pure Black default matching uploaded Android MT5 screenshots)
+  const themePref = user?.preferences?.theme ?? 'pure_black';
+  const [systemDark, setSystemDark] = useState(true);
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    setSystemDark(mq.matches);
+    const handler = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    mq.addEventListener('change', handler);
+    return () => mq.removeEventListener('change', handler);
+  }, []);
+
+  const isPureBlack = themePref === 'pure_black';
+  const isDark =
+    themePref === 'pure_black' ||
+    themePref === 'dark' ||
+    (themePref === 'system' && systemDark);
+  useEffect(() => {
+    if (isDark) {
+      document.documentElement.classList.add('dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+    }
+  }, [isDark]);
+
+  const metaquotesId = deriveMetaquotesId(user?.id);
+
+  const refreshAccounts = useCallback(
+    async (overrideToken?: string) => {
+      const tok = overrideToken ?? token;
+      if (!tok) return;
+      const res = await fetch('/api/brokers/accounts', {
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          accounts: TradingAccountClient[];
+          accountClassificationVisibility: AccountVisibilityMode;
+        };
+        setAccounts(data.accounts);
+        setAccountVisibilityMode(data.accountClassificationVisibility);
+        const sel = data.accounts.find((a) => a.isSelected) ?? data.accounts[0] ?? null;
+        setActiveAccount(sel);
+      }
+    },
+    [token]
+  );
+
+  const refreshBrokers = useCallback(
+    async (overrideToken?: string) => {
+      const tok = overrideToken ?? token;
+      if (!tok) return;
+      const res = await fetch('/api/brokers', {
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { brokers: BrokerItem[] };
+        setBrokers(data.brokers);
+      }
+    },
+    [token]
+  );
+
+  const refreshTradingState = useCallback(
+    async (overrideToken?: string) => {
+      const tok = overrideToken ?? token;
+      if (!tok) return;
+      const res = await fetch('/api/trading/overview', {
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          account: TradingAccountClient | null;
+          positions: PositionClient[];
+          orders: OrderClient[];
+          history: HistoryDealClient[];
+          notifications: NotificationClient[];
+          journalLogs: JournalLogClient[];
+        };
+        if (data.account) {
+          setActiveAccount(data.account);
+        }
+        setPositions(data.positions);
+        setOrders(data.orders);
+        setHistory(data.history);
+        setNotifications(data.notifications);
+        setJournalLogs(data.journalLogs);
+      }
+    },
+    [token]
+  );
+
+  const loadMarketQuotesOnly = useCallback(
+    async (overrideToken?: string, overrideAccountId?: string | null) => {
+      const tok = overrideToken ?? token;
+      if (!tok) return;
+      const accId = overrideAccountId !== undefined ? overrideAccountId : activeAccountIdRef.current;
+      const quotesUrl = accId
+        ? `/api/market/quotes?accountId=${encodeURIComponent(accId)}`
+        : '/api/market/quotes';
+      const quotesRes = await fetch(quotesUrl, { headers: { Authorization: `Bearer ${tok}` } });
+      if (quotesRes.ok) {
+        const data = (await quotesRes.json()) as { quotes: LiveQuoteClient[] };
+        const map: Record<string, LiveQuoteClient> = {};
+        for (const q of data.quotes) map[q.symbol] = q;
+        setQuotes(map);
+      }
+    },
+    [token]
+  );
+
+  const loadMarketInitial = useCallback(
+    async (overrideToken?: string, overrideAccountId?: string | null) => {
+      const tok = overrideToken ?? token;
+      if (!tok) return;
+      const accId = overrideAccountId !== undefined ? overrideAccountId : activeAccountIdRef.current;
+      const quotesUrl = accId
+        ? `/api/market/quotes?accountId=${encodeURIComponent(accId)}`
+        : '/api/market/quotes';
+      const [specsRes, quotesRes] = await Promise.all([
+        fetch('/api/market/specs', { headers: { Authorization: `Bearer ${tok}` } }),
+        fetch(quotesUrl, { headers: { Authorization: `Bearer ${tok}` } }),
+      ]);
+      if (specsRes.ok) {
+        const data = (await specsRes.json()) as { specs: SymbolSpecClient[] };
+        const map: Record<string, SymbolSpecClient> = {};
+        for (const s of data.specs) map[s.symbol] = s;
+        setSpecs(map);
+      }
+      if (quotesRes.ok) {
+        const data = (await quotesRes.json()) as { quotes: LiveQuoteClient[] };
+        const map: Record<string, LiveQuoteClient> = {};
+        for (const q of data.quotes) map[q.symbol] = q;
+        setQuotes(map);
+      }
+    },
+    [token]
+  );
+
+  useEffect(() => {
+    if (token && activeAccount?.id) {
+      const fetchKey = `${token}:${activeAccount.id}`;
+      if (lastInitialMarketKeyRef.current === fetchKey) return;
+      lastInitialMarketKeyRef.current = fetchKey;
+      void loadMarketInitial(token, activeAccount.id);
+    }
+  }, [token, activeAccount?.id, loadMarketInitial]);
+
+  const loginWithToken = useCallback(
+    async (newToken: string, newUser: UserProfile) => {
+      setToken(newToken);
+      setUser(newUser);
+      if (newUser.watchlistSymbols && newUser.watchlistSymbols.length > 0) {
+        setSelectedSymbol(newUser.watchlistSymbols[0]);
+      }
+      lastInitialMarketKeyRef.current = `${newToken}:initial`;
+      await Promise.all([
+        loadMarketInitial(newToken),
+        refreshBrokers(newToken),
+        refreshAccounts(newToken),
+        refreshTradingState(newToken),
+      ]);
+    },
+    [loadMarketInitial, refreshBrokers, refreshAccounts, refreshTradingState]
+  );
+
+  const logout = useCallback(async () => {
+    if (token) {
+      await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    }
+    await fetch('/api/auth/sso/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+    if (wsRef.current) {
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+    setToken(null);
+    setAdminToken(null);
+    setAdminProfile(null);
+    setAdminDashboardOpen(false);
+    setUser(null);
+    setAccounts([]);
+    setActiveAccount(null);
+    setPositions([]);
+    setOrders([]);
+    setHistory([]);
+    setNotifications([]);
+    setJournalLogs([]);
+  }, [token, apiFetch]);
+
+  // Silent TRADE DERIV SSO session cookie hydration (zero tokens in postMessage or localStorage)
+  const ssoHydratedRef = useRef(false);
+  useEffect(() => {
+    let cancelled = false;
+    const hydrateFromSsoCookie = async () => {
+      try {
+        const res = await fetch('/api/auth/sso/session', { credentials: 'include' });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as {
+          authenticated?: boolean;
+          token?: string;
+          user?: UserProfile;
+        };
+        if (!cancelled && data.authenticated && data.token && data.user) {
+          await loginWithToken(data.token, data.user);
+        }
+      } catch {
+        // Ignore transient session check failures
+      }
+    };
+
+    if (!token && !ssoHydratedRef.current) {
+      ssoHydratedRef.current = true;
+      void hydrateFromSsoCookie();
+    }
+
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      if (event.data && typeof event.data === 'object' && event.data.type === 'OAUTH_AUTH_SUCCESS') {
+        void hydrateFromSsoCookie();
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('message', onMessage);
+    };
+  }, [token, loginWithToken]);
+
+  const setAdminSession = useCallback(
+    (
+      newAdminToken: string | null,
+      admin: { id: string; email: string; fullName: string; roleName: string } | null
+    ) => {
+      setAdminToken(newAdminToken);
+      setAdminProfile(admin);
+    },
+    []
+  );
+
+  const updatePreferences = useCallback(
+    async (patch: Partial<UserPreferences>, watchlistSymbols?: string[]) => {
+      if (!token || !user) return;
+      const nextPrefs = { ...user.preferences, ...patch };
+      setUser({
+        ...user,
+        preferences: nextPrefs,
+        watchlistSymbols: watchlistSymbols ?? user.watchlistSymbols,
+      });
+      await apiFetch('/api/auth/preferences', {
+        method: 'PATCH',
+        body: JSON.stringify({ preferences: patch, watchlistSymbols }),
+      });
+    },
+    [token, user, apiFetch]
+  );
+
+  const setTheme = useCallback(
+    async (theme: 'light' | 'dark' | 'system' | 'pure_black') => {
+      await updatePreferences({ theme });
+    },
+    [updatePreferences]
+  );
+
+  const selectAccount = useCallback(
+    async (accountId: string) => {
+      const res = await apiFetch(`/api/brokers/accounts/${accountId}/select`, {
+        method: 'POST',
+      });
+      if (res.ok) {
+        await refreshAccounts();
+        await refreshTradingState();
+      }
+    },
+    [apiFetch, refreshAccounts, refreshTradingState]
+  );
+
+  // WebSocket real-time streaming + fallback polling when WS unavailable (e.g. Vercel serverless)
+  useEffect(() => {
+    if (!token) return;
+
+    let cancelled = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const connectWs = () => {
+      if (cancelled) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`;
+      let opened = false;
+      try {
+        const ws = new WebSocket(wsUrl);
+        wsRef.current = ws;
+
+        ws.onopen = () => {
+          opened = true;
+          wsFailuresRef.current = 0;
+          wsConnectedRef.current = true;
+          setWsConnected(true);
+        };
+
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data as string);
+            if (msg.type === 'init') {
+              if (Array.isArray(msg.quotes)) {
+                const map: Record<string, LiveQuoteClient> = {};
+                for (const q of msg.quotes) map[q.symbol] = q;
+                setQuotes(map);
+              }
+              if (msg.accountClassificationVisibility) {
+                setAccountVisibilityMode(msg.accountClassificationVisibility);
+              }
+            } else if (msg.type === 'tick' && msg.quote) {
+              setQuotes((prev) => ({ ...prev, [msg.quote.symbol]: msg.quote }));
+            } else if (msg.type === 'trade:update' || msg.type === 'ea:update') {
+              void refreshTradingState();
+              void refreshAccounts();
+            } else if (msg.type === 'account:equity') {
+              setActiveAccount((prev) =>
+                prev && prev.id === msg.accountId
+                  ? {
+                      ...prev,
+                      equity: msg.equity,
+                      margin: msg.margin,
+                      freeMargin: msg.freeMargin,
+                      marginLevel: msg.marginLevel,
+                    }
+                  : prev
+              );
+            } else if (msg.type === 'settings:visibility') {
+              setAccountVisibilityMode(msg.accountClassificationVisibility);
+              void refreshAccounts();
+              void refreshBrokers();
+              void refreshTradingState();
+            }
+          } catch {
+            // ignore parse issues
+          }
+        };
+
+        ws.onclose = () => {
+          wsConnectedRef.current = false;
+          setWsConnected(false);
+          if (!cancelled) {
+            if (!opened) {
+              wsFailuresRef.current += 1;
+              // Serverless deployments (e.g. Vercel) do not terminate WebSockets; stop retrying after 3 failed handshakes
+              if (wsFailuresRef.current >= 3) {
+                return;
+              }
+            }
+            const delay = Math.min(60_000, Math.round(3000 * 2 ** Math.min(4, wsFailuresRef.current)));
+            reconnectTimer = setTimeout(connectWs, delay);
+          }
+        };
+
+        ws.onerror = () => {
+          ws.close();
+        };
+      } catch {
+        wsConnectedRef.current = false;
+        setWsConnected(false);
+      }
+    };
+
+    connectWs();
+
+    // Fallback HTTP sync if deployed on serverless environment without persistent WS
+    const fallbackInterval = setInterval(() => {
+      if (!wsConnectedRef.current && document.visibilityState === 'visible') {
+        void loadMarketQuotesOnly();
+        void refreshTradingState();
+      }
+    }, 12_000);
+
+    return () => {
+      cancelled = true;
+      wsConnectedRef.current = false;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      clearInterval(fallbackInterval);
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+    };
+  }, [token, loadMarketQuotesOnly, refreshTradingState, refreshAccounts, refreshBrokers]);
+
+  useEffect(() => {
+    if (!token || !activeAccount || activeAccount.connectionStatus !== 'connecting') {
+      return;
+    }
+    let cancelled = false;
+    let attempts = 0;
+    const timer = setInterval(async () => {
+      if (cancelled || attempts >= 8) {
+        clearInterval(timer);
+        return;
+      }
+      attempts += 1;
+      try {
+        const res = await fetch(`/api/brokers/accounts/${activeAccount.id}/sync`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as { connectionStatus?: string };
+        if (data.connectionStatus && data.connectionStatus !== 'connecting') {
+          clearInterval(timer);
+          await Promise.all([refreshAccounts(), refreshTradingState()]);
+        }
+      } catch {
+        // Ignore transient background sync error
+      }
+    }, 6000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [token, activeAccount?.id, activeAccount?.connectionStatus, refreshAccounts, refreshTradingState]);
+
+  return (
+    <TerminalContext.Provider
+      value={{
+        token,
+        adminToken,
+        adminProfile,
+        user,
+        accounts,
+        activeAccount,
+        brokers,
+        specs,
+        quotes,
+        positions,
+        orders,
+        history,
+        notifications,
+        journalLogs,
+        accountVisibilityMode,
+        wsConnected,
+        metaquotesId,
+        activeTab,
+        setActiveTab,
+        settingsView,
+        setSettingsView,
+        selectedSymbol,
+        setSelectedSymbol,
+        chartTimeframe,
+        setChartTimeframe,
+        drawerOpen,
+        setDrawerOpen,
+        accountManagerOpen,
+        setAccountManagerOpen,
+        brokerLoginOpen,
+        setBrokerLoginOpen,
+        mql5AuthOpen,
+        setMql5AuthOpen,
+        newOrderSymbol,
+        setNewOrderSymbol,
+        adminLoginOpen,
+        setAdminLoginOpen,
+        adminDashboardOpen,
+        setAdminDashboardOpen,
+        recordQuotesAdminTap,
+        resetQuotesAdminTap,
+        isDark,
+        isPureBlack,
+        setTheme,
+        updatePreferences,
+        loginWithToken,
+        logout,
+        setAdminSession,
+        refreshTradingState,
+        refreshAccounts,
+        refreshBrokers,
+        selectAccount,
+        apiFetch,
+      }}
+    >
+      {children}
+    </TerminalContext.Provider>
+  );
+};
+
+export function useTerminal() {
+  const ctx = useContext(TerminalContext);
+  if (!ctx) throw new Error('useTerminal must be used inside TerminalProvider');
+  return ctx;
+}

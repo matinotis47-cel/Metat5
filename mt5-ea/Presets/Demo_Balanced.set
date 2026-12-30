@@ -1,0 +1,19 @@
+; XMT Configurable MT5 EA — Demo Balanced Preset
+InpEnableTrading=false
+InpEnableMonitoring=true
+InpTimerSeconds=5
+InpMagicNumber=740002
+InpRequireAdminAuthorization=true
+InpRequireExplicitLiveApproval=true
+InpEnableMarketScanner=true
+InpMaximumSymbols=20
+fixedLotSize=0.05
+riskPerTradePct=1.0
+stopLossPoints=200
+takeProfitPoints=450
+trailingStopPoints=100
+maxLotSize=1.00
+maxOpenPositions=5
+maxDailyLoss=500
+maxDrawdownPct=15
+maxSpreadPoints=35

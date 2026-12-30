@@ -1,0 +1,52 @@
+services:
+  - type: web
+    name: metat5-terminal
+    runtime: node
+    plan: starter
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: DIRECT_URL
+        sync: false
+      - key: AUTH_SECRET
+        sync: false
+      - key: ENCRYPTION_KEY
+        sync: false
+      - key: APP_URL
+        sync: false
+      - key: DERIV_APP_ID
+        value: "1089"
+      - key: DERIV_WS_URL
+        value: wss://ws.derivws.com/websockets/v3
+      - key: DEFAULT_VIRTUAL_CAPITAL
+        value: "10000"
+      - key: TRADE_DERIV_CLIENT_ID
+        sync: false
+      - key: TRADE_DERIV_CLIENT_SECRET
+        sync: false
+      - key: TRADE_DERIV_OAUTH_AUTHORIZE_URL
+        sync: false
+      - key: TRADE_DERIV_OAUTH_TOKEN_URL
+        sync: false
+      - key: TRADE_DERIV_OAUTH_USERINFO_URL
+        sync: false
+      - key: TRADE_DERIV_SCOPES
+        sync: false
+      - key: TRADE_DERIV_SSO_JWT_SECRET
+        sync: false
+      - key: TRADE_DERIV_SSO_ISSUER
+        sync: false
+      - key: TRADE_DERIV_SSO_AUDIENCE
+        sync: false
+      - key: CRON_SECRET
+        sync: false
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false

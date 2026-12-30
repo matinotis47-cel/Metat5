@@ -1,0 +1,297 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.ts';
+import { validateBody } from '../middleware/validate.ts';
+import { generateId, hashPassword, signToken, verifyPassword } from '../services/crypto.ts';
+import { store } from '../services/store.ts';
+
+export const authRouter = Router();
+
+const registerSchema = z.object({
+  email: z.string().email().max(255),
+  fullName: z.string().min(2).max(120),
+  password: z.string().min(8).max(128),
+});
+
+const loginSchema = z.object({
+  email: z.string().email().max(255),
+  password: z.string().min(1).max(128),
+});
+
+const prefsSchema = z.object({
+  watchlistSymbols: z.array(z.string().min(2).max(40)).max(50).optional(),
+  preferences: z
+    .object({
+      theme: z.enum(['light', 'dark', 'system', 'pure_black']).optional(),
+      chartColorScheme: z
+        .enum(['color_on_white', 'black_on_white', 'green_on_black', 'custom'])
+        .optional(),
+      chartType: z.enum(['candlesticks', 'bars', 'line']).optional(),
+      showOhlc: z.boolean().optional(),
+      showAskLine: z.boolean().optional(),
+      showTradeLevels: z.boolean().optional(),
+      showVolumes: z.boolean().optional(),
+      oneClickTrading: z.boolean().optional(),
+      defaultLotSize: z.number().min(0.01).max(100).optional(),
+      defaultDeviation: z.number().int().min(0).max(500).optional(),
+      confirmOrders: z.boolean().optional(),
+      confirmChartTrades: z.boolean().optional(),
+      quoteSounds: z.boolean().optional(),
+      vibration: z.boolean().optional(),
+      advancedQuotes: z.boolean().optional(),
+      symbolLogos: z.boolean().optional(),
+      accountInfoInBottomMenu: z.boolean().optional(),
+      enableNews: z.boolean().optional(),
+      tabletInterface: z.boolean().optional(),
+      alwaysOnDisplay: z.boolean().optional(),
+      lockScreen: z.boolean().optional(),
+      mql5Login: z.string().max(80).nullable().optional(),
+    })
+    .optional(),
+});
+
+const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1),
+  newPassword: z.string().min(8).max(128),
+});
+
+function sanitizeUser(user: any) {
+  const { passwordHash: _ph, ...safe } = user;
+  return safe;
+}
+
+authRouter.post('/register', validateBody(registerSchema), async (req, res) => {
+  try {
+    const adminSettings = await store.getAdminSettings();
+    if (!adminSettings.allowNewRegistrations) {
+      res.status(403).json({ error: 'New registrations are currently disabled by the administrator.' });
+      return;
+    }
+
+    const { email, fullName, password } = req.body as z.infer<typeof registerSchema>;
+    const existing = await store.getUserByEmail(email);
+    if (existing) {
+      res.status(409).json({ error: 'An account with this email already exists.' });
+      return;
+    }
+
+    const user = await store.createUser({
+      email,
+      fullName,
+      passwordHash: hashPassword(password),
+      roleName: 'trader',
+      status: 'active',
+    });
+
+    const jti = generateId();
+    const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24).toISOString();
+    await store.createSession({
+      userId: user.id,
+      tokenJti: jti,
+      isAdminSession: false,
+      ipAddress: req.ip ?? null,
+      userAgent: req.headers['user-agent'] ?? null,
+      expiresAt,
+    });
+    await store.updateUser(user.id, { lastLoginAt: new Date().toISOString() });
+    await store.recordLoginActivity({
+      userId: user.id,
+      email: user.email,
+      eventType: 'register',
+      success: true,
+      ipAddress: req.ip ?? null,
+      userAgent: req.headers['user-agent'] ?? null,
+      failureReason: null,
+    });
+    await store.createJournalLog({
+      userId: user.id,
+      accountId: null,
+      source: 'Terminal',
+      level: 'info',
+      message: `Native library initialized`,
+    });
+    const welcomeMail = [
+      { title: 'Risk warning', body: 'Trading leveraged CFDs and Forex carries high risk and may result in loss of capital.' },
+      { title: 'Rent high-speed hosting for 24/7 automated trading', body: 'Run your trading robots and signal subscriptions continuously with low-latency VPS hosting.' },
+      { title: 'Order your own robot according to your strategy', body: 'Commission custom Expert Advisors and technical indicators from experienced MQL5 developers.' },
+      { title: 'Robots and indicators can improve your trading', body: 'Explore built-in oscillators, trend overlays, and automated strategies directly in the terminal.' },
+      { title: 'Copy signals of successful traders', body: 'Monitor verified trading performance and subscribe to real-time execution signals.' },
+      { title: 'Create your own trading app', body: 'Build custom indicators and trading utilities using MQL5 development tools.' },
+      { title: 'Welcome to the trading platform', body: 'Your trading terminal profile is ready. Connect a broker server to begin monitoring markets and placing orders.' },
+    ];
+    for (const item of welcomeMail) {
+      await store.createNotification({
+        userId: user.id,
+        title: item.title,
+        body: item.body,
+        category: 'system',
+      });
+    }
+
+    const token = signToken(
+      { sub: user.id, email: user.email, role: user.roleName, jti, isAdmin: false },
+      60 * 60 * 24
+    );
+    res.status(201).json({ token, user: sanitizeUser(user) });
+  } catch (err: any) {
+    console.error('[Auth] Register error:', err);
+    if (err?.code === '23505') {
+      res.status(409).json({ error: 'An account with this email already exists.' });
+      return;
+    }
+    const detail = err?.code === '42P01'
+      ? 'Database tables are not initialized yet.'
+      : err?.message
+        ? String(err.message).slice(0, 140)
+        : 'Registration failed';
+    res.status(500).json({ error: `Registration failed: ${detail}` });
+  }
+});
+
+authRouter.post('/login', validateBody(loginSchema), async (req, res) => {
+  try {
+    const { email, password } = req.body as z.infer<typeof loginSchema>;
+    const user = await store.getUserByEmail(email);
+    if (!user || !verifyPassword(password, user.passwordHash)) {
+      await store.recordLoginActivity({
+        userId: user?.id ?? null,
+        email,
+        eventType: 'login',
+        success: false,
+        ipAddress: req.ip ?? null,
+        userAgent: req.headers['user-agent'] ?? null,
+        failureReason: 'Invalid credentials',
+      });
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+
+    if (user.status !== 'active') {
+      await store.recordLoginActivity({
+        userId: user.id,
+        email: user.email,
+        eventType: 'login',
+        success: false,
+        ipAddress: req.ip ?? null,
+        userAgent: req.headers['user-agent'] ?? null,
+        failureReason: `Account status: ${user.status}`,
+      });
+      res.status(403).json({ error: `Your account is ${user.status}. Contact support.` });
+      return;
+    }
+
+    const jti = generateId();
+    const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24).toISOString();
+    await store.createSession({
+      userId: user.id,
+      tokenJti: jti,
+      isAdminSession: false,
+      ipAddress: req.ip ?? null,
+      userAgent: req.headers['user-agent'] ?? null,
+      expiresAt,
+    });
+    const now = new Date().toISOString();
+    await store.updateUser(user.id, { lastLoginAt: now, lastActivityAt: now });
+    await store.recordLoginActivity({
+      userId: user.id,
+      email: user.email,
+      eventType: 'login',
+      success: true,
+      ipAddress: req.ip ?? null,
+      userAgent: req.headers['user-agent'] ?? null,
+      failureReason: null,
+    });
+    await store.createJournalLog({
+      userId: user.id,
+      accountId: null,
+      source: 'Network',
+      level: 'info',
+      message: `Authorized session started for ${user.email}`,
+    });
+
+    const token = signToken(
+      { sub: user.id, email: user.email, role: user.roleName, jti, isAdmin: false },
+      60 * 60 * 24
+    );
+    res.json({ token, user: sanitizeUser(user) });
+  } catch (err) {
+    console.error('[Auth] Login error:', err);
+    res.status(500).json({ error: 'Login failed' });
+  }
+});
+
+authRouter.post('/logout', requireAuth, async (req: AuthenticatedRequest, res) => {
+  if (req.auth?.jti) {
+    await store.revokeSession(req.auth.jti);
+  }
+  res.json({ ok: true });
+});
+
+authRouter.get('/me', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const user = await store.getUserById(req.auth!.sub);
+  if (!user) {
+    res.status(404).json({ error: 'User not found' });
+    return;
+  }
+  const adminSettings = await store.getAdminSettings();
+  const sessions = await store.listSessions(user.id);
+  res.json({
+    user: sanitizeUser(user),
+    accountClassificationVisibility: adminSettings.accountClassificationVisibility,
+    activeSessions: sessions
+      .filter((s) => !s.revokedAt && new Date(s.expiresAt).getTime() > Date.now())
+      .map((s) => ({
+        id: s.id,
+        ipAddress: s.ipAddress,
+        userAgent: s.userAgent,
+        lastSeenAt: s.lastSeenAt,
+        createdAt: s.createdAt,
+      })),
+  });
+});
+
+authRouter.patch(
+  '/preferences',
+  requireAuth,
+  validateBody(prefsSchema),
+  async (req: AuthenticatedRequest, res) => {
+    const user = await store.getUserById(req.auth!.sub);
+    if (!user) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    const body = req.body as z.infer<typeof prefsSchema>;
+    const updated = await store.updateUser(user.id, {
+      watchlistSymbols: body.watchlistSymbols ?? user.watchlistSymbols,
+      preferences: body.preferences ? { ...user.preferences, ...body.preferences } : user.preferences,
+    });
+    res.json({ user: sanitizeUser(updated) });
+  }
+);
+
+authRouter.post(
+  '/change-password',
+  requireAuth,
+  validateBody(changePasswordSchema),
+  async (req: AuthenticatedRequest, res) => {
+    const user = await store.getUserById(req.auth!.sub);
+    if (!user) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    const { currentPassword, newPassword } = req.body as z.infer<typeof changePasswordSchema>;
+    if (!verifyPassword(currentPassword, user.passwordHash)) {
+      res.status(400).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+    await store.updateUser(user.id, { passwordHash: hashPassword(newPassword) });
+    await store.createJournalLog({
+      userId: user.id,
+      accountId: null,
+      source: 'Security',
+      level: 'info',
+      message: 'Account password updated successfully.',
+    });
+    res.json({ ok: true });
+  }
+);
