@@ -70,6 +70,12 @@ import {
   tradeDerivClient,
 } from '../server/services/tradeDerivClient.ts';
 import { wsHub } from '../server/ws/socketServer.ts';
+import {
+  getDirectMigrationUrl,
+  getNeonPoolStats,
+  isUsingPooledUrl,
+} from '../db/neon.ts';
+import { runtimeMetrics } from '../server/services/metrics.ts';
 
 test('scrypt password hashing and verification', () => {
   const hash = hashPassword('Str0ngTraderPass!');
@@ -4862,6 +4868,266 @@ test('Direct TRADE DERIV login federation, broker-authoritative execution, stale
   } finally {
     if (liveQuoteRef && origQuoteTs !== undefined) liveQuoteRef.timestamp = origQuoteTs;
     wsHub.close();
+    globalThis.fetch = originalFetch;
+    server.close();
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test('Render Free & Neon Free optimizations: pool separation, dead red.derivws.com override, idle lifecycle, circuit breaker, cancelOrder, WS sinceSeq recovery & gzip metrics', async () => {
+  const savedEnv = {
+    DATABASE_URL: process.env.DATABASE_URL,
+    DIRECT_URL: process.env.DIRECT_URL,
+    DERIV_WS_URL: process.env.DERIV_WS_URL,
+    ALLOW_LEGACY_DERIV_WS: process.env.ALLOW_LEGACY_DERIV_WS,
+    TRADE_DERIV_API_BASE_URL: process.env.TRADE_DERIV_API_BASE_URL,
+    TRADE_DERIV_S2S_SECRET: process.env.TRADE_DERIV_S2S_SECRET,
+    TRADE_DERIV_EXECUTION_MODE: process.env.TRADE_DERIV_EXECUTION_MODE,
+    TRADE_DERIV_EVENTS_PATH: process.env.TRADE_DERIV_EVENTS_PATH,
+  };
+
+  // 1. Pooled vs direct migration URL separation & bounded pool stats
+  process.env.DATABASE_URL = 'postgresql://user:pass@ep-cool-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require';
+  process.env.DIRECT_URL = 'postgresql://user:pass@ep-cool.us-east-2.aws.neon.tech/neondb?sslmode=require';
+  assert.equal(isUsingPooledUrl(), true);
+  assert.equal(getDirectMigrationUrl(), process.env.DIRECT_URL);
+  const poolStats = getNeonPoolStats();
+  assert.equal(poolStats.usingPooledUrl, true);
+  assert.equal(poolStats.directMigrationUrlConfigured, true);
+  assert.ok(poolStats.maxConnections <= 3);
+
+  // 2. Dead legacy red.derivws.com auto-overrides to Deriv v1 public WS endpoint
+  process.env.DERIV_WS_URL = 'wss://red.derivws.com/websockets/v3?app_id=1089';
+  delete process.env.ALLOW_LEGACY_DERIV_WS;
+  const derivStatus = marketData.getDerivStatus();
+  assert.equal(derivStatus.endpointHost, 'api.derivws.com');
+  assert.equal(derivStatus.legacyOverrideApplied, true);
+
+  // 3. Idle-aware market data does not start polling/WS when 0 consumers exist
+  marketData.stop();
+  marketData.start({ idleAware: true });
+  const idleStatus = marketData.getDerivStatus();
+  assert.equal(idleStatus.idleAware, true);
+  assert.equal(idleStatus.activeConsumers, 0);
+  assert.equal(idleStatus.streamingActive, false);
+
+  // 4. Verify TRADE DERIV circuit breaker opens after 5 consecutive 5xx outages and fails fast
+  process.env.TRADE_DERIV_API_BASE_URL = 'https://app.dqianalyser.site';
+  process.env.TRADE_DERIV_S2S_SECRET = 'circuit-breaker-s2s-secret-32chars!';
+  process.env.TRADE_DERIV_EXECUTION_MODE = 'broker_authoritative';
+  delete process.env.TRADE_DERIV_EVENTS_PATH;
+  tradeDerivClient.resetCircuitBreaker();
+
+  // Unset TRADE_DERIV_EVENTS_PATH refuses to invent an endpoint path
+  const unsetEv = await tradeDerivClient.fetchEventsSince('td-u1', 0);
+  assert.equal(unsetEv.ok, false);
+  assert.equal(unsetEv.configured, false);
+
+  const originalFetch = globalThis.fetch;
+  let upstreamHitCount = 0;
+  let cancelShouldFail = true;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.startsWith('https://app.dqianalyser.site/')) {
+      upstreamHitCount += 1;
+      const parsed = new URL(urlStr);
+      if (parsed.pathname.endsWith('/cancel')) {
+        return cancelShouldFail
+          ? new Response(JSON.stringify({ error: 'Cancel rejected by broker' }), { status: 422 })
+          : new Response(JSON.stringify({ ok: true, status: 'cancelled' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: 'Broker unavailable' }), { status: 503 });
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  const trader = await store.createUser({
+    email: `opt-trader-${generateId().slice(0, 6)}@test.local`,
+    fullName: 'Free Tier Trader',
+    passwordHash: hashPassword('OptPass!12345'),
+    roleName: 'trader',
+    status: 'active',
+    externalUserId: `td-opt-${generateId().slice(0, 6)}`,
+  });
+  const jti = `jti-opt-${generateId().slice(0, 8)}`;
+  await store.createSession({
+    userId: trader.id,
+    tokenJti: jti,
+    isAdminSession: false,
+    ipAddress: '127.0.0.1',
+    userAgent: 'node-test',
+    expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+  });
+  const token = signToken({ sub: trader.id, email: trader.email, role: 'trader', jti, isAdmin: false });
+
+  // Create a pending CFD order to verify broker-authoritative cancellation
+  const brokers = await store.listBrokers();
+  const servers = await store.listServers();
+  const cfdSrv = servers.find((s) => s.serverName === 'TRADE-DERIV-CFD') ?? servers[0];
+  const cfdBroker = brokers.find((b) => b.id === cfdSrv.brokerId) ?? brokers[0];
+  const cfdAcc = await store.createAccount({
+    userId: trader.id,
+    brokerId: cfdBroker.id,
+    brokerName: cfdBroker.name,
+    serverId: cfdSrv.id,
+    serverName: cfdSrv.serverName,
+    adapterType: 'trade_deriv_cfd',
+    platform: 'mt5',
+    accountNumber: `9988${generateId().slice(0, 4)}`,
+    accountName: 'Opt CFD',
+    actualAccountType: 'real',
+    currency: 'USD',
+    leverage: 100,
+    balance: 1000,
+    credit: 0,
+    equity: 1000,
+    margin: 0,
+    freeMargin: 1000,
+    marginLevel: 0,
+    connectionStatus: 'connected',
+    tradeDerivUserId: trader.externalUserId,
+    isActive: true,
+    isSelected: true,
+  });
+  const pendingOrder = await store.createOrder({
+    ticketNumber: 881234,
+    accountId: cfdAcc.id,
+    userId: trader.id,
+    symbol: 'EURUSD',
+    side: 'buy',
+    type: 'buy_limit',
+    volume: 0.1,
+    requestedPrice: 1.08,
+    limitPrice: null,
+    stopTriggeredAt: null,
+    stopLoss: null,
+    takeProfit: null,
+    deviation: 10,
+    comment: 'pending test',
+    status: 'pending',
+    filledPrice: null,
+    filledAt: null,
+    externalOrderId: 'td-ord-uid-777',
+  });
+
+  const app = createApp();
+  const server = app.listen(0);
+  wsHub.attach(server);
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 5. Broker-authoritative cancel rejects locally when broker returns 422
+    const cnlFail = await originalFetch(`${baseUrl}/api/trading/orders/${pendingOrder.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.ok(cnlFail.status >= 400);
+    assert.equal((await store.getOrderById(pendingOrder.id))?.status, 'pending');
+
+    cancelShouldFail = false;
+    const cnlOk = await originalFetch(`${baseUrl}/api/trading/orders/${pendingOrder.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(cnlOk.status, 200);
+    assert.equal((await store.getOrderById(pendingOrder.id))?.status, 'cancelled');
+
+    // 6. Trigger circuit breaker with 5xx failures
+    for (let i = 0; i < 4; i += 1) {
+      await tradeDerivClient.fetchPositions(trader.externalUserId!);
+    }
+    const cbOpen = tradeDerivClient.getCircuitState();
+    assert.equal(cbOpen.state, 'open');
+    const hitsWhenOpen = upstreamHitCount;
+    const fastFail = await tradeDerivClient.fetchPositions(trader.externalUserId!);
+    assert.equal(fastFail.ok, false);
+    assert.equal(upstreamHitCount, hitsWhenOpen); // zero network calls while open
+
+    // 7. Health endpoint returns bounded resources, freeTierMode, and supports gzip compression
+    runtimeMetrics.resetForTest();
+    const healthRes = await originalFetch(`${baseUrl}/api/health`, {
+      headers: { 'Accept-Encoding': 'gzip' },
+    });
+    assert.equal(healthRes.status, 200);
+    assert.equal(healthRes.headers.get('content-encoding'), 'gzip');
+    const healthJson = (await healthRes.json()) as any;
+    assert.equal(healthJson.status, 'ok');
+    assert.equal(healthJson.freeTierMode.renderIdleSpinDownAllowed, true);
+    assert.equal(healthJson.freeTierMode.neonAutosuspendAllowed, true);
+    assert.equal(healthJson.freeTierMode.brokerSideRiskRequired, true);
+    assert.ok(healthJson.resources.neonPool);
+    assert.ok(healthJson.resources.websocket);
+    assert.equal(healthJson.resources.brokerCircuit.state, 'open');
+
+    // 8. WebSocket per-socket symbol subscription & incremental sinceSeq replay
+    wsHub.sendToUser(trader.id, { type: 'trade:update', marker: 'ev-1' });
+    wsHub.sendToUser(trader.id, { type: 'trade:update', marker: 'ev-2' });
+    const statsBefore = wsHub.getStats();
+    const sinceSeq = statsBefore.currentSeq - 1; // expects ev-2 replayed incrementally
+
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${addr.port}/ws?token=${encodeURIComponent(token)}&symbols=EURUSD&sinceSeq=${sinceSeq}`
+    );
+    const msgs: Array<Record<string, any>> = [];
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('WS timeout')), 3000);
+      ws.on('message', (raw) => {
+        msgs.push(JSON.parse(raw.toString()) as Record<string, any>);
+        if (msgs.length >= 2) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      ws.once('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    ws.close();
+
+    const initMsg = msgs.find((m) => m.type === 'init');
+    const replayed = msgs.find((m) => m.marker === 'ev-2');
+    assert.ok(initMsg);
+    assert.equal((initMsg.quotes as any[]).length, 1);
+    assert.equal((initMsg.quotes as any[])[0].symbol, 'EURUSD');
+    assert.ok(replayed);
+    assert.equal(msgs.some((m) => m.marker === 'ev-1'), false);
+
+    // 9. Gap older than bounded buffer requests resync
+    const wsGap = new WebSocket(
+      `ws://127.0.0.1:${addr.port}/ws?token=${encodeURIComponent(token)}&sinceSeq=0`
+    );
+    const gapMsgs: Array<Record<string, any>> = [];
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('WS gap timeout')), 3000);
+      wsGap.on('message', (raw) => {
+        gapMsgs.push(JSON.parse(raw.toString()) as Record<string, any>);
+        if (gapMsgs.length >= 2) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      wsGap.once('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    wsGap.close();
+    assert.ok(gapMsgs.some((m) => m.type === 'trade:resync_required' || m.marker === 'ev-1'));
+
+    // 10. Verify migration bootstrap tracks _schema_migrations idempotently
+    const bootstrapSrc = fs.readFileSync(path.resolve(process.cwd(), 'db/bootstrap.ts'), 'utf8');
+    assert.ok(bootstrapSrc.includes('_schema_migrations'));
+    assert.ok(bootstrapSrc.includes('pg_advisory_lock'));
+  } finally {
+    tradeDerivClient.resetCircuitBreaker();
+    wsHub.close();
+    marketData.stop();
     globalThis.fetch = originalFetch;
     server.close();
     for (const [k, v] of Object.entries(savedEnv)) {

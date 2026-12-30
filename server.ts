@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
+import { closeNeonPool } from './db/neon.ts';
 import { createApp } from './server/app.ts';
 import { logStartupConfigStatus } from './server/services/configValidation.ts';
 import { marketData } from './server/services/marketData.ts';
@@ -14,9 +15,16 @@ async function startServer() {
   const app = createApp();
   const server = http.createServer(app);
 
-  // Start live market data polling, backend strategy engine, and attach WebSocket hub
-  marketData.start();
-  strategyEngine.start(15_000);
+  // Render Free + Neon Free optimization:
+  // - Market data runs idle-aware by default (streams only while active terminal WebSocket consumers exist).
+  // - Background 15s strategy DB-polling loop stays OFF unless ENABLE_BACKGROUND_STRATEGY_ENGINE=true
+  //   so Neon PostgreSQL can autosuspend when idle. Use /api/cron/strategy-tick when scheduled execution is desired.
+  const forceAlwaysOnMarket = process.env.FORCE_ALWAYS_ON_MARKET_DATA === 'true';
+  marketData.start({ idleAware: !forceAlwaysOnMarket });
+
+  if (process.env.ENABLE_BACKGROUND_STRATEGY_ENGINE === 'true') {
+    strategyEngine.start(15_000);
+  }
   wsHub.attach(server);
 
   const isProd = process.env.NODE_ENV === 'production';
@@ -46,7 +54,9 @@ async function startServer() {
     strategyEngine.stop();
     marketData.stop();
     wsHub.close();
-    server.close(() => process.exit(0));
+    server.close(() => {
+      void closeNeonPool().finally(() => process.exit(0));
+    });
   };
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);

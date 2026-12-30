@@ -1,23 +1,25 @@
 import dotenv from 'dotenv';
 import { runDatabaseMigrations } from './bootstrap.ts';
-import { getNeonPool, isNeonConfigured } from './neon.ts';
+import { createPoolForUrl, getDirectMigrationUrl, isNeonConfigured } from './neon.ts';
 
 dotenv.config();
 
 async function main() {
   const isOptional = process.argv.includes('--optional');
+  const migrationUrl = getDirectMigrationUrl();
 
-  if (!isNeonConfigured()) {
+  if (!isNeonConfigured() && !migrationUrl) {
     if (isOptional) {
-      console.log('[Migrate] DATABASE_URL/POSTGRES_URL not set at build time; skipping build-time migration (runtime auto-init enabled).');
+      console.log('[Migrate] DATABASE_URL/DIRECT_URL not set at build time; skipping build-time migration (runtime auto-init enabled).');
       return;
     }
-    console.error('DATABASE_URL is not configured. Set DATABASE_URL in your environment to migrate Neon PostgreSQL.');
+    console.error('DATABASE_URL or DIRECT_URL is not configured. Set it in your environment to migrate Neon PostgreSQL.');
     process.exit(1);
   }
 
+  const migrationPool = migrationUrl ? createPoolForUrl(migrationUrl, 1) : undefined;
   try {
-    const result = await runDatabaseMigrations();
+    const result = await runDatabaseMigrations(migrationPool);
     if (result.applied.length > 0) {
       console.log(`Applied ${result.applied.length} Neon PostgreSQL migration(s): ${result.applied.join(', ')}`);
     } else {
@@ -31,9 +33,8 @@ async function main() {
       process.exitCode = 1;
     }
   } finally {
-    const pool = getNeonPool();
-    if (pool) {
-      await pool.end().catch(() => {});
+    if (migrationPool) {
+      await migrationPool.end().catch(() => {});
     }
   }
 }

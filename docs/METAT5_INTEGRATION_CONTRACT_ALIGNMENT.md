@@ -93,4 +93,20 @@ Because `docs/METAT5_INTEGRATION_CONTRACT.md` is not present in this workspace, 
 4. Exact request/response schemas and HTTP status codes for `/api/metat5/internal/positions/*`, `/api/metat5/internal/orders`, `/api/metat5/internal/reconcile`, and `/api/metat5/internal/funds/transfer`.
 5. Exact coordinated logout webhook/endpoint (if any) when a user signs out on TRADE DERIV or METAT5.
 6. **Direct customer credential login endpoint** (`TRADE_DERIV_AUTH_LOGIN_PATH`): unset by default because no verified path is documented in this workspace. Supply the exact TRADE DERIV endpoint path, request body (`email`, `password`), and status codes (`401` invalid credentials, `403` disabled account) to activate direct broker-federated login in `POST /api/auth/login`.
-7. **Broker-authoritative execution & realtime feed contract**: when `TRADE_DERIV_API_BASE_URL` and `TRADE_DERIV_S2S_SECRET` are set in `broker_authoritative` mode, METAT5 forwards `placeOrder`, `modifyPosition`, and `closePosition` directly to `/api/metat5/internal/*` with `X-Idempotency-Key` and never falls back to local execution on rejection/failure. Confirm exact response keys (`status`, `positionUid`, `filledPrice`, `closePrice`, `realizedPnl`, `commission`, `swap`, `balanceAfter`) and any TRADE DERIV server-push WebSocket event URL for sub-second broker-side updates.
+7. **Broker-authoritative execution & realtime feed contract**: when `TRADE_DERIV_API_BASE_URL` and `TRADE_DERIV_S2S_SECRET` are set in `broker_authoritative` mode, METAT5 forwards `placeOrder`, `modifyPosition`, `closePosition`, and `cancelPendingOrder` directly to `/api/metat5/internal/*` with `X-Idempotency-Key` and never falls back to local execution on rejection/failure. Confirm exact response keys (`status`, `positionUid`, `filledPrice`, `closePrice`, `realizedPnl`, `commission`, `swap`, `balanceAfter`) and any TRADE DERIV server-push WebSocket event URL or incremental `TRADE_DERIV_EVENTS_PATH` for sub-second broker-side updates.
+
+## 6. Live Production Probe Findings (2026-12-30)
+
+- **`https://metat5.onrender.com/api/health`** (HTTP `200`):
+  - Running recent code exposing `integrationConfig`, `directBrokerLogin`, `executionMode`, and `canonicalTradeDerivPaths`.
+  - **Config blockers on Render**: `ENCRYPTION_KEY`, `METAT5_SSO_SHARED_SECRET`, `METAT5_SSO_ISSUER`, `METAT5_SSO_AUDIENCE`, `TRADE_DERIV_API_BASE_URL`, `TRADE_DERIV_S2S_SECRET`, and `TRADE_DERIV_AUTH_LOGIN_PATH` are all missing/unset.
+  - **Market-data blocker on Render**: `DERIV_WS_URL` is currently set to deprecated `wss://red.derivws.com/websockets/v3?app_id=1089`, which returns HTTP `530` (`liveDerivQuotesCount: 0`). New code auto-overrides dead `red.derivws.com` to `wss://api.derivws.com/trading/v1/options/ws/public` unless `ALLOW_LEGACY_DERIV_WS=true`.
+- **`https://app.dqianalyser.site/api/health`** (HTTP `200`):
+  - TRADE DERIV's own database reports `ok: false`, `errorCode: "DATABASE_SCHEMA_ERROR"`.
+  - TRADE DERIV's own Deriv feed reports `connected: false` on legacy `wss://red.derivws.com/websockets/v3`.
+  - All probed `/api/metat5/*`, `/api/metat5/v2/*`, `/api/v2/*`, `/api/auth/login`, and OpenAPI doc routes returned `404 {"error":"API endpoint not found"}`.
+
+## 7. Render Free & Neon Free Constraints
+
+- Services are deliberately allowed to spin down (Render) and autosuspend (Neon) when idle: no keep-alive pings, `GET /api/health` never wakes PostgreSQL, background 15s strategy DB-polling is OFF unless `ENABLE_BACKGROUND_STRATEGY_ENGINE=true`, and market-data streaming pauses after 30s with zero WebSocket consumers unless `FORCE_ALWAYS_ON_MARKET_DATA=true`.
+- **Important production limitation**: Free-tier spin-down and Neon autosuspend introduce cold-start latency and mean METAT5 **cannot** be relied upon as a continuous 24/7 SL/TP or stop-out engine. All open CFD positions, stop-loss, take-profit, margin, and stop-out protections **must** execute inside TRADE DERIV's authoritative broker-side risk engine.

@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
+import { runtimeMetrics } from './metrics.ts';
 
 export interface SymbolSpec {
   symbol: string;
@@ -1106,6 +1107,8 @@ const DEFAULT_DERIV_PUBLIC_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws
 const DERIV_SUB_PACE_MS = 65;
 const DERIV_PING_INTERVAL_MS = 25_000;
 const DERIV_PONG_TIMEOUT_MS = 60_000;
+const MAX_CANDLE_CACHE_ENTRIES = 120;
+const IDLE_MARKET_GRACE_MS = 30_000;
 
 function getDerivAppId(): string {
   const raw = process.env.DERIV_APP_ID?.trim();
@@ -1113,10 +1116,22 @@ function getDerivAppId(): string {
   return '1089';
 }
 
+let loggedLegacyDerivOverride = false;
+
 function getDerivWsEndpoint(): string {
   const base = process.env.DERIV_WS_URL?.trim();
   const appId = getDerivAppId();
   if (base && /^wss:\/\//i.test(base)) {
+    // Live red.derivws.com returns HTTP 530 globally; fall back to v1 public endpoint unless explicitly allowed.
+    if (/red\.derivws\.com/i.test(base) && process.env.ALLOW_LEGACY_DERIV_WS !== 'true') {
+      if (!loggedLegacyDerivOverride) {
+        loggedLegacyDerivOverride = true;
+        console.warn(
+          '[MarketData] DERIV_WS_URL points to deprecated red.derivws.com (HTTP 530). Overriding to wss://api.derivws.com/trading/v1/options/ws/public.'
+        );
+      }
+      return DEFAULT_DERIV_PUBLIC_WS_URL;
+    }
     // Only append app_id when targeting legacy v3 endpoints; v1 public endpoint does not require it.
     if (/\/websockets\/v3/i.test(base) && !/[?&]app_id=/i.test(base)) {
       return `${base}${base.includes('?') ? '&' : '?'}app_id=${encodeURIComponent(appId)}`;
@@ -1124,6 +1139,11 @@ function getDerivWsEndpoint(): string {
     return base;
   }
   return DEFAULT_DERIV_PUBLIC_WS_URL;
+}
+
+function isLegacyDerivUrlOverridden(): boolean {
+  const base = process.env.DERIV_WS_URL?.trim() || '';
+  return /red\.derivws\.com/i.test(base) && process.env.ALLOW_LEGACY_DERIV_WS !== 'true';
 }
 
 export interface DerivActiveSymbol {
@@ -1171,6 +1191,9 @@ class MarketDataService extends EventEmitter {
   private lastOnDemandFetchAt = 0;
   private pendingRefreshPromise: Promise<void> | null = null;
   private stopped = false;
+  private idleAware = false;
+  private idleShutdownTimer: NodeJS.Timeout | null = null;
+  private consumers = new Map<string, Set<string>>(); // consumerId -> subscribed canonical symbols (empty = all)
 
   constructor() {
     super();
@@ -1206,8 +1229,22 @@ class MarketDataService extends EventEmitter {
     }
   }
 
-  public start(): void {
+  public start(options?: { idleAware?: boolean }): void {
     this.stopped = false;
+    this.idleAware = Boolean(options?.idleAware);
+    if (this.idleAware && this.consumers.size === 0) {
+      // Allow Render Free & Neon Free to remain idle until an active terminal consumer connects.
+      return;
+    }
+    this.ensureActiveStreaming();
+  }
+
+  private ensureActiveStreaming(): void {
+    if (this.idleShutdownTimer) {
+      clearTimeout(this.idleShutdownTimer);
+      this.idleShutdownTimer = null;
+    }
+    if (this.stopped) return;
     if (!this.pollTimer) {
       void this.fetchCryptoQuotes();
       void this.fetchFxQuotes();
@@ -1215,6 +1252,7 @@ class MarketDataService extends EventEmitter {
 
       let tickCount = 0;
       this.pollTimer = setInterval(() => {
+        if (this.idleAware && this.consumers.size === 0) return;
         tickCount += 1;
         void this.fetchCryptoQuotes();
         if (tickCount % 3 === 0) {
@@ -1227,6 +1265,118 @@ class MarketDataService extends EventEmitter {
     }
 
     this.connectDerivWs();
+  }
+
+  private pauseForIdle(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    if (this.derivReconnectTimer) {
+      clearTimeout(this.derivReconnectTimer);
+      this.derivReconnectTimer = null;
+    }
+    if (this.derivPingTimer) {
+      clearInterval(this.derivPingTimer);
+      this.derivPingTimer = null;
+    }
+    if (this.derivQueueTimer) {
+      clearTimeout(this.derivQueueTimer);
+      this.derivQueueTimer = null;
+    }
+    this.derivSubQueue = [];
+    this.derivSubscribed.clear();
+    if (this.derivWs) {
+      const ws = this.derivWs;
+      this.derivWs = null;
+      this.derivConnected = false;
+      try {
+        ws.close(1000, 'idle_pause');
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  public registerConsumer(consumerId: string, symbols?: string[]): void {
+    const cleanSet = new Set<string>();
+    if (Array.isArray(symbols)) {
+      for (const s of symbols) {
+        const canon = this.resolveSymbol(s);
+        if (canon) cleanSet.add(canon);
+      }
+    }
+    this.consumers.set(consumerId, cleanSet);
+    if (this.idleShutdownTimer) {
+      clearTimeout(this.idleShutdownTimer);
+      this.idleShutdownTimer = null;
+    }
+    if (!this.stopped) {
+      this.ensureActiveStreaming();
+      if (this.derivConnected && cleanSet.size > 0) {
+        this.queueMissingConsumerDerivSymbols(cleanSet);
+      }
+    }
+  }
+
+  public updateConsumerSymbols(consumerId: string, symbols: string[]): void {
+    const cleanSet = new Set<string>();
+    for (const s of symbols) {
+      const canon = this.resolveSymbol(s);
+      if (canon) cleanSet.add(canon);
+    }
+    this.consumers.set(consumerId, cleanSet);
+    if (this.derivConnected && cleanSet.size > 0) {
+      this.queueMissingConsumerDerivSymbols(cleanSet);
+    }
+  }
+
+  public unregisterConsumer(consumerId: string): void {
+    this.consumers.delete(consumerId);
+    if (this.idleAware && this.consumers.size === 0 && !this.idleShutdownTimer) {
+      this.idleShutdownTimer = setTimeout(() => {
+        this.idleShutdownTimer = null;
+        if (this.consumers.size === 0) {
+          this.pauseForIdle();
+        }
+      }, IDLE_MARKET_GRACE_MS);
+    }
+  }
+
+  public getActiveConsumerCount(): number {
+    return this.consumers.size;
+  }
+
+  public getActiveSubscribedSymbols(): string[] {
+    if (this.consumers.size === 0) return [];
+    let hasWildcard = false;
+    const union = new Set<string>();
+    for (const symSet of this.consumers.values()) {
+      if (symSet.size === 0) {
+        hasWildcard = true;
+        break;
+      }
+      for (const s of symSet) union.add(s);
+    }
+    if (hasWildcard) return Array.from(this.derivSubscribed.values());
+    return Array.from(union.values());
+  }
+
+  private queueMissingConsumerDerivSymbols(canonSymbols: Set<string>): void {
+    for (const canon of canonSymbols) {
+      const derivSym = SYMBOL_SPECS[canon]?.derivSymbol;
+      if (!derivSym) continue;
+      if (
+        !this.derivUnsupportedSymbols.has(derivSym) &&
+        !this.derivSubscribed.has(derivSym) &&
+        !this.derivSubQueue.includes(derivSym)
+      ) {
+        this.derivSubQueue.push(derivSym);
+      }
+    }
+    if (this.derivSubQueue.length > 0) {
+      this.scheduleDerivQueuePump(25);
+    }
   }
 
   public async ensureFreshQuotes(maxAgeMs = 3500): Promise<void> {
@@ -1255,6 +1405,11 @@ class MarketDataService extends EventEmitter {
   public stop(): void {
     this.stopped = true;
     this.derivConnected = false;
+    if (this.idleShutdownTimer) {
+      clearTimeout(this.idleShutdownTimer);
+      this.idleShutdownTimer = null;
+    }
+    this.consumers.clear();
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
@@ -1297,11 +1452,16 @@ class MarketDataService extends EventEmitter {
       appId: getDerivAppId(),
       endpointHost,
       endpointUrl: getDerivWsEndpoint(),
+      legacyOverrideApplied: isLegacyDerivUrlOverridden(),
+      idleAware: this.idleAware,
+      activeConsumers: this.consumers.size,
+      streamingActive: Boolean(this.pollTimer || this.derivConnected),
       mappedSymbolsCount: DERIV_TO_CANONICAL.size,
       activeSymbolsCount: this.derivActiveSymbols.size,
       subscribedSymbolsCount: this.derivSubscribed.size,
       pendingQueueSize: this.derivSubQueue.length,
       unsupportedSymbolsCount: this.derivUnsupportedSymbols.size,
+      candleCacheEntries: this.candleCache.size,
       liveDerivQuotesCount: this.lastDerivTickAt.size,
       rateLimitEvents: this.derivRateLimitCount,
       rateLimitedUntil:
@@ -1516,12 +1676,41 @@ class MarketDataService extends EventEmitter {
 
   private queueAllMappedDerivSymbols(): void {
     this.derivSubQueue = [];
-    for (const derivSym of DERIV_TO_CANONICAL.keys()) {
+    // When idleAware with consumers specifying explicit symbol subsets, only subscribe to requested symbols.
+    let targetDerivSymbols: Iterable<string> = DERIV_TO_CANONICAL.keys();
+    if (this.idleAware && this.consumers.size > 0) {
+      let hasWildcard = false;
+      const requestedDeriv = new Set<string>();
+      for (const symSet of this.consumers.values()) {
+        if (symSet.size === 0) {
+          hasWildcard = true;
+          break;
+        }
+        for (const canon of symSet) {
+          const d = SYMBOL_SPECS[canon]?.derivSymbol;
+          if (d) requestedDeriv.add(d);
+        }
+      }
+      if (!hasWildcard && requestedDeriv.size > 0) {
+        targetDerivSymbols = requestedDeriv;
+      }
+    }
+    for (const derivSym of targetDerivSymbols) {
       if (!this.derivUnsupportedSymbols.has(derivSym) && !this.derivSubscribed.has(derivSym)) {
         this.derivSubQueue.push(derivSym);
       }
     }
     this.scheduleDerivQueuePump(20);
+  }
+
+  private setCandleCache(cacheKey: string, value: { candles: CandleBar[]; source: string; fetchedAt: number }): void {
+    if (this.candleCache.has(cacheKey)) {
+      this.candleCache.delete(cacheKey);
+    } else if (this.candleCache.size >= MAX_CANDLE_CACHE_ENTRIES) {
+      const oldestKey = this.candleCache.keys().next().value;
+      if (oldestKey !== undefined) this.candleCache.delete(oldestKey);
+    }
+    this.candleCache.set(cacheKey, value);
   }
 
   private connectDerivWs(): void {
@@ -1593,9 +1782,12 @@ class MarketDataService extends EventEmitter {
         if (code && code !== 1000 && !this.derivLastError) {
           this.derivLastError = `WS closed with code ${code}`;
         }
-        if (!this.stopped && !this.derivReconnectTimer) {
-          const delay = Math.min(30_000, 3000 * 2 ** Math.min(4, this.derivReconnectAttempt));
+        if (!this.stopped && !(this.idleAware && this.consumers.size === 0) && !this.derivReconnectTimer) {
+          const baseDelay = Math.min(30_000, 3000 * 2 ** Math.min(4, this.derivReconnectAttempt));
+          const jitter = Math.floor(Math.random() * Math.max(200, Math.round(baseDelay * 0.25)));
+          const delay = Math.min(35_000, baseDelay + jitter);
           this.derivReconnectAttempt += 1;
+          runtimeMetrics.recordDerivWsReconnect();
           this.derivReconnectTimer = setTimeout(() => {
             this.derivReconnectTimer = null;
             this.connectDerivWs();
@@ -2463,11 +2655,13 @@ class MarketDataService extends EventEmitter {
       freshCached.candles.length > 0 &&
       Date.now() - freshCached.fetchedAt < cacheTtlMs
     ) {
+      runtimeMetrics.recordCacheHit();
       return {
         candles: this.mergeQuoteIntoCandles(sym, tf, freshCached.candles.slice(-count)),
         source: freshCached.source,
       };
     }
+    runtimeMetrics.recordCacheMiss();
 
     // Deduplicate concurrent fetches for the same symbol/timeframe
     const inflightKey = `${cacheKey}_${count}`;
@@ -2584,7 +2778,7 @@ class MarketDataService extends EventEmitter {
       const derivBars = await this.fetchDerivCandles(spec.derivSymbol, targetSec, count, spec.digits);
       if (derivBars && derivBars.length > 0) {
         const merged = this.mergeQuoteIntoCandles(sym, tf, derivBars.slice(-count));
-        this.candleCache.set(cacheKey, {
+        this.setCandleCache(cacheKey, {
           candles: merged,
           source: 'Deriv WS Historical Candles',
           fetchedAt: Date.now(),
@@ -2598,7 +2792,7 @@ class MarketDataService extends EventEmitter {
       const krakenRes = await this.fetchKrakenOhlc(sym, tf, count, targetSec, spec.digits);
       if (krakenRes && krakenRes.candles.length > 0) {
         const merged = this.mergeQuoteIntoCandles(sym, tf, krakenRes.candles);
-        this.candleCache.set(cacheKey, {
+        this.setCandleCache(cacheKey, {
           candles: merged,
           source: krakenRes.source,
           fetchedAt: Date.now(),
@@ -2609,7 +2803,7 @@ class MarketDataService extends EventEmitter {
       const cbOrBinance = await this.fetchCoinbaseOrBinanceCandles(sym, tf, count, spec.digits);
       if (cbOrBinance && cbOrBinance.candles.length > 0) {
         const merged = this.mergeQuoteIntoCandles(sym, tf, cbOrBinance.candles);
-        this.candleCache.set(cacheKey, {
+        this.setCandleCache(cacheKey, {
           candles: merged,
           source: cbOrBinance.source,
           fetchedAt: Date.now(),
@@ -2664,7 +2858,7 @@ class MarketDataService extends EventEmitter {
                   volume: parseInt(v.volume ?? '100', 10) || 100,
                 }));
               const merged = this.mergeQuoteIntoCandles(sym, tf, bars);
-              this.candleCache.set(cacheKey, {
+              this.setCandleCache(cacheKey, {
                 candles: merged,
                 source: 'TwelveData Live OHLC',
                 fetchedAt: Date.now(),
@@ -2682,7 +2876,7 @@ class MarketDataService extends EventEmitter {
     const yahooResult = await this.fetchYahooCandles(sym, tf, count, spec.digits);
     if (yahooResult && yahooResult.candles.length > 0) {
       const merged = this.mergeQuoteIntoCandles(sym, tf, yahooResult.candles);
-      this.candleCache.set(cacheKey, {
+      this.setCandleCache(cacheKey, {
         candles: merged,
         source: yahooResult.source,
         fetchedAt: Date.now(),
@@ -2695,7 +2889,7 @@ class MarketDataService extends EventEmitter {
       const krakenFx = await this.fetchKrakenOhlc(sym, tf, count, targetSec, spec.digits);
       if (krakenFx && krakenFx.candles.length > 0) {
         const merged = this.mergeQuoteIntoCandles(sym, tf, krakenFx.candles);
-        this.candleCache.set(cacheKey, {
+        this.setCandleCache(cacheKey, {
           candles: merged,
           source: 'Kraken FX Historical OHLC',
           fetchedAt: Date.now(),
@@ -2743,7 +2937,7 @@ class MarketDataService extends EventEmitter {
             if (dailyBars.length > 0) {
               const agg = aggregateCandles(dailyBars, targetSec, spec.digits).slice(-count);
               const merged = this.mergeQuoteIntoCandles(sym, tf, agg);
-              this.candleCache.set(cacheKey, {
+              this.setCandleCache(cacheKey, {
                 candles: merged,
                 source: 'ECB/Frankfurter FX Historical',
                 fetchedAt: Date.now(),

@@ -22,13 +22,15 @@ export function isDatabaseInitialized(): boolean {
   return !isNeonConfigured() || databaseInitialized;
 }
 
-export async function runDatabaseMigrations(): Promise<{ initialized: boolean; applied: string[] }> {
-  if (!isNeonConfigured()) {
+export async function runDatabaseMigrations(
+  poolOverride?: import('pg').Pool | null
+): Promise<{ initialized: boolean; applied: string[] }> {
+  if (!poolOverride && !isNeonConfigured()) {
     databaseInitialized = true;
     return { initialized: false, applied: [] };
   }
 
-  const pool = getNeonPool();
+  const pool = poolOverride ?? getNeonPool();
   if (!pool) {
     throw new Error('Failed to initialize PostgreSQL connection pool.');
   }

@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import helmet from 'helmet';
 import { ensureDatabaseReady, isDatabaseInitialized } from '../db/bootstrap.ts';
+import { getNeonPoolStats } from '../db/neon.ts';
 import { adminRouter } from './routes/admin.ts';
 import { authRouter } from './routes/auth.ts';
 import { brokersRouter } from './routes/brokers.ts';
@@ -14,10 +16,12 @@ import { workerRouter } from './routes/worker.ts';
 import { validateIntegrationConfig } from './services/configValidation.ts';
 import { verifyToken } from './services/crypto.ts';
 import { marketData } from './services/marketData.ts';
+import { runtimeMetrics } from './services/metrics.ts';
 import { store } from './services/store.ts';
 import { strategyEngine } from './services/strategyEngine.ts';
 import { strategyEvaluator } from './services/strategyEvaluator.ts';
-import { getTradeDerivS2SConfig } from './services/tradeDerivClient.ts';
+import { getTradeDerivS2SConfig, tradeDerivClient } from './services/tradeDerivClient.ts';
+import { wsHub } from './ws/socketServer.ts';
 
 function safeStringEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a);
@@ -94,23 +98,47 @@ export function createApp() {
     legacyHeaders: false,
   });
 
+  // Zero-dependency gzip compression + bounded API call / response-byte instrumentation
+  app.use('/api', (req, res, next) => {
+    const origJson = res.json.bind(res);
+    const acceptsGzip = /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
+    res.json = ((body: unknown) => {
+      if (res.headersSent) return origJson(body);
+      try {
+        const serialized = JSON.stringify(body);
+        const rawBuf = Buffer.from(serialized, 'utf8');
+        if (acceptsGzip && rawBuf.length >= 1024) {
+          const gz = zlib.gzipSync(rawBuf, { level: 4 });
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Vary', 'Accept-Encoding');
+          runtimeMetrics.recordApiCall(gz.length);
+          return res.send(gz);
+        }
+        runtimeMetrics.recordApiCall(rawBuf.length);
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        return res.send(rawBuf);
+      } catch {
+        runtimeMetrics.recordApiCall(0);
+        return origJson(body);
+      }
+    }) as typeof res.json;
+    next();
+  });
+
   app.use('/api/auth', authLimiter);
   app.use('/api/admin/auth', authLimiter);
   app.use('/api', apiLimiter);
 
-  app.get('/api/health', async (_req, res) => {
-    let dbError: string | null = null;
-    try {
-      await ensureDatabaseReady();
-    } catch (err: any) {
-      dbError = err?.message ? String(err.message).slice(0, 180) : 'Database initialization failed';
-    }
+  // Lightweight health check: intentionally does NOT wake Neon PostgreSQL from autosuspend
+  app.get('/api/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
-      status: dbError ? 'degraded' : 'ok',
+      status: 'ok',
       runtime: process.env.VERCEL ? 'vercel_serverless' : 'node_server',
       database: store.isPostgresActive() ? 'neon_postgresql' : 'local_store',
       databaseInitialized: isDatabaseInitialized(),
-      databaseError: dbError,
+      databaseError: null,
       config: {
         databaseConfigured: store.isPostgresActive(),
         authSecretConfigured: Boolean((process.env.AUTH_SECRET || process.env.JWT_SECRET)?.trim()),
@@ -127,12 +155,29 @@ export function createApp() {
       tradeDerivS2SInboundConfigured: getTradeDerivS2SConfig().secretConfigured,
       tradeDerivS2SOutboundConfigured: getTradeDerivS2SConfig().configured,
       integrationConfig: validateIntegrationConfig(),
+      resources: {
+        metrics: runtimeMetrics.getSnapshot(),
+        neonPool: getNeonPoolStats(),
+        websocket: wsHub.getStats(),
+        brokerCircuit: tradeDerivClient.getCircuitState(),
+      },
+      freeTierMode: {
+        renderIdleSpinDownAllowed: true,
+        neonAutosuspendAllowed: true,
+        idleAwareMarketData: process.env.FORCE_ALWAYS_ON_MARKET_DATA !== 'true',
+        backgroundStrategyPollingEnabled: process.env.ENABLE_BACKGROUND_STRATEGY_ENGINE === 'true',
+        brokerSideRiskRequired: true,
+      },
       timestamp: new Date().toISOString(),
     });
   });
 
-  // Ensure database schema & seed data are initialized before any API route executes
-  app.use('/api', async (_req, res, next) => {
+  // Ensure database schema & seed data are initialized once per process (skipped on /api/trade-deriv/status & once ready)
+  app.use('/api', async (req, res, next) => {
+    if (req.path === '/trade-deriv/status' || isDatabaseInitialized()) {
+      next();
+      return;
+    }
     try {
       await ensureDatabaseReady();
       next();

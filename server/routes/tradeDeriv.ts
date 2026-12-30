@@ -48,7 +48,9 @@ tradeDerivRouter.get('/status', (_req, res: Response) => {
     s2sInboundConfigured: cfg.secretConfigured,
     s2sOutboundConfigured: cfg.configured,
     directBrokerLoginConfigured: cfg.directLoginConfigured,
+    eventsPathConfigured: Boolean(cfg.eventsPath),
     executionMode: cfg.executionMode,
+    circuitBreaker: tradeDerivClient.getCircuitState(),
     endpoints: {
       ssoRedeem: '/api/auth/sso/redeem',
       ssoHandoff: '/api/auth/sso/handoff',

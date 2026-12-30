@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { resolveSsoConfig } from './configValidation.ts';
+import { runtimeMetrics } from './metrics.ts';
 import { safeEqualStrings, validateExternalHttpsUrl } from './oauthHelpers.ts';
 
 const S2S_MAX_CLOCK_SKEW_SECONDS = 300;
@@ -23,6 +24,7 @@ export interface CanonicalTradeDerivPaths {
   internalPositionOpen: string;
   internalPositionModify: string;
   internalPositionClose: string;
+  internalOrderCancel: string;
   internalReconcile: string;
   internalFundsTransfer: string;
 }
@@ -37,6 +39,7 @@ export const CANONICAL_TRADE_DERIV_PATHS: CanonicalTradeDerivPaths = {
   internalPositionOpen: '/api/metat5/internal/positions/open',
   internalPositionModify: '/api/metat5/internal/positions/{positionUid}/modify',
   internalPositionClose: '/api/metat5/internal/positions/{positionUid}/close',
+  internalOrderCancel: '/api/metat5/internal/orders/{orderUid}/cancel',
   internalReconcile: '/api/metat5/internal/reconcile',
   internalFundsTransfer: '/api/metat5/internal/funds/transfer',
 };
@@ -50,10 +53,12 @@ export interface TradeDerivS2SConfig {
   keyId: string;
   authLoginPath: string | null;
   directLoginConfigured: boolean;
+  eventsPath: string | null;
   executionMode: TradeDerivExecutionMode;
   balancePath: string;
   settlePath: string;
   withdrawVerifyPath: string;
+  orderCancelPath: string;
   paths: CanonicalTradeDerivPaths;
 }
 
@@ -93,7 +98,12 @@ export function getTradeDerivS2SConfig(): TradeDerivS2SConfig {
     CANONICAL_TRADE_DERIV_PATHS.internalFundsTransfer
   );
 
+  const orderCancelPath = normalizePath(
+    process.env.TRADE_DERIV_ORDER_CANCEL_PATH,
+    CANONICAL_TRADE_DERIV_PATHS.internalOrderCancel
+  );
   const authLoginPath = normalizeOptionalPath(process.env.TRADE_DERIV_AUTH_LOGIN_PATH);
+  const eventsPath = normalizeOptionalPath(process.env.TRADE_DERIV_EVENTS_PATH);
   const executionMode: TradeDerivExecutionMode =
     process.env.TRADE_DERIV_EXECUTION_MODE?.trim().toLowerCase() === 'local_internal'
       ? 'local_internal'
@@ -106,10 +116,12 @@ export function getTradeDerivS2SConfig(): TradeDerivS2SConfig {
     keyId,
     authLoginPath,
     directLoginConfigured: Boolean(baseUrl && secretConfigured && authLoginPath),
+    eventsPath,
     executionMode,
     balancePath,
     settlePath,
     withdrawVerifyPath,
+    orderCancelPath,
     paths: CANONICAL_TRADE_DERIV_PATHS,
   };
 }
@@ -251,7 +263,74 @@ type S2SResult<T> =
   | { ok: true; configured: true; status: number; data: T }
   | { ok: false; configured: boolean; status: number; error: string };
 
+const CIRCUIT_FAILURE_THRESHOLD = 5;
+const CIRCUIT_OPEN_COOLDOWN_MS = 30_000;
+
+export type CircuitBreakerState = 'closed' | 'open' | 'half_open';
+
 class TradeDerivS2SClient {
+  private circuitState: CircuitBreakerState = 'closed';
+  private consecutiveFailures = 0;
+  private circuitOpenedAt = 0;
+  private lastUpstreamError: string | null = null;
+
+  public getCircuitState(): {
+    state: CircuitBreakerState;
+    consecutiveFailures: number;
+    openUntil: string | null;
+    lastError: string | null;
+  } {
+    const now = Date.now();
+    if (this.circuitState === 'open' && now - this.circuitOpenedAt >= CIRCUIT_OPEN_COOLDOWN_MS) {
+      return {
+        state: 'half_open',
+        consecutiveFailures: this.consecutiveFailures,
+        openUntil: null,
+        lastError: this.lastUpstreamError,
+      };
+    }
+    return {
+      state: this.circuitState,
+      consecutiveFailures: this.consecutiveFailures,
+      openUntil:
+        this.circuitState === 'open'
+          ? new Date(this.circuitOpenedAt + CIRCUIT_OPEN_COOLDOWN_MS).toISOString()
+          : null,
+      lastError: this.lastUpstreamError,
+    };
+  }
+
+  public resetCircuitBreaker(): void {
+    this.circuitState = 'closed';
+    this.consecutiveFailures = 0;
+    this.circuitOpenedAt = 0;
+    this.lastUpstreamError = null;
+  }
+
+  private recordUpstreamSuccess(): void {
+    this.circuitState = 'closed';
+    this.consecutiveFailures = 0;
+    this.circuitOpenedAt = 0;
+    this.lastUpstreamError = null;
+  }
+
+  private recordUpstreamFailure(status: number, reason: string): void {
+    // Only trip circuit on connectivity/5xx outages, not customer 4xx validation/auth errors
+    if (status > 0 && status < 500) return;
+    this.consecutiveFailures += 1;
+    this.lastUpstreamError = reason.slice(0, 160);
+    if (this.consecutiveFailures >= CIRCUIT_FAILURE_THRESHOLD) {
+      this.circuitState = 'open';
+      this.circuitOpenedAt = Date.now();
+    }
+  }
+
+  private computeJitteredDelayMs(attempt: number): number {
+    const base = Math.min(2000, 200 * 2 ** attempt);
+    const jitter = Math.floor(Math.random() * Math.max(50, Math.round(base * 0.35)));
+    return base + jitter;
+  }
+
   private buildSignedHeaders(
     method: string,
     pathOnly: string,
@@ -458,47 +537,84 @@ class TradeDerivS2SClient {
       }
     }
 
-    const rawBody = params.body === undefined ? '' : JSON.stringify(params.body);
-    try {
-      const res = await fetch(url.toString(), {
-        method: params.method,
-        headers: this.buildSignedHeaders(params.method, url.pathname, rawBody, {
-          secretOverride: effectiveSecret,
-          idempotencyKey: params.idempotencyKey,
-        }),
-        body: params.method === 'POST' ? rawBody : undefined,
-        signal: AbortSignal.timeout(8000),
-      });
+    const isSafeToRetry = params.method === 'GET' || Boolean(params.idempotencyKey);
+    const maxAttempts = isSafeToRetry ? 2 : 1;
 
-      const text = await res.text();
-      let parsed: any = null;
-      if (text) {
-        try {
-          parsed = JSON.parse(text);
-        } catch {
-          parsed = null;
-        }
-      }
-
-      if (!res.ok) {
-        const msg =
-          (parsed && typeof parsed.error === 'string' && parsed.error) ||
-          (parsed && typeof parsed.message === 'string' && parsed.message) ||
-          `TRADE DERIV returned HTTP ${res.status}.`;
-        return { ok: false, configured: true, status: res.status, error: msg.slice(0, 220) };
-      }
-
-      return { ok: true, configured: true, status: res.status, data: (parsed ?? {}) as T };
-    } catch (err: any) {
+    // Fail fast while circuit breaker is open so unavailable broker endpoints cannot stall Render workers
+    const cb = this.getCircuitState();
+    if (cb.state === 'open') {
       return {
         ok: false,
         configured: true,
-        status: 502,
-        error: err?.message
-          ? `TRADE DERIV S2S request failed: ${String(err.message).slice(0, 140)}`
-          : 'TRADE DERIV S2S request failed.',
+        status: 503,
+        error: `TRADE DERIV circuit breaker open until ${cb.openUntil}. Retry shortly.`,
       };
     }
+
+    const rawBody = params.body === undefined ? '' : JSON.stringify(params.body);
+    let lastError = 'TRADE DERIV S2S request failed.';
+    let lastStatus = 502;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        const res = await fetch(url.toString(), {
+          method: params.method,
+          headers: this.buildSignedHeaders(params.method, url.pathname, rawBody, {
+            secretOverride: effectiveSecret,
+            idempotencyKey: params.idempotencyKey,
+          }),
+          body: params.method === 'POST' ? rawBody : undefined,
+          signal: AbortSignal.timeout(8000),
+        });
+
+        const text = await res.text();
+        let parsed: any = null;
+        if (text) {
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            parsed = null;
+          }
+        }
+
+        if (!res.ok) {
+          const msg =
+            (parsed && typeof parsed.error === 'string' && parsed.error) ||
+            (parsed && typeof parsed.message === 'string' && parsed.message) ||
+            `TRADE DERIV returned HTTP ${res.status}.`;
+          lastStatus = res.status;
+          lastError = msg.slice(0, 220);
+          const isTransient = res.status === 502 || res.status === 503 || res.status === 504;
+          if (isTransient) {
+            this.recordUpstreamFailure(res.status, lastError);
+            if (attempt + 1 < maxAttempts) {
+              runtimeMetrics.recordBrokerRetry();
+              await new Promise((r) => setTimeout(r, this.computeJitteredDelayMs(attempt)));
+              continue;
+            }
+          } else if (res.status >= 500) {
+            this.recordUpstreamFailure(res.status, lastError);
+          }
+          return { ok: false, configured: true, status: res.status, error: lastError };
+        }
+
+        this.recordUpstreamSuccess();
+        return { ok: true, configured: true, status: res.status, data: (parsed ?? {}) as T };
+      } catch (err: any) {
+        lastStatus = 502;
+        lastError = err?.message
+          ? `TRADE DERIV S2S request failed: ${String(err.message).slice(0, 140)}`
+          : 'TRADE DERIV S2S request failed.';
+        this.recordUpstreamFailure(502, lastError);
+        if (attempt + 1 < maxAttempts) {
+          runtimeMetrics.recordBrokerRetry();
+          await new Promise((r) => setTimeout(r, this.computeJitteredDelayMs(attempt)));
+          continue;
+        }
+      }
+    }
+
+    return { ok: false, configured: true, status: lastStatus, error: lastError };
   }
 
   /**
@@ -758,6 +874,45 @@ class TradeDerivS2SClient {
       path: CANONICAL_TRADE_DERIV_PATHS.internalOrders,
       body: { ...payload, idempotencyKey },
       idempotencyKey,
+    });
+  }
+
+  /** Cancel pending order on TRADE DERIV (uses TRADE_DERIV_ORDER_CANCEL_PATH or canonical path) */
+  public async cancelOrder(orderUid: string, payload: Record<string, unknown>, idempotencyKey: string) {
+    const path = getTradeDerivS2SConfig().orderCancelPath.replace(
+      '{orderUid}',
+      encodeURIComponent(orderUid)
+    );
+    return this.request<Record<string, unknown>>({
+      method: 'POST',
+      path,
+      body: { ...payload, idempotencyKey },
+      idempotencyKey,
+    });
+  }
+
+  /**
+   * Incremental sequence-based broker event sync.
+   * Requires explicit TRADE_DERIV_EVENTS_PATH (never invents an unverified endpoint path).
+   */
+  public async fetchEventsSince(externalUserId: string, afterSeq: number, limit = 100) {
+    const cfg = getTradeDerivS2SConfig();
+    if (!cfg.configured || !cfg.eventsPath) {
+      return {
+        ok: false as const,
+        configured: false,
+        status: 503,
+        error: 'Incremental broker events path (TRADE_DERIV_EVENTS_PATH) is not configured.',
+      };
+    }
+    return this.request<Record<string, unknown>>({
+      method: 'GET',
+      path: cfg.eventsPath,
+      query: {
+        externalUserId,
+        afterSeq: Math.max(0, Math.floor(afterSeq)),
+        limit: Math.min(200, Math.max(1, Math.floor(limit))),
+      },
     });
   }
 

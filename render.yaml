@@ -38,7 +38,15 @@ services:
         value: "120"
       - key: TRADE_DERIV_API_BASE_URL
         value: https://app.dqianalyser.site
+      - key: ENABLE_BACKGROUND_STRATEGY_ENGINE
+        value: "false"
+      - key: FORCE_ALWAYS_ON_MARKET_DATA
+        value: "false"
       - key: TRADE_DERIV_AUTH_LOGIN_PATH
+        sync: false
+      - key: TRADE_DERIV_EVENTS_PATH
+        sync: false
+      - key: TRADE_DERIV_ORDER_CANCEL_PATH
         sync: false
       - key: TRADE_DERIV_EXECUTION_MODE
         value: broker_authoritative

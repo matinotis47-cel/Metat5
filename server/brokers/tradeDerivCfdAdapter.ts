@@ -711,7 +711,23 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
     return { history, updatedAccount };
   }
 
-  async cancelPendingOrder(_account: TradingAccountRecord, order: OrderRecord): Promise<OrderRecord> {
+  async cancelPendingOrder(account: TradingAccountRecord, order: OrderRecord): Promise<OrderRecord> {
+    if (tradeDerivClient.isBrokerAuthoritativeExecutionEnabled() && account.tradeDerivUserId) {
+      const orderUid = order.externalOrderId || String(order.ticketNumber);
+      const idempotencyKey = `cnl-${crypto.randomUUID()}`;
+      const brokerRes = await tradeDerivClient.cancelOrder(
+        orderUid,
+        {
+          externalUserId: account.tradeDerivUserId,
+          orderTicket: order.ticketNumber,
+          symbol: order.symbol,
+        },
+        idempotencyKey
+      );
+      if (!brokerRes.ok) {
+        throw new Error(`TRADE DERIV rejected order cancellation: ${brokerRes.error}`);
+      }
+    }
     const claimed = await store.claimPendingOrderTransition(order.id, { status: 'cancelled' });
     if (!claimed) {
       throw new Error('Pending order was already executed or cancelled.');
