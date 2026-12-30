@@ -20,14 +20,24 @@ services:
         sync: false
       - key: APP_URL
         sync: false
+      - key: METAT5_URL
+        value: https://metat5.onrender.com
       - key: DERIV_WS_URL
         value: wss://api.derivws.com/trading/v1/options/ws/public
       - key: STRICT_SSO_VALIDATION
         value: "true"
       - key: AUTO_GRANT_DEMO_CAPITAL
         value: "false"
-      - key: TRADE_DERIV_API_BASE_URL
+      - key: METAT5_SSO_ISSUER
+        value: https://app.dqianalyser.site
+      - key: METAT5_SSO_AUDIENCE
+        value: https://metat5.onrender.com
+      - key: METAT5_SSO_SHARED_SECRET
         sync: false
+      - key: METAT5_SSO_TICKET_TTL_SEC
+        value: "120"
+      - key: TRADE_DERIV_API_BASE_URL
+        value: https://app.dqianalyser.site
       - key: TRADE_DERIV_S2S_SECRET
         sync: false
       - key: TRADE_DERIV_S2S_KEY_ID

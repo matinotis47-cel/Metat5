@@ -63,7 +63,12 @@ import {
   verifyStateToken,
 } from '../server/services/oauthHelpers.ts';
 import { MAX_SSO_TICKET_TTL_SECONDS, sanitizeSafeReturnPath } from '../server/routes/sso.ts';
-import { signTradeDerivS2SPayload } from '../server/services/tradeDerivClient.ts';
+import { validateIntegrationConfig } from '../server/services/configValidation.ts';
+import {
+  CANONICAL_TRADE_DERIV_PATHS,
+  signTradeDerivS2SPayload,
+  tradeDerivClient,
+} from '../server/services/tradeDerivClient.ts';
 import { wsHub } from '../server/ws/socketServer.ts';
 
 test('scrypt password hashing and verification', () => {
@@ -4194,5 +4199,274 @@ test('TRADE DERIV CFD integration: zero Deriv OAuth, migration 0012, S2S HMAC au
     else process.env.TRADE_DERIV_SSO_AUDIENCE = prevSsoAud;
     if (prevS2sSecret === undefined) delete process.env.TRADE_DERIV_S2S_SECRET;
     else process.env.TRADE_DERIV_S2S_SECRET = prevS2sSecret;
+  }
+});
+
+test('Canonical TRADE DERIV /api/metat5/* contract: METAT5_* env config, sso_code+state redemption, replay guard, handoff & signed S2S calls', async () => {
+  const savedEnv = {
+    METAT5_URL: process.env.METAT5_URL,
+    METAT5_SSO_ISSUER: process.env.METAT5_SSO_ISSUER,
+    METAT5_SSO_AUDIENCE: process.env.METAT5_SSO_AUDIENCE,
+    METAT5_SSO_SHARED_SECRET: process.env.METAT5_SSO_SHARED_SECRET,
+    METAT5_SSO_TICKET_TTL_SEC: process.env.METAT5_SSO_TICKET_TTL_SEC,
+    TRADE_DERIV_API_BASE_URL: process.env.TRADE_DERIV_API_BASE_URL,
+    TRADE_DERIV_S2S_SECRET: process.env.TRADE_DERIV_S2S_SECRET,
+    STRICT_SSO_VALIDATION: process.env.STRICT_SSO_VALIDATION,
+  };
+
+  const ssoSharedSecret = 'canonical-metat5-sso-secret-32chars-ok!';
+  const s2sSecret = 'canonical-metat5-s2s-secret-32chars-ok!';
+
+  // Check config validator flags missing vars cleanly without exposing secrets
+  delete process.env.METAT5_SSO_SHARED_SECRET;
+  delete process.env.TRADE_DERIV_S2S_SECRET;
+  delete process.env.TRADE_DERIV_API_BASE_URL;
+  const missingReport = validateIntegrationConfig();
+  assert.equal(missingReport.ok, false);
+  assert.ok(missingReport.missingRequired.includes('METAT5_SSO_SHARED_SECRET'));
+  assert.ok(missingReport.missingRequired.includes('TRADE_DERIV_S2S_SECRET'));
+  assert.ok(missingReport.missingRequired.includes('TRADE_DERIV_API_BASE_URL'));
+
+  process.env.METAT5_URL = 'https://metat5.onrender.com';
+  process.env.METAT5_SSO_ISSUER = 'https://app.dqianalyser.site';
+  process.env.METAT5_SSO_AUDIENCE = 'https://metat5.onrender.com';
+  process.env.METAT5_SSO_SHARED_SECRET = ssoSharedSecret;
+  process.env.METAT5_SSO_TICKET_TTL_SEC = '120';
+  process.env.TRADE_DERIV_API_BASE_URL = 'https://app.dqianalyser.site';
+  process.env.TRADE_DERIV_S2S_SECRET = s2sSecret;
+  process.env.STRICT_SSO_VALIDATION = 'true';
+
+  const app = createApp();
+  const server = app.listen(0);
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const originalFetch = globalThis.fetch;
+  const capturedUpstream: Array<{
+    method: string;
+    path: string;
+    headers: Record<string, string>;
+    rawBody: string;
+  }> = [];
+
+  let mockRedeemHandler = (body: Record<string, any>) => ({
+    status: 200,
+    json: {
+      iss: 'https://app.dqianalyser.site',
+      aud: 'https://metat5.onrender.com',
+      state: body.state,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      user: {
+        externalUserId: `td-code-user-${body.sso_code}`,
+        email: `code-${body.sso_code}@dqianalyser.test`,
+        fullName: 'Canonical SSO Trader',
+      },
+    },
+  });
+
+  let mockUpstreamStatus = 200;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.startsWith('https://app.dqianalyser.site/')) {
+      const parsed = new URL(urlStr);
+      const method = (init?.method || 'GET').toUpperCase();
+      const rawBody = typeof init?.body === 'string' ? init.body : '';
+      const hdrs: Record<string, string> = {};
+      if (init?.headers && typeof init.headers === 'object') {
+        for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
+          hdrs[k.toLowerCase()] = String(v);
+        }
+      }
+      capturedUpstream.push({ method, path: parsed.pathname, headers: hdrs, rawBody });
+
+      if (parsed.pathname === CANONICAL_TRADE_DERIV_PATHS.ssoRedeem) {
+        const body = rawBody ? (JSON.parse(rawBody) as Record<string, any>) : {};
+        const out = mockRedeemHandler(body);
+        return new Response(JSON.stringify(out.json), {
+          status: out.status,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      if (mockUpstreamStatus !== 200) {
+        return new Response(JSON.stringify({ error: 'Upstream failure' }), {
+          status: mockUpstreamStatus,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      if (parsed.pathname === CANONICAL_TRADE_DERIV_PATHS.internalAccount) {
+        return new Response(
+          JSON.stringify({
+            account: {
+              externalUserId: parsed.searchParams.get('externalUserId') || 'td-u',
+              currency: 'USD',
+              allocatedBalance: 1250.5,
+              reservedMargin: 100,
+              freeMargin: 1150.5,
+              equity: 1250.5,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    // 1. Missing state in strict mode MUST return 400
+    const noStateRes = await originalFetch(`${baseUrl}/api/auth/sso/redeem`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sso_code: 'code-missing-state-01' }),
+    });
+    assert.equal(noStateRes.status, 400);
+
+    // 2. Valid sso_code + state redeems through canonical POST /api/metat5/sso/redeem with valid HMAC signature
+    const okCode = `ok${crypto.randomBytes(6).toString('hex')}`;
+    const okState = `st_${crypto.randomBytes(8).toString('hex')}`;
+    const redeemRes = await originalFetch(`${baseUrl}/api/auth/sso/redeem`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sso_code: okCode, state: okState }),
+    });
+    assert.equal(redeemRes.status, 200);
+    const redeemJson = (await redeemRes.json()) as any;
+    assert.ok(redeemJson.token);
+    assert.equal(redeemJson.brokerAuthority, 'trade_deriv');
+    assert.equal(redeemJson.account.adapterType, 'trade_deriv_cfd');
+    assert.equal(redeemJson.account.balance, 1250.5);
+    assert.ok((redeemRes.headers.get('set-cookie') || '').includes('oauth_session='));
+
+    const redeemCall = capturedUpstream.find((c) => c.path === CANONICAL_TRADE_DERIV_PATHS.ssoRedeem);
+    assert.ok(redeemCall);
+    const expectedRedeemSig = signTradeDerivS2SPayload({
+      secret: ssoSharedSecret,
+      timestamp: redeemCall.headers['x-tradederiv-timestamp'],
+      nonce: redeemCall.headers['x-tradederiv-nonce'],
+      method: 'POST',
+      path: CANONICAL_TRADE_DERIV_PATHS.ssoRedeem,
+      rawBody: redeemCall.rawBody,
+    });
+    assert.equal(redeemCall.headers['x-tradederiv-signature'], expectedRedeemSig);
+
+    // 3. Replaying the same sso_code MUST return 401
+    const replayRes = await originalFetch(`${baseUrl}/api/auth/sso/redeem`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sso_code: okCode, state: okState }),
+    });
+    assert.equal(replayRes.status, 401);
+
+    // 4. Issuer mismatch MUST return 401
+    mockRedeemHandler = (body) => ({
+      status: 200,
+      json: {
+        iss: 'https://evil.issuer.example',
+        aud: 'https://metat5.onrender.com',
+        state: body.state,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        user: { externalUserId: 'td-bad-iss', email: 'bad@iss.test', fullName: 'Bad' },
+      },
+    });
+    const badIssRes = await originalFetch(`${baseUrl}/api/auth/sso/redeem`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sso_code: `badiss${crypto.randomBytes(4).toString('hex')}`, state: 'st-bad' }),
+    });
+    assert.equal(badIssRes.status, 401);
+
+    // 5. Handoff redirect supports ?sso_code=&state= and strips sensitive params
+    mockRedeemHandler = (body) => ({
+      status: 200,
+      json: {
+        iss: 'https://app.dqianalyser.site',
+        aud: 'https://metat5.onrender.com',
+        state: body.state,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        user: {
+          externalUserId: `td-hoff-${body.sso_code}`,
+          email: `hoff-${body.sso_code}@dqianalyser.test`,
+          fullName: 'Handoff Trader',
+        },
+      },
+    });
+    const hCode = `hf${crypto.randomBytes(6).toString('hex')}`;
+    const hoffRes = await originalFetch(
+      `${baseUrl}/api/auth/sso/handoff?sso_code=${encodeURIComponent(hCode)}&state=st-handoff-1`,
+      { redirect: 'manual' }
+    );
+    assert.equal(hoffRes.status, 302);
+    assert.equal(hoffRes.headers.get('location'), '/');
+    assert.equal(hoffRes.headers.get('referrer-policy'), 'no-referrer');
+    assert.ok((hoffRes.headers.get('set-cookie') || '').includes('HttpOnly'));
+
+    // 6. Verify canonical /api/metat5/internal/* S2S client calls & HMAC + X-Idempotency-Key headers
+    const accRes = await tradeDerivClient.fetchAuthoritativeCfdAccount('td-ext-123');
+    assert.equal(accRes.ok, true);
+    if (accRes.ok) {
+      assert.equal(accRes.snapshot.allocatedBalance, 1250.5);
+      assert.equal(accRes.snapshot.freeMargin, 1150.5);
+    }
+    await tradeDerivClient.fetchPositions('td-ext-123');
+    await tradeDerivClient.fetchOrders('td-ext-123');
+    await tradeDerivClient.fetchLedger('td-ext-123');
+    await tradeDerivClient.openPosition({ symbol: 'EURUSD', volume: 0.1 }, 'idem-open-1');
+    await tradeDerivClient.modifyPosition('pos-uid-1', { stopLoss: 1.09 }, 'idem-mod-1');
+    await tradeDerivClient.closePosition('pos-uid-1', { volume: 0.05 }, 'idem-cls-1');
+    await tradeDerivClient.createOrder({ symbol: 'EURUSD', type: 'buy_limit' }, 'idem-ord-1');
+    await tradeDerivClient.requestFundsTransfer({
+      externalUserId: 'td-ext-123',
+      direction: 'allocation_in',
+      amount: 200,
+      currency: 'USD',
+      idempotencyKey: 'idem-xfer-1',
+    });
+
+    const openCall = capturedUpstream.find((c) => c.path === CANONICAL_TRADE_DERIV_PATHS.internalPositionOpen);
+    assert.ok(openCall);
+    assert.equal(openCall.headers['x-idempotency-key'], 'idem-open-1');
+    const expectedS2sSig = signTradeDerivS2SPayload({
+      secret: s2sSecret,
+      timestamp: openCall.headers['x-tradederiv-timestamp'],
+      nonce: openCall.headers['x-tradederiv-nonce'],
+      method: 'POST',
+      path: CANONICAL_TRADE_DERIV_PATHS.internalPositionOpen,
+      rawBody: openCall.rawBody,
+    });
+    assert.equal(openCall.headers['x-tradederiv-signature'], expectedS2sSig);
+
+    // 7. Never fabricate success when authoritative upstream returns HTTP 500
+    mockUpstreamStatus = 500;
+    const failedXfer = await tradeDerivClient.requestFundsTransfer({
+      externalUserId: 'td-ext-123',
+      direction: 'withdrawal_out',
+      amount: 50,
+      currency: 'USD',
+      idempotencyKey: 'idem-fail-1',
+    });
+    assert.equal(failedXfer.ok, false);
+
+    // 8. Canonical status endpoint exposes canonicalTradeDerivPaths
+    const statusRes = await originalFetch(`${baseUrl}/api/trade-deriv/status`);
+    assert.equal(statusRes.status, 200);
+    const statusJson = (await statusRes.json()) as any;
+    assert.equal(statusJson.endpoints.ssoRedeem, '/api/auth/sso/redeem');
+    assert.equal(statusJson.canonicalTradeDerivPaths.ssoRedeem, '/api/metat5/sso/redeem');
+    assert.equal(statusJson.canonicalTradeDerivPaths.internalFundsTransfer, '/api/metat5/internal/funds/transfer');
+  } finally {
+    globalThis.fetch = originalFetch;
+    server.close();
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 });

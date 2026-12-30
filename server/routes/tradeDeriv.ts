@@ -48,6 +48,7 @@ tradeDerivRouter.get('/status', (_req, res: Response) => {
     s2sInboundConfigured: cfg.secretConfigured,
     s2sOutboundConfigured: cfg.configured,
     endpoints: {
+      ssoRedeem: '/api/auth/sso/redeem',
       ssoHandoff: '/api/auth/sso/handoff',
       ssoExchange: '/api/auth/sso/exchange',
       allocations: '/api/trade-deriv/allocations',
@@ -55,6 +56,7 @@ tradeDerivRouter.get('/status', (_req, res: Response) => {
       accountSummary: '/api/trade-deriv/accounts/:externalUserId',
       reconciliation: '/api/trade-deriv/reconciliation/:externalUserId',
     },
+    canonicalTradeDerivPaths: cfg.paths,
   });
 });
 

@@ -11,6 +11,7 @@ import { handleOAuthCallback, ssoRouter } from './routes/sso.ts';
 import { tradeDerivRouter } from './routes/tradeDeriv.ts';
 import { tradingRouter } from './routes/trading.ts';
 import { workerRouter } from './routes/worker.ts';
+import { validateIntegrationConfig } from './services/configValidation.ts';
 import { verifyToken } from './services/crypto.ts';
 import { marketData } from './services/marketData.ts';
 import { store } from './services/store.ts';
@@ -125,6 +126,7 @@ export function createApp() {
       autoGrantDefaultCapital: false,
       tradeDerivS2SInboundConfigured: getTradeDerivS2SConfig().secretConfigured,
       tradeDerivS2SOutboundConfigured: getTradeDerivS2SConfig().configured,
+      integrationConfig: validateIntegrationConfig(),
       timestamp: new Date().toISOString(),
     });
   });

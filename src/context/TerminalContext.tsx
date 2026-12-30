@@ -359,7 +359,8 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setJournalLogs([]);
   }, [token, apiFetch]);
 
-  // Silent TRADE DERIV SSO session cookie hydration (zero tokens in postMessage or localStorage)
+  // Silent TRADE DERIV SSO hydration: handles incoming ?sso_code=&state= (or ?ticket=)
+  // and strips sensitive parameters from browser URL immediately (zero UI changes).
   const ssoHydratedRef = useRef(false);
   useEffect(() => {
     let cancelled = false;
@@ -380,9 +381,54 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
     };
 
+    const hydrateFromIncomingSsoParams = async () => {
+      try {
+        const url = new URL(window.location.href);
+        const ssoCode = url.searchParams.get('sso_code')?.trim() || '';
+        const state = url.searchParams.get('state')?.trim() || '';
+        const ticket = url.searchParams.get('ticket')?.trim() || '';
+
+        if (!ssoCode && !ticket) {
+          await hydrateFromSsoCookie();
+          return;
+        }
+
+        // Remove sensitive SSO parameters from browser URL immediately
+        url.searchParams.delete('sso_code');
+        url.searchParams.delete('state');
+        url.searchParams.delete('ticket');
+        url.searchParams.delete('assertion');
+        url.searchParams.delete('token');
+        url.searchParams.delete('token1');
+        const cleaned = `${url.pathname}${url.search}${url.hash}` || '/';
+        window.history.replaceState({}, document.title, cleaned);
+
+        const endpoint = ssoCode ? '/api/auth/sso/redeem' : '/api/auth/sso/exchange';
+        const body = ssoCode ? { sso_code: ssoCode, state: state || undefined } : { assertion: ticket };
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        if (!res.ok || cancelled) {
+          await hydrateFromSsoCookie();
+          return;
+        }
+        const data = (await res.json()) as { token?: string; user?: UserProfile };
+        if (!cancelled && data.token && data.user) {
+          await loginWithToken(data.token, data.user);
+        }
+      } catch {
+        if (!cancelled) {
+          await hydrateFromSsoCookie();
+        }
+      }
+    };
+
     if (!token && !ssoHydratedRef.current) {
       ssoHydratedRef.current = true;
-      void hydrateFromSsoCookie();
+      void hydrateFromIncomingSsoParams();
     }
 
     const onMessage = (event: MessageEvent) => {

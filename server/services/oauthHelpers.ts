@@ -27,7 +27,7 @@ export function parseCookies(cookieHeader: string | undefined): ParsedCookies {
 }
 
 export function getCanonicalAppUrl(): string | null {
-  const raw = process.env.APP_URL?.trim();
+  const raw = (process.env.METAT5_URL || process.env.APP_URL || '').trim();
   if (!raw) return null;
   try {
     const parsed = new URL(raw);

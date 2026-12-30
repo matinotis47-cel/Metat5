@@ -19,6 +19,7 @@ import {
   validateExternalHttpsUrl,
   verifyStateToken,
 } from '../services/oauthHelpers.ts';
+import { resolveSsoConfig } from '../services/configValidation.ts';
 import { generateId, hashPassword, signToken, verifyToken } from '../services/crypto.ts';
 import { store } from '../services/store.ts';
 import { tradeDerivClient } from '../services/tradeDerivClient.ts';
@@ -42,7 +43,7 @@ export const MAX_SSO_TICKET_TTL_SECONDS = 120;
 const CLOCK_SKEW_LEEWAY_SECONDS = 30;
 
 function isStrictSsoMode(): boolean {
-  return process.env.NODE_ENV === 'production' || process.env.STRICT_SSO_VALIDATION === 'true';
+  return resolveSsoConfig().strictMode;
 }
 
 export function getOidcConfig() {
@@ -158,25 +159,26 @@ export type SsoAssertionVerificationResult =
  * missing jti or iat, expired tokens, future nbf/iat, or ticket lifetimes exceeding 120 seconds.
  */
 function verifySignedSsoAssertionDetailed(jwtToken: string): SsoAssertionVerificationResult {
-  const secret = process.env.TRADE_DERIV_SSO_JWT_SECRET?.trim();
+  const ssoCfg = resolveSsoConfig();
+  const secret = ssoCfg.sharedSecret;
   if (!secret || secret.length < 16) {
     return {
       valid: false,
       code: 'unconfigured',
-      reason: 'Signed SSO ticket validation secret is not configured.',
+      reason: 'Signed SSO ticket validation secret (METAT5_SSO_SHARED_SECRET) is not configured.',
     };
   }
 
-  const strict = isStrictSsoMode();
-  const expectedIssuer = process.env.TRADE_DERIV_SSO_ISSUER?.trim() || undefined;
-  const expectedAudience = process.env.TRADE_DERIV_SSO_AUDIENCE?.trim() || undefined;
+  const strict = ssoCfg.strictMode;
+  const expectedIssuer = ssoCfg.issuer || undefined;
+  const expectedAudience = ssoCfg.audience || undefined;
 
   if (strict && (!expectedIssuer || !expectedAudience)) {
     return {
       valid: false,
       code: 'unconfigured',
       reason:
-        'TRADE_DERIV_SSO_ISSUER and TRADE_DERIV_SSO_AUDIENCE must both be configured in strict/production SSO mode.',
+        'METAT5_SSO_ISSUER and METAT5_SSO_AUDIENCE must both be configured in strict/production SSO mode.',
     };
   }
 
@@ -345,6 +347,8 @@ function sanitizeSafeReturnPath(raw: unknown): string {
   if (/^\/[a-z]+:/i.test(trimmed)) return '/';
   try {
     const parsed = new URL(trimmed, 'http://local.invalid');
+    parsed.searchParams.delete('sso_code');
+    parsed.searchParams.delete('state');
     parsed.searchParams.delete('ticket');
     parsed.searchParams.delete('assertion');
     parsed.searchParams.delete('token');
@@ -513,6 +517,7 @@ function buildOidcAuthorizeUrl(state: string, pkceChallenge: string): string {
 // Public SSO capability metadata (no secrets exposed)
 ssoRouter.get('/status', (_req, res) => {
   const oidc = getOidcConfig();
+  const ssoCfg = resolveSsoConfig();
   res.json({
     enabled: true,
     brokerAuthority: 'trade_deriv',
@@ -526,14 +531,13 @@ ssoRouter.get('/status', (_req, res) => {
     autoGrantDefaultCapital: false,
     defaultVirtualCapital: null,
     marketDataSource: 'deriv_public_ws_only',
-    jwtAssertionConfigured: Boolean(
-      process.env.TRADE_DERIV_SSO_JWT_SECRET?.trim() &&
-        process.env.TRADE_DERIV_SSO_JWT_SECRET.trim().length >= 16
-    ),
-    strictSsoMode: isStrictSsoMode(),
-    issuerConfigured: Boolean(process.env.TRADE_DERIV_SSO_ISSUER?.trim()),
-    audienceConfigured: Boolean(process.env.TRADE_DERIV_SSO_AUDIENCE?.trim()),
-    maxTicketTtlSeconds: MAX_SSO_TICKET_TTL_SECONDS,
+    jwtAssertionConfigured: ssoCfg.sharedSecretConfigured,
+    ssoCodeRedeemConfigured: tradeDerivClient.isSsoRedeemConfigured(),
+    strictSsoMode: ssoCfg.strictMode,
+    issuerConfigured: Boolean(ssoCfg.issuer),
+    audienceConfigured: Boolean(ssoCfg.audience),
+    maxTicketTtlSeconds: ssoCfg.ticketTtlSeconds,
+    redeemPath: '/api/auth/sso/redeem',
     handoffPath: '/api/auth/sso/handoff',
     callbackPath: '/auth/callback',
   });
@@ -707,22 +711,135 @@ ssoRouter.post('/exchange', async (req: Request, res: Response) => {
   }
 });
 
-// Single-use browser redirect handoff from TRADE DERIV CFDs tab
+const redeemCodeSchema = z.object({
+  sso_code: z.string().min(6).max(1024).optional(),
+  ssoCode: z.string().min(6).max(1024).optional(),
+  state: z.string().min(1).max(512).optional().nullable(),
+});
+
+async function redeemTradeDerivSsoCodeAtomic(params: {
+  ssoCode: string;
+  state?: string | null;
+}): Promise<
+  | { ok: true; identity: VerifiedExternalIdentity }
+  | { ok: false; status: number; error: string }
+> {
+  const code = params.ssoCode.trim();
+  const ssoCfg = resolveSsoConfig();
+  if (ssoCfg.strictMode && !params.state?.trim()) {
+    return { ok: false, status: 400, error: 'Missing required SSO state parameter.' };
+  }
+
+  const codeHash = sha256Hex(`sso_code:${code}`);
+  const consumed = await store.consumeSsoTicket({
+    ticketHash: codeHash,
+    jti: `code:${codeHash.slice(0, 48)}`,
+    provider: 'trade_deriv_oidc',
+    issuer: ssoCfg.issuer,
+    audience: ssoCfg.audience,
+    externalUserId: 'pending_redemption',
+    expiresAt: new Date(Date.now() + Math.max(300, ssoCfg.ticketTtlSeconds) * 1000).toISOString(),
+  });
+  if (!consumed) {
+    return { ok: false, status: 401, error: 'SSO authorization code has already been used.' };
+  }
+
+  const redeemed = await tradeDerivClient.redeemSsoCode({
+    ssoCode: code,
+    state: params.state ?? null,
+  });
+  if (!redeemed.ok) {
+    return { ok: false, status: redeemed.status, error: redeemed.error };
+  }
+
+  return {
+    ok: true,
+    identity: {
+      provider: 'trade_deriv_oidc',
+      externalUserId: redeemed.externalUserId,
+      email: redeemed.email,
+      fullName: redeemed.fullName,
+      currency: redeemed.currency,
+      leverage: redeemed.leverage,
+    },
+  };
+}
+
+// Redeems incoming TRADE DERIV single-use sso_code + state via canonical POST /api/metat5/sso/redeem
+ssoRouter.post('/redeem', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+
+  const parsed = redeemCodeSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid SSO redemption payload.' });
+    return;
+  }
+  const ssoCode = (parsed.data.sso_code || parsed.data.ssoCode || '').trim();
+  if (!ssoCode) {
+    res.status(400).json({ error: 'Missing required sso_code parameter.' });
+    return;
+  }
+
+  const redeemed = await redeemTradeDerivSsoCodeAtomic({
+    ssoCode,
+    state: parsed.data.state ?? null,
+  });
+  if (!redeemed.ok) {
+    res.status(redeemed.status).json({ error: redeemed.error });
+    return;
+  }
+
+  try {
+    const { token, user, cfdAccount } = await provisionSsoUserAndSession({
+      identity: redeemed.identity,
+      ipAddress: req.ip ?? null,
+      userAgent: req.headers['user-agent'] ?? null,
+    });
+    const adminSettings = await store.getAdminSettings();
+    const secure = isSecureRequest(req);
+    appendSetCookie(
+      res,
+      serializeCookie(OAUTH_SESSION_COOKIE, token, {
+        maxAgeSeconds: SESSION_TTL_SECONDS,
+        path: '/',
+        httpOnly: true,
+        secure,
+        sameSite: secure ? 'None' : 'Lax',
+      })
+    );
+    res.status(200).json({
+      token,
+      user: sanitizeUser(user),
+      account: store.sanitizeAccountForUser(cfdAccount, adminSettings.accountClassificationVisibility),
+      brokerAuthority: 'trade_deriv',
+      officialDerivTradingEnabled: false,
+    });
+  } catch (err: any) {
+    res.status(403).json({ error: err?.message || 'SSO login rejected.' });
+  }
+});
+
+// Single-use browser redirect handoff from TRADE DERIV CFDs tab (supports both sso_code+state and signed ticket)
 ssoRouter.get('/handoff', async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Referrer-Policy', 'no-referrer');
 
+  const rawSsoCode = typeof req.query.sso_code === 'string' ? req.query.sso_code.trim() : '';
+  const rawState = typeof req.query.state === 'string' ? req.query.state.trim() : null;
   const rawTicket = typeof req.query.ticket === 'string' ? req.query.ticket.trim() : '';
   const returnTo = sanitizeSafeReturnPath(req.query.returnTo);
 
-  if (!rawTicket) {
+  if (!rawSsoCode && !rawTicket) {
     res.status(400).send(
-      renderOAuthCallbackHtml({ ok: false, error: 'Missing single-use SSO handoff ticket.' })
+      renderOAuthCallbackHtml({ ok: false, error: 'Missing single-use SSO handoff code or ticket.' })
     );
     return;
   }
 
-  const redeemed = await redeemSingleUseSsoTicket(rawTicket);
+  const redeemed = rawSsoCode
+    ? await redeemTradeDerivSsoCodeAtomic({ ssoCode: rawSsoCode, state: rawState })
+    : await redeemSingleUseSsoTicket(rawTicket);
   if (!redeemed.ok) {
     res.status(redeemed.status).send(
       renderOAuthCallbackHtml({ ok: false, error: redeemed.error })

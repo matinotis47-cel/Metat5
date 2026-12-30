@@ -4,11 +4,13 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { createApp } from './server/app.ts';
+import { logStartupConfigStatus } from './server/services/configValidation.ts';
 import { marketData } from './server/services/marketData.ts';
 import { strategyEngine } from './server/services/strategyEngine.ts';
 import { wsHub } from './server/ws/socketServer.ts';
 
 async function startServer() {
+  logStartupConfigStatus();
   const app = createApp();
   const server = http.createServer(app);
 
