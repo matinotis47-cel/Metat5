@@ -1,0 +1,282 @@
+import { Router, type Response } from 'express';
+import { z } from 'zod';
+import { tradeDerivCfdAdapter } from '../brokers/tradeDerivCfdAdapter.ts';
+import { store } from '../services/store.ts';
+import {
+  getTradeDerivS2SConfig,
+  requireTradeDerivS2S,
+  tradeDerivClient,
+} from '../services/tradeDerivClient.ts';
+import { wsHub } from '../ws/socketServer.ts';
+
+export const tradeDerivRouter = Router();
+
+const allocationSchema = z.object({
+  externalUserId: z.string().min(1).max(128),
+  idempotencyKey: z.string().min(8).max(160),
+  externalTransferId: z.string().min(1).max(128).optional().nullable(),
+  amount: z.number().positive().max(100_000_000),
+  currency: z.string().min(3).max(8).default('USD'),
+  email: z.string().email().max(255).optional(),
+  fullName: z.string().min(1).max(120).optional(),
+  leverage: z.number().int().min(1).max(2000).optional(),
+  notes: z.string().max(400).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+});
+
+const withdrawalSchema = z.object({
+  externalUserId: z.string().min(1).max(128),
+  idempotencyKey: z.string().min(8).max(160),
+  externalTransferId: z.string().min(1).max(128).optional().nullable(),
+  amount: z.number().positive().max(100_000_000),
+  currency: z.string().min(3).max(8).default('USD'),
+  safeMarginLevelPct: z.number().min(100).max(1000).optional(),
+  notes: z.string().max(400).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+});
+
+// Public non-secret status metadata
+tradeDerivRouter.get('/status', (_req, res: Response) => {
+  const cfg = getTradeDerivS2SConfig();
+  res.json({
+    brokerAuthority: 'trade_deriv',
+    officialDerivAccountAuthEnabled: false,
+    officialDerivTradingEnabled: false,
+    officialDerivBalanceAccessEnabled: false,
+    autoGrantDefaultCapital: false,
+    marketDataSource: 'deriv_public_ws_only',
+    s2sInboundConfigured: cfg.secretConfigured,
+    s2sOutboundConfigured: cfg.configured,
+    endpoints: {
+      ssoHandoff: '/api/auth/sso/handoff',
+      ssoExchange: '/api/auth/sso/exchange',
+      allocations: '/api/trade-deriv/allocations',
+      withdrawals: '/api/trade-deriv/withdrawals',
+      accountSummary: '/api/trade-deriv/accounts/:externalUserId',
+      reconciliation: '/api/trade-deriv/reconciliation/:externalUserId',
+    },
+  });
+});
+
+// HMAC-authenticated S2S endpoint: Credit CFD allocation from TRADE DERIV wallet
+tradeDerivRouter.post('/allocations', requireTradeDerivS2S, async (req, res: Response) => {
+  const parsed = allocationSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid CFD allocation payload.', details: parsed.error.flatten() });
+    return;
+  }
+
+  try {
+    const body = parsed.data;
+    // Look up existing linked user/account first; do not fabricate funds for unknown users unless email provided
+    let link = await store.getTradeDerivCfdLinkByExternalUserId(body.externalUserId);
+    if (!link) {
+      let user =
+        (await store.getUserByExternalIdentity('trade_deriv', body.externalUserId)) ??
+        (await store.getUserByExternalIdentity('trade_deriv_oidc', body.externalUserId));
+      if (!user && body.email) {
+        user = await store.getUserByEmail(body.email);
+      }
+      if (!user) {
+        res.status(404).json({
+          error: `No METAT5 user linked to TRADE DERIV identity ${body.externalUserId}. Complete SSO login first.`,
+        });
+        return;
+      }
+      const ensured = await store.ensureTradeDerivCfdAccountForUser({
+        userId: user.id,
+        externalUserId: body.externalUserId,
+        displayName: body.fullName || user.fullName,
+        currency: body.currency,
+        leverage: body.leverage,
+      });
+      link = ensured.link;
+    }
+
+    const result = await store.applyCfdAllocation({
+      externalUserId: body.externalUserId,
+      idempotencyKey: body.idempotencyKey,
+      externalTransferId: body.externalTransferId ?? null,
+      amount: body.amount,
+      currency: body.currency,
+      notes: body.notes,
+      metadata: body.metadata,
+    });
+
+    const refreshed = await tradeDerivCfdAdapter.recalculateAccount(result.account);
+    if (!result.duplicate) {
+      await store.createJournalLog({
+        userId: refreshed.userId,
+        accountId: refreshed.id,
+        source: 'Wallet',
+        level: 'info',
+        message: `TRADE DERIV CFD allocation credited: +${body.amount.toFixed(2)} ${body.currency.toUpperCase()} (balance: ${refreshed.balance.toFixed(2)} ${refreshed.currency})`,
+      });
+      wsHub.sendToUser(refreshed.userId, { type: 'trade:update', accountId: refreshed.id });
+    }
+
+    res.status(result.duplicate ? 200 : 201).json({
+      ok: true,
+      duplicate: result.duplicate,
+      transfer: result.transfer,
+      account: {
+        id: refreshed.id,
+        accountNumber: refreshed.accountNumber,
+        currency: refreshed.currency,
+        balance: refreshed.balance,
+        equity: refreshed.equity,
+        margin: refreshed.margin,
+        freeMargin: refreshed.freeMargin,
+        withdrawableAmount: refreshed.withdrawableAmount ?? refreshed.freeMargin,
+      },
+      ledgerEntryId: result.ledgerEntry?.id ?? null,
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to apply CFD allocation.' });
+  }
+});
+
+// HMAC-authenticated S2S endpoint: Debit CFD withdrawal respecting open positions & margin rules
+tradeDerivRouter.post('/withdrawals', requireTradeDerivS2S, async (req, res: Response) => {
+  const parsed = withdrawalSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid CFD withdrawal payload.', details: parsed.error.flatten() });
+    return;
+  }
+
+  try {
+    const body = parsed.data;
+    const link = await store.getTradeDerivCfdLinkByExternalUserId(body.externalUserId);
+    if (!link) {
+      res.status(404).json({ error: `No METAT5 CFD account linked to ${body.externalUserId}.` });
+      return;
+    }
+
+    // Refresh equity/margin against live public quotes BEFORE evaluating withdrawal eligibility
+    const currentAcc = await store.getAccountById(link.accountId);
+    if (!currentAcc) {
+      res.status(404).json({ error: 'Linked CFD trading account not found.' });
+      return;
+    }
+    await tradeDerivCfdAdapter.recalculateAccount(currentAcc);
+
+    const result = await store.applyCfdWithdrawal({
+      externalUserId: body.externalUserId,
+      idempotencyKey: body.idempotencyKey,
+      externalTransferId: body.externalTransferId ?? null,
+      amount: body.amount,
+      currency: body.currency,
+      safeMarginLevelPct: body.safeMarginLevelPct,
+      notes: body.notes,
+      metadata: body.metadata,
+    });
+
+    if (!result.allowed) {
+      res.status(409).json({
+        ok: false,
+        allowed: false,
+        duplicate: result.duplicate,
+        reason: result.reason,
+        withdrawableAmount: result.withdrawableAmount,
+        transfer: result.transfer,
+      });
+      return;
+    }
+
+    if (!result.duplicate) {
+      await store.createJournalLog({
+        userId: result.account.userId,
+        accountId: result.account.id,
+        source: 'Wallet',
+        level: 'info',
+        message: `TRADE DERIV CFD withdrawal debited: -${body.amount.toFixed(2)} ${body.currency.toUpperCase()} (balance: ${result.account.balance.toFixed(2)} ${result.account.currency})`,
+      });
+      wsHub.sendToUser(result.account.userId, { type: 'trade:update', accountId: result.account.id });
+    }
+
+    res.status(result.duplicate ? 200 : 201).json({
+      ok: true,
+      allowed: true,
+      duplicate: result.duplicate,
+      transfer: result.transfer,
+      account: {
+        id: result.account.id,
+        accountNumber: result.account.accountNumber,
+        currency: result.account.currency,
+        balance: result.account.balance,
+        equity: result.account.equity,
+        margin: result.account.margin,
+        freeMargin: result.account.freeMargin,
+        marginLevel: result.account.marginLevel,
+        withdrawableAmount: result.withdrawableAmount,
+      },
+      ledgerEntryId: result.ledgerEntry?.id ?? null,
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to process CFD withdrawal.' });
+  }
+});
+
+// HMAC-authenticated S2S endpoint: Real-time account & withdrawable balance snapshot
+tradeDerivRouter.get('/accounts/:externalUserId', requireTradeDerivS2S, async (req, res: Response) => {
+  try {
+    const extId = req.params.externalUserId.trim();
+    const link = await store.getTradeDerivCfdLinkByExternalUserId(extId);
+    if (!link) {
+      res.status(404).json({ error: `No METAT5 CFD account linked to ${extId}.` });
+      return;
+    }
+    const rawAcc = await store.getAccountById(link.accountId);
+    if (!rawAcc) {
+      res.status(404).json({ error: 'Linked CFD trading account not found.' });
+      return;
+    }
+    const acc = await tradeDerivCfdAdapter.recalculateAccount(rawAcc);
+    const [positions, orders] = await Promise.all([
+      store.listPositionsByAccount(acc.id),
+      store.listOrdersByAccount(acc.id),
+    ]);
+    res.json({
+      externalUserId: extId,
+      accountId: acc.id,
+      accountNumber: acc.accountNumber,
+      currency: acc.currency,
+      leverage: acc.leverage,
+      balance: acc.balance,
+      equity: acc.equity,
+      margin: acc.margin,
+      freeMargin: acc.freeMargin,
+      marginLevel: acc.marginLevel,
+      withdrawableAmount: acc.withdrawableAmount ?? acc.freeMargin,
+      floatingPnl: Number((acc.equity - acc.balance - acc.credit).toFixed(2)),
+      openPositionsCount: positions.length,
+      pendingOrdersCount: orders.filter((o) => o.status === 'pending').length,
+      walletSyncedAt: acc.walletSyncedAt ?? null,
+      reconciliationStatus: link.reconciliationStatus,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to read CFD account snapshot.' });
+  }
+});
+
+// HMAC-authenticated S2S endpoint: Transactional reconciliation & ledger checksum
+tradeDerivRouter.get('/reconciliation/:externalUserId', requireTradeDerivS2S, async (req, res: Response) => {
+  try {
+    const extId = req.params.externalUserId.trim();
+    let authoritativeBalance: number | null = null;
+    if (tradeDerivClient.isConfigured()) {
+      const remote = await tradeDerivClient.fetchAuthoritativeCfdAccount(extId);
+      if (remote.ok) authoritativeBalance = remote.snapshot.allocatedBalance;
+    }
+    const run = await store.computeAccountReconciliation({
+      externalUserId: extId,
+      authoritativeBalance,
+    });
+    res.json({
+      reconciliation: run,
+      tradeDerivOutboundConfigured: tradeDerivClient.isConfigured(),
+    });
+  } catch (err: any) {
+    res.status(404).json({ error: err?.message || 'Reconciliation failed.' });
+  }
+});

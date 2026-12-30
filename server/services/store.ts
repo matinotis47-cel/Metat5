@@ -25,17 +25,23 @@ import type {
   NotificationRecord,
   OrderRecord,
   PaginationMeta,
+  PaperLedgerEventType,
+  PaperLedgerRecord,
   PositionRecord,
+  ReconciliationRunRecord,
   RiskSettingsRecord,
   RoleRecord,
   SessionRecord,
+  SsoConsumedTicketRecord,
   StrategyAlertRecord,
   StrategyClassification,
   StrategyEvaluationRecord,
+  TradeDerivCfdLinkRecord,
   TradingAccountRecord,
   TradingHistoryRecord,
   UserRecord,
   UserStatus,
+  WalletTransferRecord,
   WorkerCommandRecord,
   WorkerInstanceRecord,
   XmtRuntimeState,
@@ -58,6 +64,11 @@ interface StoreState {
   orders: OrderRecord[];
   positions: PositionRecord[];
   history: TradingHistoryRecord[];
+  paperLedger: PaperLedgerRecord[];
+  ssoConsumedTickets: SsoConsumedTicketRecord[];
+  tradeDerivCfdLinks: TradeDerivCfdLinkRecord[];
+  walletTransfers: WalletTransferRecord[];
+  reconciliationRuns: ReconciliationRunRecord[];
   adminSettings: AdminSettingsRecord;
   appSettings: ApplicationSettingRecord[];
   auditLogs: AuditLogRecord[];
@@ -157,6 +168,11 @@ function createInitialState(): StoreState {
     orders: [],
     positions: [],
     history: [],
+    paperLedger: [],
+    ssoConsumedTickets: [],
+    tradeDerivCfdLinks: [],
+    walletTransfers: [],
+    reconciliationRuns: [],
     adminSettings: {
       accountClassificationVisibility: 'hide_classification',
       allowNewRegistrations: true,
@@ -213,6 +229,27 @@ function createInitialState(): StoreState {
         key: 'paper_commission_per_lot_usd',
         value: 3.5,
         description: 'Commission per standard lot in USD for simulated paper-trading orders',
+        updatedBy: null,
+        updatedAt: now,
+      },
+      {
+        key: 'broker_authority',
+        value: 'trade_deriv',
+        description: 'TRADE DERIV is the authoritative broker, account provider, and source of CFD funds',
+        updatedBy: null,
+        updatedAt: now,
+      },
+      {
+        key: 'official_deriv_account_access_enabled',
+        value: false,
+        description: 'Official Deriv OAuth, tokens, balances, and trade execution are strictly disabled',
+        updatedBy: null,
+        updatedAt: now,
+      },
+      {
+        key: 'auto_grant_default_capital',
+        value: false,
+        description: 'Never auto-credit fabricated $10,000 demo balances to TRADE DERIV accounts',
         updatedBy: null,
         updatedAt: now,
       },
@@ -559,6 +596,11 @@ class UnifiedStore {
           servers: mergedServers,
           adminSettings: parsed.adminSettings ?? init.adminSettings,
           appSettings: parsed.appSettings?.length ? parsed.appSettings : init.appSettings,
+          paperLedger: Array.isArray(parsed.paperLedger) ? parsed.paperLedger : [],
+          ssoConsumedTickets: Array.isArray(parsed.ssoConsumedTickets) ? parsed.ssoConsumedTickets : [],
+          tradeDerivCfdLinks: Array.isArray(parsed.tradeDerivCfdLinks) ? parsed.tradeDerivCfdLinks : [],
+          walletTransfers: Array.isArray(parsed.walletTransfers) ? parsed.walletTransfers : [],
+          reconciliationRuns: Array.isArray(parsed.reconciliationRuns) ? parsed.reconciliationRuns : [],
           eaRegistry: [
             ...(parsed.eaRegistry ?? []).map((e) => ({
               ...e,
@@ -1054,17 +1096,42 @@ class UnifiedStore {
 
   async deleteUser(id: string): Promise<boolean> {
     if (this.pool) {
+      // Preserve financial history: if trading_history or paper_ledger exists for this user, suspend instead of hard-delete
+      const histCheck = await this.pool.query(
+        `SELECT (EXISTS (SELECT 1 FROM trading_history WHERE user_id = $1)
+             OR EXISTS (SELECT 1 FROM paper_ledger WHERE user_id = $1)) AS has_ledger`,
+        [id]
+      );
+      if (histCheck.rows[0]?.has_ledger) {
+        await this.pool.query(`UPDATE users SET status = 'suspended', updated_at = NOW() WHERE id = $1`, [id]);
+        await this.pool.query(`UPDATE trading_accounts SET is_active = FALSE, is_selected = FALSE, updated_at = NOW() WHERE user_id = $1`, [id]);
+        await this.pool.query(`UPDATE sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`, [id]);
+        return true;
+      }
       const res = await this.pool.query('DELETE FROM users WHERE id = $1', [id]);
       return (res.rowCount ?? 0) > 0;
     }
     const idx = this.state.users.findIndex((u) => u.id === id);
     if (idx === -1) return false;
-    this.state.users.splice(idx, 1);
+    const hasHistoryOrLedger =
+      this.state.history.some((h) => h.userId === id) ||
+      this.state.paperLedger.some((l) => l.userId === id);
     this.state.sessions = this.state.sessions.filter((s) => s.userId !== id);
+    if (hasHistoryOrLedger) {
+      this.state.users[idx].status = 'suspended';
+      for (const a of this.state.accounts) {
+        if (a.userId === id) {
+          a.isActive = false;
+          a.isSelected = false;
+        }
+      }
+      this.persistFallback();
+      return true;
+    }
+    this.state.users.splice(idx, 1);
     this.state.accounts = this.state.accounts.filter((a) => a.userId !== id);
     this.state.orders = this.state.orders.filter((o) => o.userId !== id);
     this.state.positions = this.state.positions.filter((p) => p.userId !== id);
-    this.state.history = this.state.history.filter((h) => h.userId !== id);
     this.persistFallback();
     return true;
   }
@@ -1563,6 +1630,11 @@ class UnifiedStore {
       isVirtualPaper: Boolean(r.is_virtual_paper),
       initialCapital: r.initial_capital !== null && r.initial_capital !== undefined ? Number(r.initial_capital) : null,
       resetCount: Number(r.reset_count ?? 0),
+      marginReserved: Number(r.margin_reserved ?? 0),
+      withdrawableAmount: Number(r.withdrawable_amount ?? 0),
+      tradeDerivUserId: r.trade_deriv_user_id ?? null,
+      walletSyncedAt: r.wallet_synced_at ? new Date(r.wallet_synced_at).toISOString() : null,
+      fundingSource: r.funding_source ?? (r.adapter_type === 'trade_deriv_cfd' ? 'trade_deriv_cfd' : r.is_virtual_paper ? 'paper_demo' : 'external_broker'),
       isActive: r.is_active,
       isSelected: r.is_selected,
       lastSyncedAt: new Date(r.last_synced_at).toISOString(),
@@ -1716,8 +1788,10 @@ class UnifiedStore {
           actual_account_type, platform, metaapi_cloud_type, execution_engine,
           currency, leverage, balance, credit, equity,
           margin, free_margin, margin_level, connection_status, external_account_ref,
-          encrypted_credentials, is_virtual_paper, initial_capital, reset_count, is_active, is_selected
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)`,
+          encrypted_credentials, is_virtual_paper, initial_capital, reset_count,
+          margin_reserved, withdrawable_amount, trade_deriv_user_id, wallet_synced_at, funding_source,
+          is_active, is_selected
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31)`,
         [
           account.id,
           account.userId,
@@ -1743,6 +1817,11 @@ class UnifiedStore {
           Boolean(account.isVirtualPaper),
           account.initialCapital ?? null,
           account.resetCount ?? 0,
+          account.marginReserved ?? 0,
+          account.withdrawableAmount ?? 0,
+          account.tradeDerivUserId ?? null,
+          account.walletSyncedAt ?? null,
+          account.fundingSource ?? (account.adapterType === 'trade_deriv_cfd' ? 'trade_deriv_cfd' : account.isVirtualPaper ? 'paper_demo' : 'external_broker'),
           account.isActive,
           account.isSelected,
         ]
@@ -1778,9 +1857,11 @@ class UnifiedStore {
           balance = $8, credit = $9, equity = $10, margin = $11, free_margin = $12,
           margin_level = $13, connection_status = $14, external_account_ref = $15,
           encrypted_credentials = $16, is_virtual_paper = $17, initial_capital = $18,
-          reset_count = $19, is_active = $20, is_selected = $21,
+          reset_count = $19, margin_reserved = $20, withdrawable_amount = $21,
+          trade_deriv_user_id = $22, wallet_synced_at = $23, funding_source = $24,
+          is_active = $25, is_selected = $26,
           last_synced_at = NOW(), updated_at = NOW()
-         WHERE id = $22`,
+         WHERE id = $27`,
         [
           merged.accountName,
           merged.actualAccountType,
@@ -1801,6 +1882,11 @@ class UnifiedStore {
           Boolean(merged.isVirtualPaper),
           merged.initialCapital ?? null,
           merged.resetCount ?? 0,
+          merged.marginReserved ?? 0,
+          merged.withdrawableAmount ?? 0,
+          merged.tradeDerivUserId ?? null,
+          merged.walletSyncedAt ?? null,
+          merged.fundingSource ?? (merged.adapterType === 'trade_deriv_cfd' ? 'trade_deriv_cfd' : merged.isVirtualPaper ? 'paper_demo' : 'external_broker'),
           merged.isActive,
           merged.isSelected,
           id,
@@ -1841,15 +1927,40 @@ class UnifiedStore {
     this.pendingOrdersCache = null;
     this.openPositionsCache = null;
     if (this.pool) {
+      // Never erase accounts that have immutable financial ledger or trading history records
+      const checkRes = await this.pool.query(
+        `SELECT (EXISTS (SELECT 1 FROM trading_history WHERE account_id = $1)
+             OR EXISTS (SELECT 1 FROM paper_ledger WHERE account_id = $1)
+             OR EXISTS (SELECT 1 FROM trading_accounts WHERE id = $1 AND is_virtual_paper = TRUE)) AS preserve`,
+        [id]
+      );
+      if (checkRes.rows[0]?.preserve) {
+        const arch = await this.pool.query(
+          `UPDATE trading_accounts SET is_active = FALSE, is_selected = FALSE, updated_at = NOW() WHERE id = $1`,
+          [id]
+        );
+        return (arch.rowCount ?? 0) > 0;
+      }
       const res = await this.pool.query('DELETE FROM trading_accounts WHERE id = $1', [id]);
       return (res.rowCount ?? 0) > 0;
     }
     const idx = this.state.accounts.findIndex((a) => a.id === id);
     if (idx === -1) return false;
+    const acc = this.state.accounts[idx];
+    const hasRecords =
+      acc.isVirtualPaper ||
+      this.state.history.some((h) => h.accountId === id) ||
+      this.state.paperLedger.some((l) => l.accountId === id);
+    if (hasRecords) {
+      acc.isActive = false;
+      acc.isSelected = false;
+      acc.updatedAt = new Date().toISOString();
+      this.persistFallback();
+      return true;
+    }
     this.state.accounts.splice(idx, 1);
     this.state.orders = this.state.orders.filter((o) => o.accountId !== id);
     this.state.positions = this.state.positions.filter((p) => p.accountId !== id);
-    this.state.history = this.state.history.filter((h) => h.accountId !== id);
     this.persistFallback();
     return true;
   }
@@ -2275,6 +2386,656 @@ class UnifiedStore {
     return rec;
   }
 
+  // ---------------- SINGLE-USE SSO TICKETS (ATOMIC REPLAY PROTECTION) ----------------
+  async consumeSsoTicket(input: {
+    ticketHash: string;
+    jti: string;
+    provider: string;
+    issuer?: string | null;
+    audience?: string | null;
+    externalUserId?: string | null;
+    expiresAt: string;
+  }): Promise<boolean> {
+    if (this.pool) {
+      const res = await this.pool.query(
+        `INSERT INTO sso_consumed_tickets (
+          ticket_hash, jti, provider, issuer, audience, external_user_id, expires_at, consumed_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, NOW())
+        ON CONFLICT DO NOTHING
+        RETURNING ticket_hash`,
+        [
+          input.ticketHash,
+          input.jti,
+          input.provider,
+          input.issuer ?? null,
+          input.audience ?? null,
+          input.externalUserId ?? null,
+          input.expiresAt,
+        ]
+      );
+      return (res.rowCount ?? 0) === 1;
+    }
+    // Single-threaded atomic check-and-insert in fallback mode
+    const duplicate = this.state.ssoConsumedTickets.some(
+      (t) => t.ticketHash === input.ticketHash || t.jti === input.jti
+    );
+    if (duplicate) return false;
+    this.state.ssoConsumedTickets.push({
+      ticketHash: input.ticketHash,
+      jti: input.jti,
+      provider: input.provider,
+      issuer: input.issuer ?? null,
+      audience: input.audience ?? null,
+      externalUserId: input.externalUserId ?? null,
+      expiresAt: input.expiresAt,
+      consumedAt: new Date().toISOString(),
+    });
+    this.persistFallback();
+    return true;
+  }
+
+  async purgeExpiredSsoTickets(): Promise<number> {
+    if (this.pool) {
+      const res = await this.pool.query('DELETE FROM sso_consumed_tickets WHERE expires_at < NOW()');
+      return res.rowCount ?? 0;
+    }
+    const now = Date.now();
+    const before = this.state.ssoConsumedTickets.length;
+    this.state.ssoConsumedTickets = this.state.ssoConsumedTickets.filter(
+      (t) => new Date(t.expiresAt).getTime() >= now
+    );
+    const removed = before - this.state.ssoConsumedTickets.length;
+    if (removed > 0) this.persistFallback();
+    return removed;
+  }
+
+  // ---------------- IMMUTABLE APPEND-ONLY PAPER LEDGER ----------------
+  private mapPgPaperLedger(r: any): PaperLedgerRecord {
+    return Object.freeze({
+      id: r.id,
+      seqNo: Number(r.seq_no),
+      idempotencyKey: r.idempotency_key,
+      userId: r.user_id,
+      accountId: r.account_id,
+      accountNumber: r.account_number,
+      eventType: r.event_type as PaperLedgerEventType,
+      amount: Number(r.amount),
+      balanceBefore: Number(r.balance_before),
+      balanceAfter: Number(r.balance_after),
+      currency: r.currency,
+      symbol: r.symbol ?? null,
+      ticketNumber: r.ticket_number !== null && r.ticket_number !== undefined ? Number(r.ticket_number) : null,
+      referenceId: r.reference_id ?? null,
+      notes: r.notes ?? '',
+      metadata: Object.freeze({ ...(r.metadata ?? {}) }),
+      createdAt: new Date(r.created_at).toISOString(),
+    });
+  }
+
+  async listPaperLedgerByAccount(accountId: string): Promise<PaperLedgerRecord[]> {
+    if (this.pool) {
+      const res = await this.pool.query(
+        'SELECT * FROM paper_ledger WHERE account_id = $1 ORDER BY seq_no DESC',
+        [accountId]
+      );
+      return res.rows.map((r) => this.mapPgPaperLedger(r));
+    }
+    return this.state.paperLedger
+      .filter((e) => e.accountId === accountId)
+      .sort((a, b) => b.seqNo - a.seqNo)
+      .map((e) => Object.freeze({ ...e, metadata: Object.freeze({ ...e.metadata }) }));
+  }
+
+  async appendPaperLedgerEntry(input: {
+    idempotencyKey: string;
+    userId: string;
+    accountId: string;
+    accountNumber: string;
+    eventType: PaperLedgerEventType;
+    amount: number;
+    balanceBefore: number;
+    balanceAfter: number;
+    currency?: string;
+    symbol?: string | null;
+    ticketNumber?: number | null;
+    referenceId?: string | null;
+    notes?: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<PaperLedgerRecord | null> {
+    if (this.pool) {
+      const res = await this.pool.query(
+        `INSERT INTO paper_ledger (
+          id, idempotency_key, user_id, account_id, account_number,
+          event_type, amount, balance_before, balance_after, currency,
+          symbol, ticket_number, reference_id, notes, metadata, created_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,NOW())
+        ON CONFLICT (idempotency_key) DO NOTHING
+        RETURNING *`,
+        [
+          generateId(),
+          input.idempotencyKey,
+          input.userId,
+          input.accountId,
+          input.accountNumber,
+          input.eventType,
+          Number(input.amount.toFixed(2)),
+          Number(input.balanceBefore.toFixed(2)),
+          Number(input.balanceAfter.toFixed(2)),
+          input.currency ?? 'USD',
+          input.symbol ?? null,
+          input.ticketNumber ?? null,
+          input.referenceId ?? null,
+          input.notes ?? '',
+          JSON.stringify(input.metadata ?? {}),
+        ]
+      );
+      return res.rows[0] ? this.mapPgPaperLedger(res.rows[0]) : null;
+    }
+
+    if (this.state.paperLedger.some((e) => e.idempotencyKey === input.idempotencyKey)) {
+      return null;
+    }
+    const nextSeq =
+      this.state.paperLedger.length > 0
+        ? Math.max(...this.state.paperLedger.map((e) => e.seqNo)) + 1
+        : 1;
+    const rec: PaperLedgerRecord = Object.freeze({
+      id: generateId(),
+      seqNo: nextSeq,
+      idempotencyKey: input.idempotencyKey,
+      userId: input.userId,
+      accountId: input.accountId,
+      accountNumber: input.accountNumber,
+      eventType: input.eventType,
+      amount: Number(input.amount.toFixed(2)),
+      balanceBefore: Number(input.balanceBefore.toFixed(2)),
+      balanceAfter: Number(input.balanceAfter.toFixed(2)),
+      currency: input.currency ?? 'USD',
+      symbol: input.symbol ?? null,
+      ticketNumber: input.ticketNumber ?? null,
+      referenceId: input.referenceId ?? null,
+      notes: input.notes ?? '',
+      metadata: Object.freeze({ ...(input.metadata ?? {}) }),
+      createdAt: new Date().toISOString(),
+    });
+    this.state.paperLedger.push(rec);
+    this.persistFallback();
+    return rec;
+  }
+
+  async recordInitialPaperCapital(
+    account: TradingAccountRecord,
+    idempotencyKey?: string
+  ): Promise<PaperLedgerRecord | null> {
+    const key = idempotencyKey ?? `initial_capital:${account.id}`;
+    return this.appendPaperLedgerEntry({
+      idempotencyKey: key,
+      userId: account.userId,
+      accountId: account.id,
+      accountNumber: account.accountNumber,
+      eventType: 'initial_capital',
+      amount: account.balance,
+      balanceBefore: 0,
+      balanceAfter: account.balance,
+      currency: account.currency,
+      referenceId: account.id,
+      notes: `Initial virtual paper capital provisioned ($${account.balance.toFixed(2)} ${account.currency})`,
+      metadata: {
+        serverName: account.serverName,
+        leverage: account.leverage,
+        isVirtualPaper: true,
+        realMoney: false,
+      },
+    });
+  }
+
+  /**
+   * Atomically updates a paper account's balance AND records an immutable paper_ledger entry
+   * inside a single PostgreSQL transaction (row-locked via FOR UPDATE) or atomic fallback step.
+   */
+  async applyPaperBalanceTransaction(params: {
+    accountId: string;
+    userId: string;
+    idempotencyKey: string;
+    eventType: PaperLedgerEventType;
+    amount: number;
+    symbol?: string | null;
+    ticketNumber?: number | null;
+    referenceId?: string | null;
+    notes?: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<{ account: TradingAccountRecord; ledgerEntry: PaperLedgerRecord | null; duplicate: boolean }> {
+    this.invalidateCache(`account:${params.accountId}`);
+    if (this.pool) {
+      const client = await this.pool.connect();
+      try {
+        await client.query('BEGIN');
+        const dupRes = await client.query(
+          'SELECT * FROM paper_ledger WHERE idempotency_key = $1',
+          [params.idempotencyKey]
+        );
+        const accLock = await client.query(
+          `SELECT ta.*, bp.name AS broker_name, bp.adapter_type, bs.server_name
+           FROM trading_accounts ta
+           JOIN broker_providers bp ON ta.broker_id = bp.id
+           JOIN broker_servers bs ON ta.server_id = bs.id
+           WHERE ta.id = $1 AND ta.user_id = $2
+           FOR UPDATE OF ta`,
+          [params.accountId, params.userId]
+        );
+        if (!accLock.rows[0]) {
+          await client.query('ROLLBACK');
+          throw new Error('Trading account not found.');
+        }
+        const currentAcc = this.mapPgAccount(accLock.rows[0]);
+        if (dupRes.rows[0]) {
+          await client.query('COMMIT');
+          return {
+            account: currentAcc,
+            ledgerEntry: this.mapPgPaperLedger(dupRes.rows[0]),
+            duplicate: true,
+          };
+        }
+        const balanceBefore = Number(currentAcc.balance.toFixed(2));
+        const delta = Number(params.amount.toFixed(2));
+        const balanceAfter = Number((balanceBefore + delta).toFixed(2));
+
+        const ledRes = await client.query(
+          `INSERT INTO paper_ledger (
+            id, idempotency_key, user_id, account_id, account_number,
+            event_type, amount, balance_before, balance_after, currency,
+            symbol, ticket_number, reference_id, notes, metadata, created_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,NOW())
+          RETURNING *`,
+          [
+            generateId(),
+            params.idempotencyKey,
+            params.userId,
+            currentAcc.id,
+            currentAcc.accountNumber,
+            params.eventType,
+            delta,
+            balanceBefore,
+            balanceAfter,
+            currentAcc.currency,
+            params.symbol ?? null,
+            params.ticketNumber ?? null,
+            params.referenceId ?? null,
+            params.notes ?? '',
+            JSON.stringify(params.metadata ?? {}),
+          ]
+        );
+
+        await client.query(
+          'UPDATE trading_accounts SET balance = $1, updated_at = NOW(), last_synced_at = NOW() WHERE id = $2',
+          [balanceAfter, currentAcc.id]
+        );
+        await client.query('COMMIT');
+        return {
+          account: { ...currentAcc, balance: balanceAfter },
+          ledgerEntry: this.mapPgPaperLedger(ledRes.rows[0]),
+          duplicate: false,
+        };
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    }
+
+    const acc = this.state.accounts.find((a) => a.id === params.accountId && a.userId === params.userId);
+    if (!acc) throw new Error('Trading account not found.');
+    const existing = this.state.paperLedger.find((e) => e.idempotencyKey === params.idempotencyKey);
+    if (existing) {
+      return { account: acc, ledgerEntry: existing, duplicate: true };
+    }
+    const balanceBefore = Number(acc.balance.toFixed(2));
+    const delta = Number(params.amount.toFixed(2));
+    const balanceAfter = Number((balanceBefore + delta).toFixed(2));
+    const nextSeq =
+      this.state.paperLedger.length > 0
+        ? Math.max(...this.state.paperLedger.map((e) => e.seqNo)) + 1
+        : 1;
+    const ledgerEntry: PaperLedgerRecord = Object.freeze({
+      id: generateId(),
+      seqNo: nextSeq,
+      idempotencyKey: params.idempotencyKey,
+      userId: params.userId,
+      accountId: acc.id,
+      accountNumber: acc.accountNumber,
+      eventType: params.eventType,
+      amount: delta,
+      balanceBefore,
+      balanceAfter,
+      currency: acc.currency,
+      symbol: params.symbol ?? null,
+      ticketNumber: params.ticketNumber ?? null,
+      referenceId: params.referenceId ?? null,
+      notes: params.notes ?? '',
+      metadata: Object.freeze({ ...(params.metadata ?? {}) }),
+      createdAt: new Date().toISOString(),
+    });
+    acc.balance = balanceAfter;
+    acc.updatedAt = new Date().toISOString();
+    this.state.paperLedger.push(ledgerEntry);
+    this.persistFallback();
+    return { account: { ...acc }, ledgerEntry, duplicate: false };
+  }
+
+  /**
+   * Atomically resets a virtual paper account WITHOUT silently deleting open positions or erasing history.
+   * Every open position is closed with an immutable trading_history record + paper_ledger entry;
+   * every pending order is marked cancelled; balance adjustment to targetCapital is appended to paper_ledger.
+   */
+  async resetVirtualPaperAccountAtomic(params: {
+    accountId: string;
+    userId: string;
+    targetCapital: number;
+    closePositionInfo: (pos: PositionRecord) => {
+      closePrice: number;
+      realizedProfit: number;
+      dealTicket: number;
+    };
+  }): Promise<{
+    account: TradingAccountRecord;
+    closedPositionsCount: number;
+    cancelledOrdersCount: number;
+    ledgerEntriesCreated: number;
+  }> {
+    this.invalidateCache(`account:${params.accountId}`);
+    this.invalidateCache('history:');
+    this.pendingOrdersCache = null;
+    this.openPositionsCache = null;
+
+    if (this.pool) {
+      const client = await this.pool.connect();
+      try {
+        await client.query('BEGIN');
+        const accRes = await client.query(
+          `SELECT ta.*, bp.name AS broker_name, bp.adapter_type, bs.server_name
+           FROM trading_accounts ta
+           JOIN broker_providers bp ON ta.broker_id = bp.id
+           JOIN broker_servers bs ON ta.server_id = bs.id
+           WHERE ta.id = $1 AND ta.user_id = $2
+           FOR UPDATE OF ta`,
+          [params.accountId, params.userId]
+        );
+        if (!accRes.rows[0]) {
+          await client.query('ROLLBACK');
+          throw new Error('Trading account not found.');
+        }
+        const acc = this.mapPgAccount(accRes.rows[0]);
+        if (acc.adapterType !== 'paper_clearing') {
+          await client.query('ROLLBACK');
+          throw new Error('Only internal virtual paper accounts can be reset.');
+        }
+
+        const nextResetCount = (acc.resetCount ?? 0) + 1;
+        let runningBalance = Number(acc.balance.toFixed(2));
+        let ledgerEntriesCreated = 0;
+
+        // 1. Explicitly close all open positions into trading_history + immutable paper_ledger
+        const posRes = await client.query(
+          'SELECT * FROM open_positions WHERE account_id = $1 FOR UPDATE',
+          [acc.id]
+        );
+        for (const row of posRes.rows) {
+          const pos = this.mapPgPosition(row);
+          const { closePrice, realizedProfit, dealTicket } = params.closePositionInfo(pos);
+          const closedAt = new Date().toISOString();
+          await client.query(
+            `INSERT INTO trading_history (
+              id, deal_ticket, order_ticket, position_ticket, account_id, user_id,
+              symbol, side, entry_type, volume, open_price, close_price, stop_loss, take_profit,
+              swap, commission, profit, comment, opened_at, closed_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'out',$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+            [
+              generateId(),
+              dealTicket,
+              pos.ticketNumber,
+              pos.ticketNumber,
+              acc.id,
+              acc.userId,
+              pos.symbol,
+              pos.side,
+              pos.volume,
+              pos.openPrice,
+              closePrice,
+              pos.stopLoss,
+              pos.takeProfit,
+              pos.swap,
+              pos.commission,
+              realizedProfit,
+              `${pos.comment} [reset close #${nextResetCount}]`.trim(),
+              pos.openedAt,
+              closedAt,
+            ]
+          );
+          await client.query('DELETE FROM open_positions WHERE id = $1', [pos.id]);
+
+          const delta = Number((realizedProfit + pos.swap + pos.commission).toFixed(2));
+          const before = runningBalance;
+          runningBalance = Number((runningBalance + delta).toFixed(2));
+          await client.query(
+            `INSERT INTO paper_ledger (
+              id, idempotency_key, user_id, account_id, account_number,
+              event_type, amount, balance_before, balance_after, currency,
+              symbol, ticket_number, reference_id, notes, metadata, created_at
+            ) VALUES ($1,$2,$3,$4,$5,'position_cancelled_on_reset',$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,NOW())`,
+            [
+              generateId(),
+              `reset_close:${acc.id}:${nextResetCount}:${pos.id}`,
+              acc.userId,
+              acc.id,
+              acc.accountNumber,
+              delta,
+              before,
+              runningBalance,
+              acc.currency,
+              pos.symbol,
+              pos.ticketNumber,
+              String(dealTicket),
+              `Position #${pos.ticketNumber} closed during virtual account reset #${nextResetCount}`,
+              JSON.stringify({ closePrice, realizedProfit, swap: pos.swap, commission: pos.commission, resetNumber: nextResetCount }),
+            ]
+          );
+          ledgerEntriesCreated += 1;
+        }
+
+        // 2. Explicitly cancel all pending orders
+        const cancelRes = await client.query(
+          `UPDATE orders SET status = 'cancelled', updated_at = NOW()
+           WHERE account_id = $1 AND status = 'pending'`,
+          [acc.id]
+        );
+        const cancelledOrdersCount = cancelRes.rowCount ?? 0;
+
+        // 3. Record immutable account_reset adjustment entry to reach targetCapital
+        const target = Number(params.targetCapital.toFixed(2));
+        const resetAdjustment = Number((target - runningBalance).toFixed(2));
+        await client.query(
+          `INSERT INTO paper_ledger (
+            id, idempotency_key, user_id, account_id, account_number,
+            event_type, amount, balance_before, balance_after, currency,
+            symbol, ticket_number, reference_id, notes, metadata, created_at
+          ) VALUES ($1,$2,$3,$4,$5,'account_reset',$6,$7,$8,$9,NULL,NULL,$10,$11,$12::jsonb,NOW())`,
+          [
+            generateId(),
+            `account_reset:${acc.id}:${nextResetCount}`,
+            acc.userId,
+            acc.id,
+            acc.accountNumber,
+            resetAdjustment,
+            runningBalance,
+            target,
+            acc.currency,
+            `${acc.id}:reset:${nextResetCount}`,
+            `Virtual paper account reset #${nextResetCount} to $${target.toFixed(2)}`,
+            JSON.stringify({
+              previousBalance: acc.balance,
+              balanceAfterPositionCloses: runningBalance,
+              targetCapital: target,
+              closedPositionsCount: posRes.rows.length,
+              cancelledOrdersCount,
+              resetNumber: nextResetCount,
+            }),
+          ]
+        );
+        ledgerEntriesCreated += 1;
+
+        const updRes = await client.query(
+          `UPDATE trading_accounts
+           SET balance = $1, credit = 0, equity = $1, margin = 0, free_margin = $1,
+               margin_level = 0, initial_capital = $1, reset_count = $2, is_virtual_paper = TRUE,
+               updated_at = NOW(), last_synced_at = NOW()
+           WHERE id = $3
+           RETURNING *`,
+          [target, nextResetCount, acc.id]
+        );
+        await client.query('COMMIT');
+        const updatedRow = updRes.rows[0];
+        const updatedAccount: TradingAccountRecord = {
+          ...acc,
+          balance: Number(updatedRow.balance),
+          credit: 0,
+          equity: Number(updatedRow.equity),
+          margin: 0,
+          freeMargin: Number(updatedRow.free_margin),
+          marginLevel: 0,
+          initialCapital: Number(updatedRow.initial_capital),
+          resetCount: Number(updatedRow.reset_count),
+          isVirtualPaper: true,
+          updatedAt: new Date(updatedRow.updated_at).toISOString(),
+        };
+        return {
+          account: updatedAccount,
+          closedPositionsCount: posRes.rows.length,
+          cancelledOrdersCount,
+          ledgerEntriesCreated,
+        };
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    }
+
+    // Fallback in-memory atomic reset
+    const acc = this.state.accounts.find((a) => a.id === params.accountId && a.userId === params.userId);
+    if (!acc) throw new Error('Trading account not found.');
+    if (acc.adapterType !== 'paper_clearing') {
+      throw new Error('Only internal virtual paper accounts can be reset.');
+    }
+
+    const nextResetCount = (acc.resetCount ?? 0) + 1;
+    let runningBalance = Number(acc.balance.toFixed(2));
+    let ledgerEntriesCreated = 0;
+
+    const openPos = this.state.positions.filter((p) => p.accountId === acc.id);
+    for (const pos of openPos) {
+      const { closePrice, realizedProfit, dealTicket } = params.closePositionInfo(pos);
+      const closedAt = new Date().toISOString();
+      this.state.history.unshift({
+        id: generateId(),
+        dealTicket,
+        orderTicket: pos.ticketNumber,
+        positionTicket: pos.ticketNumber,
+        accountId: acc.id,
+        userId: acc.userId,
+        symbol: pos.symbol,
+        side: pos.side,
+        entryType: 'out',
+        volume: pos.volume,
+        openPrice: pos.openPrice,
+        closePrice,
+        stopLoss: pos.stopLoss,
+        takeProfit: pos.takeProfit,
+        swap: pos.swap,
+        commission: pos.commission,
+        profit: realizedProfit,
+        comment: `${pos.comment} [reset close #${nextResetCount}]`.trim(),
+        openedAt: pos.openedAt,
+        closedAt,
+      });
+      const delta = Number((realizedProfit + pos.swap + pos.commission).toFixed(2));
+      const before = runningBalance;
+      runningBalance = Number((runningBalance + delta).toFixed(2));
+      await this.appendPaperLedgerEntry({
+        idempotencyKey: `reset_close:${acc.id}:${nextResetCount}:${pos.id}`,
+        userId: acc.userId,
+        accountId: acc.id,
+        accountNumber: acc.accountNumber,
+        eventType: 'position_cancelled_on_reset',
+        amount: delta,
+        balanceBefore: before,
+        balanceAfter: runningBalance,
+        currency: acc.currency,
+        symbol: pos.symbol,
+        ticketNumber: pos.ticketNumber,
+        referenceId: String(dealTicket),
+        notes: `Position #${pos.ticketNumber} closed during virtual account reset #${nextResetCount}`,
+        metadata: { closePrice, realizedProfit, swap: pos.swap, commission: pos.commission, resetNumber: nextResetCount },
+      });
+      ledgerEntriesCreated += 1;
+    }
+    this.state.positions = this.state.positions.filter((p) => p.accountId !== acc.id);
+
+    let cancelledOrdersCount = 0;
+    for (const o of this.state.orders) {
+      if (o.accountId === acc.id && o.status === 'pending') {
+        o.status = 'cancelled';
+        o.updatedAt = new Date().toISOString();
+        cancelledOrdersCount += 1;
+      }
+    }
+
+    const target = Number(params.targetCapital.toFixed(2));
+    const resetAdjustment = Number((target - runningBalance).toFixed(2));
+    await this.appendPaperLedgerEntry({
+      idempotencyKey: `account_reset:${acc.id}:${nextResetCount}`,
+      userId: acc.userId,
+      accountId: acc.id,
+      accountNumber: acc.accountNumber,
+      eventType: 'account_reset',
+      amount: resetAdjustment,
+      balanceBefore: runningBalance,
+      balanceAfter: target,
+      currency: acc.currency,
+      referenceId: `${acc.id}:reset:${nextResetCount}`,
+      notes: `Virtual paper account reset #${nextResetCount} to $${target.toFixed(2)}`,
+      metadata: {
+        previousBalance: acc.balance,
+        balanceAfterPositionCloses: runningBalance,
+        targetCapital: target,
+        closedPositionsCount: openPos.length,
+        cancelledOrdersCount,
+        resetNumber: nextResetCount,
+      },
+    });
+    ledgerEntriesCreated += 1;
+
+    acc.balance = target;
+    acc.credit = 0;
+    acc.equity = target;
+    acc.margin = 0;
+    acc.freeMargin = target;
+    acc.marginLevel = 0;
+    acc.initialCapital = target;
+    acc.resetCount = nextResetCount;
+    acc.isVirtualPaper = true;
+    acc.updatedAt = new Date().toISOString();
+    this.persistFallback();
+
+    return {
+      account: { ...acc },
+      closedPositionsCount: openPos.length,
+      cancelledOrdersCount,
+      ledgerEntriesCreated,
+    };
+  }
+
   // ---------------- SETTINGS ----------------
   async getAdminSettings(): Promise<AdminSettingsRecord> {
     const cached = this.getCached<AdminSettingsRecord>('admin:settings');
@@ -2461,7 +3222,7 @@ class UnifiedStore {
     );
     const { broker, server } = await this.ensureDerivPaperBrokerServer();
     const accountNumber = `90${String(Math.floor(100000 + Math.random() * 899999))}`;
-    return this.createAccount({
+    const account = await this.createAccount({
       userId,
       brokerId: broker.id,
       brokerName: broker.name,
@@ -2491,6 +3252,943 @@ class UnifiedStore {
       isActive: true,
       isSelected: existingAccounts.length === 0,
     });
+    await this.recordInitialPaperCapital(account);
+    return account;
+  }
+
+  // ---------------- TRADE DERIV AUTHORITATIVE CFD WALLET & RECONCILIATION ----------------
+  private mapPgTradeDerivLink(r: any): TradeDerivCfdLinkRecord {
+    return {
+      id: r.id,
+      externalUserId: r.external_user_id,
+      userId: r.user_id,
+      accountId: r.account_id,
+      accountNumber: r.account_number,
+      currency: r.currency,
+      authoritativeBalance: Number(r.authoritative_balance ?? 0),
+      reservedMargin: Number(r.reserved_margin ?? 0),
+      withdrawableAmount: Number(r.withdrawable_amount ?? 0),
+      lastReconciledAt: r.last_reconciled_at ? new Date(r.last_reconciled_at).toISOString() : null,
+      reconciliationStatus: r.reconciliation_status ?? 'pending',
+      metadata: r.metadata ?? {},
+      createdAt: new Date(r.created_at).toISOString(),
+      updatedAt: new Date(r.updated_at).toISOString(),
+    };
+  }
+
+  private mapPgWalletTransfer(r: any): WalletTransferRecord {
+    return Object.freeze({
+      id: r.id,
+      seqNo: Number(r.seq_no),
+      idempotencyKey: r.idempotency_key,
+      externalTransferId: r.external_transfer_id ?? null,
+      externalUserId: r.external_user_id,
+      userId: r.user_id,
+      accountId: r.account_id,
+      direction: r.direction as 'allocation_in' | 'withdrawal_out',
+      amount: Number(r.amount),
+      currency: r.currency,
+      balanceBefore: Number(r.balance_before),
+      balanceAfter: Number(r.balance_after),
+      freeMarginBefore: Number(r.free_margin_before ?? 0),
+      freeMarginAfter: Number(r.free_margin_after ?? 0),
+      status: r.status as 'completed' | 'rejected',
+      reason: r.reason ?? null,
+      metadata: Object.freeze({ ...(r.metadata ?? {}) }),
+      reconciledAt: r.reconciled_at ? new Date(r.reconciled_at).toISOString() : null,
+      createdAt: new Date(r.created_at).toISOString(),
+    });
+  }
+
+  async ensureTradeDerivCfdBrokerServer(): Promise<{ broker: BrokerProviderRecord; server: BrokerServerRecord }> {
+    let broker = await this.getBrokerByCode('trade_deriv');
+    if (!broker) {
+      broker = await this.createBroker({
+        code: 'trade_deriv',
+        name: 'TRADE DERIV CFDs',
+        company: 'TRADE DERIV Platform',
+        adapterType: 'trade_deriv_cfd',
+        website: 'https://metat5.onrender.com',
+        requiresApiCredentials: false,
+        isActive: true,
+      });
+    }
+    let server = await this.getServerByName('TRADE-DERIV-CFD');
+    if (!server) {
+      server = await this.createServer({
+        brokerId: broker.id,
+        serverName: 'TRADE-DERIV-CFD',
+        displayName: 'TRADE-DERIV-CFD (Platform Allocation)',
+        classification: 'real',
+        platform: 'mt5',
+        region: 'Platform Core',
+        endpointUrl: null,
+        latencyMs: 5,
+        isActive: true,
+      });
+    }
+    return { broker, server };
+  }
+
+  async getTradeDerivCfdLinkByExternalUserId(externalUserId: string): Promise<TradeDerivCfdLinkRecord | undefined> {
+    if (this.pool) {
+      const res = await this.pool.query(
+        'SELECT * FROM trade_deriv_cfd_links WHERE external_user_id = $1',
+        [externalUserId]
+      );
+      return res.rows[0] ? this.mapPgTradeDerivLink(res.rows[0]) : undefined;
+    }
+    return this.state.tradeDerivCfdLinks.find((l) => l.externalUserId === externalUserId);
+  }
+
+  async getTradeDerivCfdLinkByAccountId(accountId: string): Promise<TradeDerivCfdLinkRecord | undefined> {
+    if (this.pool) {
+      const res = await this.pool.query(
+        'SELECT * FROM trade_deriv_cfd_links WHERE account_id = $1',
+        [accountId]
+      );
+      return res.rows[0] ? this.mapPgTradeDerivLink(res.rows[0]) : undefined;
+    }
+    return this.state.tradeDerivCfdLinks.find((l) => l.accountId === accountId);
+  }
+
+  /**
+   * Provisions or retrieves the user's authoritative TRADE DERIV CFD trading account.
+   * CRITICAL: Starts strictly at 0.00 (NEVER grants fabricated $10,000 demo capital).
+   * Funds only enter via verified CFD allocations or S2S sync from TRADE DERIV.
+   */
+  async ensureTradeDerivCfdAccountForUser(params: {
+    userId: string;
+    externalUserId: string;
+    displayName: string;
+    currency?: string;
+    leverage?: number;
+  }): Promise<{ account: TradingAccountRecord; link: TradeDerivCfdLinkRecord; created: boolean }> {
+    const existingLink = await this.getTradeDerivCfdLinkByExternalUserId(params.externalUserId);
+    if (existingLink) {
+      const existingAcc = await this.getAccountById(existingLink.accountId);
+      if (existingAcc) {
+        return { account: existingAcc, link: existingLink, created: false };
+      }
+    }
+
+    const currency = (params.currency || 'USD').trim().toUpperCase().slice(0, 8);
+    const leverage = Math.max(1, Math.min(2000, params.leverage ?? 100));
+    const { broker, server } = await this.ensureTradeDerivCfdBrokerServer();
+    const existingAccounts = await this.listAccountsByUser(params.userId);
+    const accountNumber = `TD${String(Math.floor(1000000 + Math.random() * 8999999))}`;
+
+    const account = await this.createAccount({
+      userId: params.userId,
+      brokerId: broker.id,
+      brokerName: broker.name,
+      serverId: server.id,
+      serverName: server.serverName,
+      adapterType: 'trade_deriv_cfd',
+      platform: 'mt5',
+      metaapiCloudType: null,
+      executionEngine: 'NONE',
+      accountNumber,
+      accountName: `${params.displayName || 'Trader'} CFD`,
+      actualAccountType: 'real',
+      currency,
+      leverage,
+      balance: 0,
+      credit: 0,
+      equity: 0,
+      margin: 0,
+      freeMargin: 0,
+      marginLevel: 0,
+      connectionStatus: 'connected',
+      externalAccountRef: params.externalUserId,
+      encryptedCredentials: null,
+      isVirtualPaper: false,
+      initialCapital: 0,
+      resetCount: 0,
+      marginReserved: 0,
+      withdrawableAmount: 0,
+      tradeDerivUserId: params.externalUserId,
+      walletSyncedAt: null,
+      fundingSource: 'trade_deriv_cfd',
+      isActive: true,
+      isSelected: true,
+    });
+
+    const now = new Date().toISOString();
+    const link: TradeDerivCfdLinkRecord = {
+      id: generateId(),
+      externalUserId: params.externalUserId,
+      userId: params.userId,
+      accountId: account.id,
+      accountNumber: account.accountNumber,
+      currency,
+      authoritativeBalance: 0,
+      reservedMargin: 0,
+      withdrawableAmount: 0,
+      lastReconciledAt: null,
+      reconciliationStatus: 'pending',
+      metadata: { source: 'trade_deriv_sso' },
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    if (this.pool) {
+      await this.pool.query(
+        `INSERT INTO trade_deriv_cfd_links (
+          id, external_user_id, user_id, account_id, account_number, currency,
+          authoritative_balance, reserved_margin, withdrawable_amount, reconciliation_status, metadata
+        ) VALUES ($1,$2,$3,$4,$5,$6,0,0,0,'pending',$7::jsonb)
+        ON CONFLICT (external_user_id) DO NOTHING`,
+        [link.id, link.externalUserId, link.userId, link.accountId, link.accountNumber, link.currency, JSON.stringify(link.metadata)]
+      );
+      const saved = await this.getTradeDerivCfdLinkByExternalUserId(params.externalUserId);
+      return { account, link: saved ?? link, created: true };
+    }
+
+    this.state.tradeDerivCfdLinks.push(link);
+    this.persistFallback();
+    return { account, link, created: true };
+  }
+
+  async listWalletTransfersByAccount(accountId: string): Promise<WalletTransferRecord[]> {
+    if (this.pool) {
+      const res = await this.pool.query(
+        'SELECT * FROM wallet_transfers WHERE account_id = $1 ORDER BY seq_no DESC',
+        [accountId]
+      );
+      return res.rows.map((r) => this.mapPgWalletTransfer(r));
+    }
+    return this.state.walletTransfers
+      .filter((t) => t.accountId === accountId)
+      .sort((a, b) => b.seqNo - a.seqNo)
+      .map((t) => Object.freeze({ ...t, metadata: Object.freeze({ ...t.metadata }) }));
+  }
+
+  /**
+   * Atomically credits a real TRADE DERIV CFD allocation into the user's METAT5 CFD account.
+   * Strictly idempotent: re-sending the same idempotencyKey NEVER double-credits funds.
+   */
+  async applyCfdAllocation(params: {
+    externalUserId: string;
+    idempotencyKey: string;
+    externalTransferId?: string | null;
+    amount: number;
+    currency: string;
+    notes?: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<{
+    account: TradingAccountRecord;
+    transfer: WalletTransferRecord;
+    ledgerEntry: PaperLedgerRecord | null;
+    duplicate: boolean;
+  }> {
+    const cleanAmount = Number(params.amount.toFixed(2));
+    if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) {
+      throw new Error('CFD allocation amount must be strictly positive.');
+    }
+    const cleanCurrency = params.currency.trim().toUpperCase().slice(0, 8);
+    const link = await this.getTradeDerivCfdLinkByExternalUserId(params.externalUserId);
+    if (!link) {
+      throw new Error(`No METAT5 CFD account linked to TRADE DERIV user ${params.externalUserId}.`);
+    }
+    this.invalidateCache(`account:${link.accountId}`);
+
+    if (this.pool) {
+      const client = await this.pool.connect();
+      try {
+        await client.query('BEGIN');
+        const accRes = await client.query(
+          `SELECT ta.*, bp.name AS broker_name, bp.adapter_type, bs.server_name
+           FROM trading_accounts ta
+           JOIN broker_providers bp ON ta.broker_id = bp.id
+           JOIN broker_servers bs ON ta.server_id = bs.id
+           WHERE ta.id = $1
+           FOR UPDATE OF ta`,
+          [link.accountId]
+        );
+        if (!accRes.rows[0]) {
+          await client.query('ROLLBACK');
+          throw new Error('Linked CFD trading account not found.');
+        }
+        const acc = this.mapPgAccount(accRes.rows[0]);
+        if (acc.currency.toUpperCase() !== cleanCurrency) {
+          await client.query('ROLLBACK');
+          throw new Error(`Currency mismatch: account is ${acc.currency}, allocation is ${cleanCurrency}.`);
+        }
+
+        const existingTx = await client.query(
+          'SELECT * FROM wallet_transfers WHERE idempotency_key = $1',
+          [params.idempotencyKey]
+        );
+        if (existingTx.rows[0]) {
+          await client.query('COMMIT');
+          const led = await client.query(
+            'SELECT * FROM paper_ledger WHERE idempotency_key = $1',
+            [`alloc:${params.idempotencyKey}`]
+          );
+          return {
+            account: acc,
+            transfer: this.mapPgWalletTransfer(existingTx.rows[0]),
+            ledgerEntry: led.rows[0] ? this.mapPgPaperLedger(led.rows[0]) : null,
+            duplicate: true,
+          };
+        }
+
+        const priorAllocCount = await client.query(
+          `SELECT COUNT(*)::int AS cnt FROM wallet_transfers
+           WHERE account_id = $1 AND direction = 'allocation_in' AND status = 'completed'`,
+          [acc.id]
+        );
+        const isInitial = Number(priorAllocCount.rows[0]?.cnt ?? 0) === 0;
+        const balanceBefore = Number(acc.balance.toFixed(2));
+        const balanceAfter = Number((balanceBefore + cleanAmount).toFixed(2));
+        const freeMarginBefore = Number(acc.freeMargin.toFixed(2));
+        const freeMarginAfter = Number((freeMarginBefore + cleanAmount).toFixed(2));
+        const equityAfter = Number((acc.equity + cleanAmount).toFixed(2));
+        const withdrawableAfter = Math.max(0, Number((acc.withdrawableAmount ?? acc.freeMargin) + cleanAmount));
+
+        const txRes = await client.query(
+          `INSERT INTO wallet_transfers (
+            id, idempotency_key, external_transfer_id, external_user_id, user_id, account_id,
+            direction, amount, currency, balance_before, balance_after,
+            free_margin_before, free_margin_after, status, reason, metadata, reconciled_at, created_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,'allocation_in',$7,$8,$9,$10,$11,$12,'completed',NULL,$13::jsonb,NOW(),NOW())
+          RETURNING *`,
+          [
+            generateId(),
+            params.idempotencyKey,
+            params.externalTransferId ?? null,
+            params.externalUserId,
+            acc.userId,
+            acc.id,
+            cleanAmount,
+            cleanCurrency,
+            balanceBefore,
+            balanceAfter,
+            freeMarginBefore,
+            freeMarginAfter,
+            JSON.stringify(params.metadata ?? {}),
+          ]
+        );
+
+        const ledRes = await client.query(
+          `INSERT INTO paper_ledger (
+            id, idempotency_key, user_id, account_id, account_number,
+            event_type, amount, balance_before, balance_after, currency,
+            symbol, ticket_number, reference_id, notes, metadata, created_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL,NULL,$11,$12,$13::jsonb,NOW())
+          RETURNING *`,
+          [
+            generateId(),
+            `alloc:${params.idempotencyKey}`,
+            acc.userId,
+            acc.id,
+            acc.accountNumber,
+            isInitial ? 'initial_cfd_allocation' : 'cfd_allocation',
+            cleanAmount,
+            balanceBefore,
+            balanceAfter,
+            cleanCurrency,
+            params.externalTransferId ?? params.idempotencyKey,
+            params.notes || `${isInitial ? 'Initial' : 'Additional'} TRADE DERIV CFD allocation (+${cleanAmount.toFixed(2)} ${cleanCurrency})`,
+            JSON.stringify({ externalUserId: params.externalUserId, externalTransferId: params.externalTransferId ?? null, ...(params.metadata ?? {}) }),
+          ]
+        );
+
+        await client.query(
+          `UPDATE trading_accounts
+           SET balance = $1, equity = $2, free_margin = $3, withdrawable_amount = $4,
+               initial_capital = CASE WHEN COALESCE(initial_capital, 0) = 0 THEN $5 ELSE initial_capital END,
+               wallet_synced_at = NOW(), funding_source = 'trade_deriv_cfd',
+               updated_at = NOW(), last_synced_at = NOW()
+           WHERE id = $6`,
+          [balanceAfter, equityAfter, freeMarginAfter, withdrawableAfter, cleanAmount, acc.id]
+        );
+
+        await client.query(
+          `UPDATE trade_deriv_cfd_links
+           SET authoritative_balance = $1, withdrawable_amount = $2,
+               last_reconciled_at = NOW(), reconciliation_status = 'reconciled', updated_at = NOW()
+           WHERE account_id = $3`,
+          [balanceAfter, withdrawableAfter, acc.id]
+        );
+
+        await client.query('COMMIT');
+        return {
+          account: {
+            ...acc,
+            balance: balanceAfter,
+            equity: equityAfter,
+            freeMargin: freeMarginAfter,
+            withdrawableAmount: withdrawableAfter,
+            initialCapital: (acc.initialCapital ?? 0) === 0 ? cleanAmount : acc.initialCapital,
+            walletSyncedAt: new Date().toISOString(),
+          },
+          transfer: this.mapPgWalletTransfer(txRes.rows[0]),
+          ledgerEntry: this.mapPgPaperLedger(ledRes.rows[0]),
+          duplicate: false,
+        };
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    }
+
+    // Fallback atomic allocation
+    const acc = this.state.accounts.find((a) => a.id === link.accountId);
+    if (!acc) throw new Error('Linked CFD trading account not found.');
+    if (acc.currency.toUpperCase() !== cleanCurrency) {
+      throw new Error(`Currency mismatch: account is ${acc.currency}, allocation is ${cleanCurrency}.`);
+    }
+    const existing = this.state.walletTransfers.find((t) => t.idempotencyKey === params.idempotencyKey);
+    if (existing) {
+      const led = this.state.paperLedger.find((e) => e.idempotencyKey === `alloc:${params.idempotencyKey}`) ?? null;
+      return { account: { ...acc }, transfer: existing, ledgerEntry: led, duplicate: true };
+    }
+
+    const isInitial = !this.state.walletTransfers.some(
+      (t) => t.accountId === acc.id && t.direction === 'allocation_in' && t.status === 'completed'
+    );
+    const balanceBefore = Number(acc.balance.toFixed(2));
+    const balanceAfter = Number((balanceBefore + cleanAmount).toFixed(2));
+    const freeMarginBefore = Number(acc.freeMargin.toFixed(2));
+    const freeMarginAfter = Number((freeMarginBefore + cleanAmount).toFixed(2));
+    const equityAfter = Number((acc.equity + cleanAmount).toFixed(2));
+    const withdrawableAfter = Math.max(0, Number(((acc.withdrawableAmount ?? acc.freeMargin) + cleanAmount).toFixed(2)));
+    const now = new Date().toISOString();
+
+    const nextSeq = this.state.walletTransfers.length > 0
+      ? Math.max(...this.state.walletTransfers.map((t) => t.seqNo)) + 1
+      : 1;
+    const transfer: WalletTransferRecord = Object.freeze({
+      id: generateId(),
+      seqNo: nextSeq,
+      idempotencyKey: params.idempotencyKey,
+      externalTransferId: params.externalTransferId ?? null,
+      externalUserId: params.externalUserId,
+      userId: acc.userId,
+      accountId: acc.id,
+      direction: 'allocation_in',
+      amount: cleanAmount,
+      currency: cleanCurrency,
+      balanceBefore,
+      balanceAfter,
+      freeMarginBefore,
+      freeMarginAfter,
+      status: 'completed',
+      reason: null,
+      metadata: Object.freeze({ ...(params.metadata ?? {}) }),
+      reconciledAt: now,
+      createdAt: now,
+    });
+    this.state.walletTransfers.push(transfer);
+
+    const ledgerEntry = await this.appendPaperLedgerEntry({
+      idempotencyKey: `alloc:${params.idempotencyKey}`,
+      userId: acc.userId,
+      accountId: acc.id,
+      accountNumber: acc.accountNumber,
+      eventType: isInitial ? 'initial_cfd_allocation' : 'cfd_allocation',
+      amount: cleanAmount,
+      balanceBefore,
+      balanceAfter,
+      currency: cleanCurrency,
+      referenceId: params.externalTransferId ?? params.idempotencyKey,
+      notes: params.notes || `${isInitial ? 'Initial' : 'Additional'} TRADE DERIV CFD allocation (+${cleanAmount.toFixed(2)} ${cleanCurrency})`,
+      metadata: { externalUserId: params.externalUserId, externalTransferId: params.externalTransferId ?? null, ...(params.metadata ?? {}) },
+    });
+
+    acc.balance = balanceAfter;
+    acc.equity = equityAfter;
+    acc.freeMargin = freeMarginAfter;
+    acc.withdrawableAmount = withdrawableAfter;
+    if (!acc.initialCapital || acc.initialCapital === 0) acc.initialCapital = cleanAmount;
+    acc.walletSyncedAt = now;
+    acc.fundingSource = 'trade_deriv_cfd';
+    acc.updatedAt = now;
+
+    const memLink = this.state.tradeDerivCfdLinks.find((l) => l.accountId === acc.id);
+    if (memLink) {
+      memLink.authoritativeBalance = balanceAfter;
+      memLink.withdrawableAmount = withdrawableAfter;
+      memLink.lastReconciledAt = now;
+      memLink.reconciliationStatus = 'reconciled';
+      memLink.updatedAt = now;
+    }
+    this.persistFallback();
+    return { account: { ...acc }, transfer, ledgerEntry, duplicate: false };
+  }
+
+  /**
+   * Atomically debits a CFD withdrawal/transfer out to TRADE DERIV wallet.
+   * Strictly enforces open-position margin reservations, free margin, and stop-out buffer rules.
+   */
+  async applyCfdWithdrawal(params: {
+    externalUserId: string;
+    idempotencyKey: string;
+    externalTransferId?: string | null;
+    amount: number;
+    currency: string;
+    safeMarginLevelPct?: number;
+    notes?: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<{
+    allowed: boolean;
+    account: TradingAccountRecord;
+    transfer: WalletTransferRecord;
+    ledgerEntry: PaperLedgerRecord | null;
+    duplicate: boolean;
+    withdrawableAmount: number;
+    reason?: string;
+  }> {
+    const cleanAmount = Number(params.amount.toFixed(2));
+    if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) {
+      throw new Error('CFD withdrawal amount must be strictly positive.');
+    }
+    const cleanCurrency = params.currency.trim().toUpperCase().slice(0, 8);
+    const link = await this.getTradeDerivCfdLinkByExternalUserId(params.externalUserId);
+    if (!link) {
+      throw new Error(`No METAT5 CFD account linked to TRADE DERIV user ${params.externalUserId}.`);
+    }
+    const minMarginLevelPct = Math.max(100, params.safeMarginLevelPct ?? 120);
+    this.invalidateCache(`account:${link.accountId}`);
+
+    const computeMaxWithdrawable = (acc: TradingAccountRecord, usedMargin: number) => {
+      const requiredEquityFloor = usedMargin > 0 ? (usedMargin * minMarginLevelPct) / 100 : 0;
+      const byEquity = acc.equity - requiredEquityFloor;
+      const byBalance = acc.balance - usedMargin;
+      return Math.max(0, Number(Math.min(byEquity, byBalance).toFixed(2)));
+    };
+
+    if (this.pool) {
+      const client = await this.pool.connect();
+      try {
+        await client.query('BEGIN');
+        const accRes = await client.query(
+          `SELECT ta.*, bp.name AS broker_name, bp.adapter_type, bs.server_name
+           FROM trading_accounts ta
+           JOIN broker_providers bp ON ta.broker_id = bp.id
+           JOIN broker_servers bs ON ta.server_id = bs.id
+           WHERE ta.id = $1
+           FOR UPDATE OF ta`,
+          [link.accountId]
+        );
+        if (!accRes.rows[0]) {
+          await client.query('ROLLBACK');
+          throw new Error('Linked CFD trading account not found.');
+        }
+        const acc = this.mapPgAccount(accRes.rows[0]);
+        if (acc.currency.toUpperCase() !== cleanCurrency) {
+          await client.query('ROLLBACK');
+          throw new Error(`Currency mismatch: account is ${acc.currency}, withdrawal is ${cleanCurrency}.`);
+        }
+
+        const existingTx = await client.query(
+          'SELECT * FROM wallet_transfers WHERE idempotency_key = $1',
+          [params.idempotencyKey]
+        );
+        if (existingTx.rows[0]) {
+          await client.query('COMMIT');
+          const tr = this.mapPgWalletTransfer(existingTx.rows[0]);
+          const led = await client.query(
+            'SELECT * FROM paper_ledger WHERE idempotency_key = $1',
+            [`wdr:${params.idempotencyKey}`]
+          );
+          return {
+            allowed: tr.status === 'completed',
+            account: acc,
+            transfer: tr,
+            ledgerEntry: led.rows[0] ? this.mapPgPaperLedger(led.rows[0]) : null,
+            duplicate: true,
+            withdrawableAmount: acc.withdrawableAmount ?? 0,
+            reason: tr.reason ?? undefined,
+          };
+        }
+
+        const withdrawable = computeMaxWithdrawable(acc, acc.margin);
+        const balanceBefore = Number(acc.balance.toFixed(2));
+        const freeMarginBefore = Number(acc.freeMargin.toFixed(2));
+
+        if (cleanAmount > withdrawable + 1e-6) {
+          const reason = `Withdrawal of ${cleanAmount.toFixed(2)} ${cleanCurrency} exceeds withdrawable amount (${withdrawable.toFixed(2)} ${cleanCurrency}) with open margin ${acc.margin.toFixed(2)} (safe floor ${minMarginLevelPct}%).`;
+          const rejRes = await client.query(
+            `INSERT INTO wallet_transfers (
+              id, idempotency_key, external_transfer_id, external_user_id, user_id, account_id,
+              direction, amount, currency, balance_before, balance_after,
+              free_margin_before, free_margin_after, status, reason, metadata, reconciled_at, created_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,'withdrawal_out',$7,$8,$9,$9,$10,$10,'rejected',$11,$12::jsonb,NOW(),NOW())
+            RETURNING *`,
+            [
+              generateId(),
+              params.idempotencyKey,
+              params.externalTransferId ?? null,
+              params.externalUserId,
+              acc.userId,
+              acc.id,
+              cleanAmount,
+              cleanCurrency,
+              balanceBefore,
+              freeMarginBefore,
+              reason,
+              JSON.stringify(params.metadata ?? {}),
+            ]
+          );
+          await client.query('COMMIT');
+          return {
+            allowed: false,
+            account: acc,
+            transfer: this.mapPgWalletTransfer(rejRes.rows[0]),
+            ledgerEntry: null,
+            duplicate: false,
+            withdrawableAmount: withdrawable,
+            reason,
+          };
+        }
+
+        const balanceAfter = Number((balanceBefore - cleanAmount).toFixed(2));
+        const equityAfter = Number((acc.equity - cleanAmount).toFixed(2));
+        const freeMarginAfter = Number((equityAfter - acc.margin).toFixed(2));
+        const marginLevelAfter = acc.margin > 0 ? Number(((equityAfter / acc.margin) * 100).toFixed(2)) : 0;
+        const withdrawableAfter = computeMaxWithdrawable(
+          { ...acc, balance: balanceAfter, equity: equityAfter, freeMargin: freeMarginAfter },
+          acc.margin
+        );
+
+        const txRes = await client.query(
+          `INSERT INTO wallet_transfers (
+            id, idempotency_key, external_transfer_id, external_user_id, user_id, account_id,
+            direction, amount, currency, balance_before, balance_after,
+            free_margin_before, free_margin_after, status, reason, metadata, reconciled_at, created_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,'withdrawal_out',$7,$8,$9,$10,$11,$12,'completed',NULL,$13::jsonb,NOW(),NOW())
+          RETURNING *`,
+          [
+            generateId(),
+            params.idempotencyKey,
+            params.externalTransferId ?? null,
+            params.externalUserId,
+            acc.userId,
+            acc.id,
+            cleanAmount,
+            cleanCurrency,
+            balanceBefore,
+            balanceAfter,
+            freeMarginBefore,
+            freeMarginAfter,
+            JSON.stringify(params.metadata ?? {}),
+          ]
+        );
+
+        const ledRes = await client.query(
+          `INSERT INTO paper_ledger (
+            id, idempotency_key, user_id, account_id, account_number,
+            event_type, amount, balance_before, balance_after, currency,
+            symbol, ticket_number, reference_id, notes, metadata, created_at
+          ) VALUES ($1,$2,$3,$4,$5,'cfd_withdrawal',$6,$7,$8,$9,NULL,NULL,$10,$11,$12::jsonb,NOW())
+          RETURNING *`,
+          [
+            generateId(),
+            `wdr:${params.idempotencyKey}`,
+            acc.userId,
+            acc.id,
+            acc.accountNumber,
+            -cleanAmount,
+            balanceBefore,
+            balanceAfter,
+            cleanCurrency,
+            params.externalTransferId ?? params.idempotencyKey,
+            params.notes || `TRADE DERIV CFD withdrawal (-${cleanAmount.toFixed(2)} ${cleanCurrency})`,
+            JSON.stringify({ externalUserId: params.externalUserId, externalTransferId: params.externalTransferId ?? null, usedMargin: acc.margin, ...(params.metadata ?? {}) }),
+          ]
+        );
+
+        await client.query(
+          `UPDATE trading_accounts
+           SET balance = $1, equity = $2, free_margin = $3, margin_level = $4,
+               withdrawable_amount = $5, wallet_synced_at = NOW(), updated_at = NOW(), last_synced_at = NOW()
+           WHERE id = $6`,
+          [balanceAfter, equityAfter, freeMarginAfter, marginLevelAfter, withdrawableAfter, acc.id]
+        );
+        await client.query(
+          `UPDATE trade_deriv_cfd_links
+           SET authoritative_balance = $1, withdrawable_amount = $2,
+               last_reconciled_at = NOW(), reconciliation_status = 'reconciled', updated_at = NOW()
+           WHERE account_id = $3`,
+          [balanceAfter, withdrawableAfter, acc.id]
+        );
+
+        await client.query('COMMIT');
+        return {
+          allowed: true,
+          account: {
+            ...acc,
+            balance: balanceAfter,
+            equity: equityAfter,
+            freeMargin: freeMarginAfter,
+            marginLevel: marginLevelAfter,
+            withdrawableAmount: withdrawableAfter,
+            walletSyncedAt: new Date().toISOString(),
+          },
+          transfer: this.mapPgWalletTransfer(txRes.rows[0]),
+          ledgerEntry: this.mapPgPaperLedger(ledRes.rows[0]),
+          duplicate: false,
+          withdrawableAmount: withdrawableAfter,
+        };
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    }
+
+    // Fallback atomic withdrawal
+    const acc = this.state.accounts.find((a) => a.id === link.accountId);
+    if (!acc) throw new Error('Linked CFD trading account not found.');
+    if (acc.currency.toUpperCase() !== cleanCurrency) {
+      throw new Error(`Currency mismatch: account is ${acc.currency}, withdrawal is ${cleanCurrency}.`);
+    }
+    const existing = this.state.walletTransfers.find((t) => t.idempotencyKey === params.idempotencyKey);
+    if (existing) {
+      const led = this.state.paperLedger.find((e) => e.idempotencyKey === `wdr:${params.idempotencyKey}`) ?? null;
+      return {
+        allowed: existing.status === 'completed',
+        account: { ...acc },
+        transfer: existing,
+        ledgerEntry: led,
+        duplicate: true,
+        withdrawableAmount: acc.withdrawableAmount ?? 0,
+        reason: existing.reason ?? undefined,
+      };
+    }
+
+    const withdrawable = computeMaxWithdrawable(acc, acc.margin);
+    const balanceBefore = Number(acc.balance.toFixed(2));
+    const freeMarginBefore = Number(acc.freeMargin.toFixed(2));
+    const now = new Date().toISOString();
+    const nextSeq = this.state.walletTransfers.length > 0
+      ? Math.max(...this.state.walletTransfers.map((t) => t.seqNo)) + 1
+      : 1;
+
+    if (cleanAmount > withdrawable + 1e-6) {
+      const reason = `Withdrawal of ${cleanAmount.toFixed(2)} ${cleanCurrency} exceeds withdrawable amount (${withdrawable.toFixed(2)} ${cleanCurrency}) with open margin ${acc.margin.toFixed(2)} (safe floor ${minMarginLevelPct}%).`;
+      const rej: WalletTransferRecord = Object.freeze({
+        id: generateId(),
+        seqNo: nextSeq,
+        idempotencyKey: params.idempotencyKey,
+        externalTransferId: params.externalTransferId ?? null,
+        externalUserId: params.externalUserId,
+        userId: acc.userId,
+        accountId: acc.id,
+        direction: 'withdrawal_out',
+        amount: cleanAmount,
+        currency: cleanCurrency,
+        balanceBefore,
+        balanceAfter: balanceBefore,
+        freeMarginBefore,
+        freeMarginAfter: freeMarginBefore,
+        status: 'rejected',
+        reason,
+        metadata: Object.freeze({ ...(params.metadata ?? {}) }),
+        reconciledAt: now,
+        createdAt: now,
+      });
+      this.state.walletTransfers.push(rej);
+      this.persistFallback();
+      return {
+        allowed: false,
+        account: { ...acc },
+        transfer: rej,
+        ledgerEntry: null,
+        duplicate: false,
+        withdrawableAmount: withdrawable,
+        reason,
+      };
+    }
+
+    const balanceAfter = Number((balanceBefore - cleanAmount).toFixed(2));
+    const equityAfter = Number((acc.equity - cleanAmount).toFixed(2));
+    const freeMarginAfter = Number((equityAfter - acc.margin).toFixed(2));
+    const marginLevelAfter = acc.margin > 0 ? Number(((equityAfter / acc.margin) * 100).toFixed(2)) : 0;
+    const withdrawableAfter = computeMaxWithdrawable(
+      { ...acc, balance: balanceAfter, equity: equityAfter, freeMargin: freeMarginAfter },
+      acc.margin
+    );
+
+    const transfer: WalletTransferRecord = Object.freeze({
+      id: generateId(),
+      seqNo: nextSeq,
+      idempotencyKey: params.idempotencyKey,
+      externalTransferId: params.externalTransferId ?? null,
+      externalUserId: params.externalUserId,
+      userId: acc.userId,
+      accountId: acc.id,
+      direction: 'withdrawal_out',
+      amount: cleanAmount,
+      currency: cleanCurrency,
+      balanceBefore,
+      balanceAfter,
+      freeMarginBefore,
+      freeMarginAfter,
+      status: 'completed',
+      reason: null,
+      metadata: Object.freeze({ ...(params.metadata ?? {}) }),
+      reconciledAt: now,
+      createdAt: now,
+    });
+    this.state.walletTransfers.push(transfer);
+
+    const ledgerEntry = await this.appendPaperLedgerEntry({
+      idempotencyKey: `wdr:${params.idempotencyKey}`,
+      userId: acc.userId,
+      accountId: acc.id,
+      accountNumber: acc.accountNumber,
+      eventType: 'cfd_withdrawal',
+      amount: -cleanAmount,
+      balanceBefore,
+      balanceAfter,
+      currency: cleanCurrency,
+      referenceId: params.externalTransferId ?? params.idempotencyKey,
+      notes: params.notes || `TRADE DERIV CFD withdrawal (-${cleanAmount.toFixed(2)} ${cleanCurrency})`,
+      metadata: { externalUserId: params.externalUserId, externalTransferId: params.externalTransferId ?? null, usedMargin: acc.margin, ...(params.metadata ?? {}) },
+    });
+
+    acc.balance = balanceAfter;
+    acc.equity = equityAfter;
+    acc.freeMargin = freeMarginAfter;
+    acc.marginLevel = marginLevelAfter;
+    acc.withdrawableAmount = withdrawableAfter;
+    acc.walletSyncedAt = now;
+    acc.updatedAt = now;
+
+    const memLink = this.state.tradeDerivCfdLinks.find((l) => l.accountId === acc.id);
+    if (memLink) {
+      memLink.authoritativeBalance = balanceAfter;
+      memLink.withdrawableAmount = withdrawableAfter;
+      memLink.lastReconciledAt = now;
+      memLink.reconciliationStatus = 'reconciled';
+      memLink.updatedAt = now;
+    }
+    this.persistFallback();
+    return { allowed: true, account: { ...acc }, transfer, ledgerEntry, duplicate: false, withdrawableAmount: withdrawableAfter };
+  }
+
+  async computeAccountReconciliation(params: {
+    externalUserId: string;
+    authoritativeBalance?: number | null;
+  }): Promise<ReconciliationRunRecord> {
+    const link = await this.getTradeDerivCfdLinkByExternalUserId(params.externalUserId);
+    if (!link) {
+      throw new Error(`No METAT5 CFD account linked to TRADE DERIV user ${params.externalUserId}.`);
+    }
+    const acc = await this.getAccountById(link.accountId);
+    if (!acc) throw new Error('Linked CFD trading account not found.');
+
+    const [ledger, positions, transfers] = await Promise.all([
+      this.listPaperLedgerByAccount(acc.id),
+      this.listPositionsByAccount(acc.id),
+      this.listWalletTransfersByAccount(acc.id),
+    ]);
+
+    const ledgerNetSum = Number(ledger.reduce((sum, e) => sum + e.amount, 0).toFixed(2));
+    const ledgerConsistent = Math.abs(ledgerNetSum - acc.balance) < 0.02;
+    const authBal =
+      typeof params.authoritativeBalance === 'number' && Number.isFinite(params.authoritativeBalance)
+        ? Number(params.authoritativeBalance.toFixed(2))
+        : null;
+    const discrepancy = authBal !== null ? Number((acc.balance - authBal).toFixed(2)) : null;
+    const status =
+      !ledgerConsistent || (discrepancy !== null && Math.abs(discrepancy) >= 0.02)
+        ? 'mismatch'
+        : authBal !== null
+          ? 'reconciled'
+          : 'local_only_unconfigured';
+
+    const record: ReconciliationRunRecord = {
+      id: generateId(),
+      externalUserId: params.externalUserId,
+      accountId: acc.id,
+      metat5Balance: acc.balance,
+      authoritativeBalance: authBal,
+      discrepancy,
+      ledgerNetSum,
+      ledgerConsistent,
+      usedMargin: acc.margin,
+      freeMargin: acc.freeMargin,
+      openPositionsCount: positions.length,
+      status,
+      details: {
+        ledgerEntriesCount: ledger.length,
+        transfersCount: transfers.length,
+        totalAllocated: Number(
+          transfers
+            .filter((t) => t.direction === 'allocation_in' && t.status === 'completed')
+            .reduce((s, t) => s + t.amount, 0)
+            .toFixed(2)
+        ),
+        totalWithdrawn: Number(
+          transfers
+            .filter((t) => t.direction === 'withdrawal_out' && t.status === 'completed')
+            .reduce((s, t) => s + t.amount, 0)
+            .toFixed(2)
+        ),
+        realizedPnlAndFees: Number(
+          ledger
+            .filter((e) =>
+              ['partial_close', 'full_close', 'stop_out_close', 'commission_fee', 'swap_fee', 'realized_pnl'].includes(e.eventType)
+            )
+            .reduce((s, e) => s + e.amount, 0)
+            .toFixed(2)
+        ),
+      },
+      createdAt: new Date().toISOString(),
+    };
+
+    if (this.pool) {
+      await this.pool.query(
+        `INSERT INTO reconciliation_runs (
+          id, external_user_id, account_id, metat5_balance, authoritative_balance,
+          discrepancy, ledger_net_sum, ledger_consistent, used_margin, free_margin,
+          open_positions_count, status, details, created_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,NOW())`,
+        [
+          record.id,
+          record.externalUserId,
+          record.accountId,
+          record.metat5Balance,
+          record.authoritativeBalance,
+          record.discrepancy,
+          record.ledgerNetSum,
+          record.ledgerConsistent,
+          record.usedMargin,
+          record.freeMargin,
+          record.openPositionsCount,
+          record.status,
+          JSON.stringify(record.details),
+        ]
+      );
+      await this.pool.query(
+        `UPDATE trade_deriv_cfd_links
+         SET reconciliation_status = $1,
+             authoritative_balance = COALESCE($2, authoritative_balance),
+             last_reconciled_at = NOW(),
+             updated_at = NOW()
+         WHERE account_id = $3`,
+        [status, authBal, acc.id]
+      );
+    } else {
+      this.state.reconciliationRuns.unshift(record);
+      const memLink = this.state.tradeDerivCfdLinks.find((l) => l.accountId === acc.id);
+      if (memLink) {
+        memLink.reconciliationStatus = status;
+        if (authBal !== null) memLink.authoritativeBalance = authBal;
+        memLink.lastReconciledAt = record.createdAt;
+        memLink.updatedAt = record.createdAt;
+      }
+      this.persistFallback();
+    }
+    return record;
   }
 
   async upsertAppSetting(

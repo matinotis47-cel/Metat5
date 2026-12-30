@@ -878,7 +878,6 @@ export const SYMBOL_SPECS: Record<string, SymbolSpec> = {
     volumeStep: 0.1,
     baseCurrency: 'LTC',
     quoteCurrency: 'USD',
-    derivSymbol: 'cryLTCUSD',
   },
   AAPL: {
     symbol: 'AAPL',
@@ -1103,6 +1102,11 @@ const DERIV_TO_CANONICAL = new Map<string, string>(
     .map((s) => [s.derivSymbol!, s.symbol])
 );
 
+const DEFAULT_DERIV_PUBLIC_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws/public';
+const DERIV_SUB_PACE_MS = 65;
+const DERIV_PING_INTERVAL_MS = 25_000;
+const DERIV_PONG_TIMEOUT_MS = 60_000;
+
 function getDerivAppId(): string {
   const raw = process.env.DERIV_APP_ID?.trim();
   if (raw && /^[0-9]+$/.test(raw)) return raw;
@@ -1113,9 +1117,13 @@ function getDerivWsEndpoint(): string {
   const base = process.env.DERIV_WS_URL?.trim();
   const appId = getDerivAppId();
   if (base && /^wss:\/\//i.test(base)) {
-    return `${base}${base.includes('?') ? '&' : '?'}app_id=${encodeURIComponent(appId)}`;
+    // Only append app_id when targeting legacy v3 endpoints; v1 public endpoint does not require it.
+    if (/\/websockets\/v3/i.test(base) && !/[?&]app_id=/i.test(base)) {
+      return `${base}${base.includes('?') ? '&' : '?'}app_id=${encodeURIComponent(appId)}`;
+    }
+    return base;
   }
-  return `wss://ws.derivws.com/websockets/v3?app_id=${encodeURIComponent(appId)}`;
+  return DEFAULT_DERIV_PUBLIC_WS_URL;
 }
 
 export interface DerivActiveSymbol {
@@ -1138,7 +1146,18 @@ class MarketDataService extends EventEmitter {
   private derivConnected = false;
   private derivReconnectTimer: NodeJS.Timeout | null = null;
   private derivPingTimer: NodeJS.Timeout | null = null;
+  private derivQueueTimer: NodeJS.Timeout | null = null;
+  private derivSubQueue: string[] = [];
+  private derivSubscribed = new Set<string>();
+  private derivUnsupportedSymbols = new Set<string>(['cryLTCUSD']);
+  private derivReqToSymbol = new Map<number, string>();
+  private derivRateLimitUntil = 0;
+  private derivRateLimitCount = 0;
+  private derivRateLimitBackoffStep = 0;
   private derivReconnectAttempt = 0;
+  private derivLastMessageAt = 0;
+  private derivLastPongAt = 0;
+  private derivLastError: string | null = null;
   private derivReqSeq = 1;
   private derivPendingRequests = new Map<
     number,
@@ -1248,6 +1267,13 @@ class MarketDataService extends EventEmitter {
       clearInterval(this.derivPingTimer);
       this.derivPingTimer = null;
     }
+    if (this.derivQueueTimer) {
+      clearTimeout(this.derivQueueTimer);
+      this.derivQueueTimer = null;
+    }
+    this.derivSubQueue = [];
+    this.derivSubscribed.clear();
+    this.derivReqToSymbol.clear();
     for (const [reqId, pending] of this.derivPendingRequests.entries()) {
       clearTimeout(pending.timer);
       pending.resolve(null);
@@ -1260,7 +1286,7 @@ class MarketDataService extends EventEmitter {
   }
 
   public getDerivStatus() {
-    let endpointHost = 'ws.derivws.com';
+    let endpointHost = 'api.derivws.com';
     try {
       endpointHost = new URL(getDerivWsEndpoint()).host;
     } catch {
@@ -1270,9 +1296,20 @@ class MarketDataService extends EventEmitter {
       connected: this.derivConnected,
       appId: getDerivAppId(),
       endpointHost,
+      endpointUrl: getDerivWsEndpoint(),
       mappedSymbolsCount: DERIV_TO_CANONICAL.size,
       activeSymbolsCount: this.derivActiveSymbols.size,
+      subscribedSymbolsCount: this.derivSubscribed.size,
+      pendingQueueSize: this.derivSubQueue.length,
+      unsupportedSymbolsCount: this.derivUnsupportedSymbols.size,
       liveDerivQuotesCount: this.lastDerivTickAt.size,
+      rateLimitEvents: this.derivRateLimitCount,
+      rateLimitedUntil:
+        this.derivRateLimitUntil > Date.now() ? new Date(this.derivRateLimitUntil).toISOString() : null,
+      reconnectAttempts: this.derivReconnectAttempt,
+      lastMessageAt: this.derivLastMessageAt > 0 ? new Date(this.derivLastMessageAt).toISOString() : null,
+      lastPongAt: this.derivLastPongAt > 0 ? new Date(this.derivLastPongAt).toISOString() : null,
+      lastError: this.derivLastError,
     };
   }
 
@@ -1280,9 +1317,62 @@ class MarketDataService extends EventEmitter {
     return Array.from(this.derivActiveSymbols.values());
   }
 
+  public isDerivSymbolUnsupported(derivSymbol: string): boolean {
+    return this.derivUnsupportedSymbols.has(derivSymbol);
+  }
+
+  public markDerivSymbolUnsupported(derivSymbol: string): void {
+    this.derivUnsupportedSymbols.add(derivSymbol);
+    this.derivSubscribed.delete(derivSymbol);
+  }
+
+  private scheduleDerivQueuePump(delayMs = DERIV_SUB_PACE_MS): void {
+    if (this.stopped || this.derivQueueTimer) return;
+    this.derivQueueTimer = setTimeout(() => {
+      this.derivQueueTimer = null;
+      this.pumpDerivSubscriptionQueue();
+    }, delayMs);
+  }
+
+  private pumpDerivSubscriptionQueue(): void {
+    const ws = this.derivWs;
+    if (this.stopped || !ws || ws.readyState !== WebSocket.OPEN) return;
+
+    const now = Date.now();
+    if (now < this.derivRateLimitUntil) {
+      this.scheduleDerivQueuePump(Math.max(250, this.derivRateLimitUntil - now));
+      return;
+    }
+
+    while (this.derivSubQueue.length > 0) {
+      const nextSym = this.derivSubQueue.shift()!;
+      if (this.derivUnsupportedSymbols.has(nextSym) || this.derivSubscribed.has(nextSym)) {
+        continue;
+      }
+      const reqId = this.derivReqSeq++;
+      this.derivReqToSymbol.set(reqId, nextSym);
+      if (this.derivReqToSymbol.size > 200) {
+        const oldestKey = this.derivReqToSymbol.keys().next().value;
+        if (oldestKey !== undefined) this.derivReqToSymbol.delete(oldestKey);
+      }
+      try {
+        ws.send(JSON.stringify({ ticks: nextSym, subscribe: 1, req_id: reqId }));
+        this.derivSubscribed.add(nextSym);
+      } catch {
+        this.derivSubQueue.unshift(nextSym);
+        this.scheduleDerivQueuePump(500);
+        return;
+      }
+      if (this.derivSubQueue.length > 0) {
+        this.scheduleDerivQueuePump(DERIV_SUB_PACE_MS);
+      }
+      return;
+    }
+  }
+
   private sendDerivRequest(payload: Record<string, unknown>, timeoutMs = 4500): Promise<any | null> {
     const ws = this.derivWs;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
+    if (!ws || ws.readyState !== WebSocket.OPEN || Date.now() < this.derivRateLimitUntil) {
       return Promise.resolve(null);
     }
     const reqId = this.derivReqSeq++;
@@ -1304,21 +1394,76 @@ class MarketDataService extends EventEmitter {
 
   public handleDerivMessage(rawStr: string): void {
     try {
+      this.derivLastMessageAt = Date.now();
       const msg = JSON.parse(rawStr) as {
         req_id?: number;
         msg_type?: string;
+        ping?: string;
         error?: { code?: string; message?: string };
+        echo_req?: { ticks?: string };
         active_symbols?: Array<{
           symbol?: string;
+          underlying_symbol?: string;
           display_name?: string;
+          underlying_symbol_name?: string;
           market?: string;
           submarket?: string;
           exchange_is_open?: number | boolean;
           is_trading_suspended?: number | boolean;
           pip?: number;
+          pip_size?: number;
         }>;
         tick?: { symbol?: string; quote?: number; bid?: number; ask?: number };
       };
+
+      if (msg.msg_type === 'ping' || msg.ping === 'pong') {
+        this.derivLastPongAt = Date.now();
+        this.derivRateLimitBackoffStep = 0;
+        return;
+      }
+
+      if (msg.error) {
+        const code = msg.error.code || 'UnknownDerivError';
+        const message = msg.error.message || 'Deriv WS error';
+        this.derivLastError = `${code}: ${message}`.slice(0, 160);
+
+        if (code === 'RateLimit' || code === 'TooManyRequests') {
+          this.derivRateLimitCount += 1;
+          const backoffMs = Math.min(60_000, 5_000 * 2 ** Math.min(4, this.derivRateLimitBackoffStep));
+          this.derivRateLimitBackoffStep += 1;
+          this.derivRateLimitUntil = Date.now() + backoffMs;
+          const failedSym =
+            (typeof msg.req_id === 'number' ? this.derivReqToSymbol.get(msg.req_id) : undefined) ??
+            msg.echo_req?.ticks;
+          if (failedSym) {
+            this.derivSubscribed.delete(failedSym);
+            if (!this.derivSubQueue.includes(failedSym)) {
+              this.derivSubQueue.unshift(failedSym);
+            }
+          }
+          this.scheduleDerivQueuePump(backoffMs);
+        } else if (code === 'InvalidSymbol' || code === 'MarketIsClosed') {
+          const failedSym =
+            (typeof msg.req_id === 'number' ? this.derivReqToSymbol.get(msg.req_id) : undefined) ??
+            msg.echo_req?.ticks;
+          if (failedSym) {
+            this.derivSubscribed.delete(failedSym);
+            if (code === 'InvalidSymbol') {
+              this.derivUnsupportedSymbols.add(failedSym);
+            }
+          }
+        }
+
+        if (typeof msg.req_id === 'number') {
+          const pending = this.derivPendingRequests.get(msg.req_id);
+          if (pending) {
+            clearTimeout(pending.timer);
+            this.derivPendingRequests.delete(msg.req_id);
+            pending.resolve(msg);
+          }
+        }
+        return;
+      }
 
       if (typeof msg.req_id === 'number') {
         const pending = this.derivPendingRequests.get(msg.req_id);
@@ -1335,21 +1480,26 @@ class MarketDataService extends EventEmitter {
       if (msg.msg_type === 'active_symbols' && Array.isArray(msg.active_symbols)) {
         this.derivActiveSymbols.clear();
         for (const item of msg.active_symbols) {
-          if (!item?.symbol) continue;
-          this.derivActiveSymbols.set(item.symbol, {
-            symbol: item.symbol,
-            displayName: item.display_name || item.symbol,
+          // Support both Deriv v1 (underlying_symbol/underlying_symbol_name/pip_size) and legacy v3 field names
+          const symbolCode = (item?.underlying_symbol || item?.symbol || '').trim();
+          if (!symbolCode) continue;
+          const displayName = (item.underlying_symbol_name || item.display_name || symbolCode).trim();
+          const pipVal = Number(item.pip_size ?? item.pip);
+          this.derivActiveSymbols.set(symbolCode, {
+            symbol: symbolCode,
+            displayName,
             market: item.market || 'unknown',
             submarket: item.submarket || 'unknown',
             exchangeIsOpen: Boolean(item.exchange_is_open),
             isTradingSuspended: Boolean(item.is_trading_suspended),
-            pip: Number(item.pip) || 0.0001,
+            pip: Number.isFinite(pipVal) && pipVal > 0 ? pipVal : 0.0001,
           });
         }
         return;
       }
 
       if (msg.msg_type === 'tick' && msg.tick?.symbol) {
+        this.derivRateLimitBackoffStep = 0;
         const canonical = DERIV_TO_CANONICAL.get(msg.tick.symbol);
         if (!canonical) return;
         const quotePrice = Number(msg.tick.quote ?? msg.tick.bid);
@@ -1364,6 +1514,16 @@ class MarketDataService extends EventEmitter {
     }
   }
 
+  private queueAllMappedDerivSymbols(): void {
+    this.derivSubQueue = [];
+    for (const derivSym of DERIV_TO_CANONICAL.keys()) {
+      if (!this.derivUnsupportedSymbols.has(derivSym) && !this.derivSubscribed.has(derivSym)) {
+        this.derivSubQueue.push(derivSym);
+      }
+    }
+    this.scheduleDerivQueuePump(20);
+  }
+
   private connectDerivWs(): void {
     if (this.stopped || this.derivWs) return;
     try {
@@ -1373,38 +1533,54 @@ class MarketDataService extends EventEmitter {
       ws.on('open', () => {
         this.derivConnected = true;
         this.derivReconnectAttempt = 0;
-        // Discover available live Deriv symbols across synthetics, forex, commodities, crypto & indices
+        this.derivLastError = null;
+        this.derivLastMessageAt = Date.now();
+        this.derivLastPongAt = Date.now();
+        this.derivSubscribed.clear();
+        this.derivReqToSymbol.clear();
+
+        // Deriv v1 public options WS does NOT accept product_type: 'basic'
         try {
-          ws.send(JSON.stringify({ active_symbols: 'brief', product_type: 'basic', req_id: this.derivReqSeq++ }));
+          ws.send(JSON.stringify({ active_symbols: 'brief', req_id: this.derivReqSeq++ }));
         } catch {
           // ignore
         }
-        for (const derivSym of DERIV_TO_CANONICAL.keys()) {
+
+        // Queue subscriptions with pacing to respect Deriv public rate limits
+        this.queueAllMappedDerivSymbols();
+
+        if (this.derivPingTimer) clearInterval(this.derivPingTimer);
+        this.derivPingTimer = setInterval(() => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          if (Date.now() - this.derivLastPongAt > DERIV_PONG_TIMEOUT_MS) {
+            this.derivLastError = 'Ping/pong liveness timeout; reconnecting.';
+            try {
+              ws.terminate();
+            } catch {
+              ws.close();
+            }
+            return;
+          }
           try {
-            ws.send(JSON.stringify({ ticks: derivSym, subscribe: 1 }));
+            ws.send(JSON.stringify({ ping: 1 }));
           } catch {
             // ignore
           }
-        }
-        if (this.derivPingTimer) clearInterval(this.derivPingTimer);
-        this.derivPingTimer = setInterval(() => {
-          if (ws.readyState === WebSocket.OPEN) {
-            try {
-              ws.send(JSON.stringify({ ping: 1 }));
-            } catch {
-              // ignore
-            }
-          }
-        }, 25_000);
+        }, DERIV_PING_INTERVAL_MS);
       });
 
       ws.on('message', (raw) => {
         this.handleDerivMessage(raw.toString());
       });
 
-      ws.on('close', () => {
+      ws.on('close', (code) => {
         this.derivConnected = false;
         this.derivWs = null;
+        this.derivSubscribed.clear();
+        if (this.derivQueueTimer) {
+          clearTimeout(this.derivQueueTimer);
+          this.derivQueueTimer = null;
+        }
         if (this.derivPingTimer) {
           clearInterval(this.derivPingTimer);
           this.derivPingTimer = null;
@@ -1413,6 +1589,9 @@ class MarketDataService extends EventEmitter {
           clearTimeout(pending.timer);
           pending.resolve(null);
           this.derivPendingRequests.delete(reqId);
+        }
+        if (code && code !== 1000 && !this.derivLastError) {
+          this.derivLastError = `WS closed with code ${code}`;
         }
         if (!this.stopped && !this.derivReconnectTimer) {
           const delay = Math.min(30_000, 3000 * 2 ** Math.min(4, this.derivReconnectAttempt));
@@ -1424,12 +1603,18 @@ class MarketDataService extends EventEmitter {
         }
       });
 
-      ws.on('error', () => {
-        ws.close();
+      ws.on('error', (err) => {
+        this.derivLastError = err?.message ? String(err.message).slice(0, 160) : 'Deriv WS error';
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
       });
-    } catch {
+    } catch (err: any) {
       this.derivConnected = false;
       this.derivWs = null;
+      this.derivLastError = err?.message ? String(err.message).slice(0, 160) : 'Deriv WS init error';
     }
   }
 
@@ -2147,7 +2332,6 @@ class MarketDataService extends EventEmitter {
 
     const payload = {
       ticks_history: derivSymbol,
-      adjust_start_time: 1,
       count: requestCount,
       end: 'latest',
       granularity: requestGran,

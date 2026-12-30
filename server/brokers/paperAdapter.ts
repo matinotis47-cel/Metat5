@@ -174,6 +174,32 @@ export class PaperClearingAdapter implements IBrokerAdapter {
         profit: initialProfit,
         comment: params.comment ?? '',
       });
+      await store.appendPaperLedgerEntry({
+        idempotencyKey: `exec:${order.id}`,
+        userId: account.userId,
+        accountId: account.id,
+        accountNumber: account.accountNumber,
+        eventType: 'order_execution',
+        amount: 0,
+        balanceBefore: account.balance,
+        balanceAfter: account.balance,
+        currency: account.currency,
+        symbol,
+        ticketNumber: ticket,
+        referenceId: order.id,
+        notes: `Executed ${side.toUpperCase()} ${volume} ${symbol} @ ${marketFillPrice}`,
+        metadata: {
+          orderType: type,
+          side,
+          volume,
+          openPrice: marketFillPrice,
+          spreadPips: Number(((quote.ask - quote.bid) / (spec.pipSize || 0.0001)).toFixed(2)),
+          commissionAccrued: Number((-volume * paperConfig.commissionPerLotUsd).toFixed(2)),
+          stopLoss: params.stopLoss ?? null,
+          takeProfit: params.takeProfit ?? null,
+          feedSource: quote.feedSource,
+        },
+      });
     }
 
     const updatedAccount = await this.recalculateAccount(account);
@@ -300,11 +326,33 @@ export class PaperClearingAdapter implements IBrokerAdapter {
       closedAt: new Date().toISOString(),
     });
 
-    const latestAccount = (await store.getAccountById(account.id)) ?? account;
-    const newBalance = Number(
-      (latestAccount.balance + realizedProfit + realizedSwap + realizedCommission).toFixed(2)
-    );
-    const updatedAccount = await this.recalculateAccount({ ...latestAccount, balance: newBalance });
+    const ledgerEventType =
+      params.ledgerEventType ?? (isPartialClose ? 'partial_close' : 'full_close');
+    const netDelta = Number((realizedProfit + realizedSwap + realizedCommission).toFixed(2));
+    const txResult = await store.applyPaperBalanceTransaction({
+      accountId: account.id,
+      userId: account.userId,
+      idempotencyKey: `close:${history.dealTicket}`,
+      eventType: ledgerEventType,
+      amount: netDelta,
+      symbol: position.symbol,
+      ticketNumber: position.ticketNumber,
+      referenceId: String(history.dealTicket),
+      notes: `${ledgerEventType === 'stop_out_close' ? 'Stop-out closed' : isPartialClose ? 'Partially closed' : 'Closed'} #${position.ticketNumber} ${position.side.toUpperCase()} ${closeVolume} ${position.symbol} @ ${closePrice} (net ${netDelta >= 0 ? '+' : ''}$${netDelta.toFixed(2)})`,
+      metadata: {
+        dealTicket: history.dealTicket,
+        side: position.side,
+        volume: closeVolume,
+        openPrice: position.openPrice,
+        closePrice,
+        realizedProfit,
+        swap: realizedSwap,
+        commission: realizedCommission,
+        partial: isPartialClose,
+      },
+    });
+
+    const updatedAccount = await this.recalculateAccount(txResult.account);
     return { history, updatedAccount };
   }
 

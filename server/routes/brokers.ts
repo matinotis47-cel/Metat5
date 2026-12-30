@@ -1,10 +1,13 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { calculatePositionProfitUsd } from '../brokers/adapter.ts';
 import { getBrokerAdapter, syncBrokerAccountSnapshot } from '../brokers/registry.ts';
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.ts';
 import { validateBody } from '../middleware/validate.ts';
 import { encryptCredentials, generateTicketNumber } from '../services/crypto.ts';
+import { marketData } from '../services/marketData.ts';
 import { store } from '../services/store.ts';
+import { tradeDerivClient } from '../services/tradeDerivClient.ts';
 
 export const brokersRouter = Router();
 
@@ -13,7 +16,7 @@ const connectAccountSchema = z.object({
   serverId: z.string().min(1).optional(),
   customBrokerName: z.string().min(2).max(120).optional(),
   customServerName: z.string().min(2).max(120).optional(),
-  connectionMode: z.enum(['metaapi', 'oanda', 'alpaca', 'paper_clearing']),
+  connectionMode: z.enum(['trade_deriv_cfd', 'metaapi', 'oanda', 'alpaca', 'paper_clearing']),
   platform: z.enum(['mt4', 'mt5']).optional(),
   metaapiCloudType: z.enum(['cloud-g1', 'cloud-g2']).nullable().optional(),
   accountNumber: z.string().min(2).max(64).optional(),
@@ -103,11 +106,15 @@ brokersRouter.post(
         return;
       }
 
-      // Hard safety boundary: METAT5-Deriv-Virtual / deriv_paper_virtual MUST ONLY use paper_clearing
+      // Hard safety boundaries:
+      //  - TRADE-DERIV-CFD / trade_deriv MUST ONLY use trade_deriv_cfd
+      //  - METAT5-Deriv-Virtual / deriv_paper_virtual MUST ONLY use paper_clearing
       const effectiveConnectionMode =
-        broker.code === 'deriv_paper_virtual' || server.serverName === 'METAT5-Deriv-Virtual'
-          ? 'paper_clearing'
-          : body.connectionMode;
+        broker.code === 'trade_deriv' || server.serverName === 'TRADE-DERIV-CFD'
+          ? 'trade_deriv_cfd'
+          : broker.code === 'deriv_paper_virtual' || server.serverName === 'METAT5-Deriv-Virtual'
+            ? 'paper_clearing'
+            : body.connectionMode;
 
       const adapter = getBrokerAdapter(effectiveConnectionMode);
       const resolvedPlatform = body.platform ?? server.platform ?? 'mt5';
@@ -215,6 +222,9 @@ brokersRouter.post(
           isActive: true,
           isSelected: true,
         });
+        if (effectiveConnectionMode === 'paper_clearing') {
+          await store.recordInitialPaperCapital(account);
+        }
       }
 
       await store.createJournalLog({
@@ -313,6 +323,7 @@ brokersRouter.post(
           isActive: true,
           isSelected: true,
         });
+        await store.recordInitialPaperCapital(account);
       }
 
       await store.selectAccount(userId, account.id);
@@ -341,6 +352,13 @@ brokersRouter.post(
         res.status(404).json({ error: 'Trading account not found' });
         return;
       }
+      if (account.adapterType === 'trade_deriv_cfd') {
+        res.status(403).json({
+          error:
+            'Authoritative TRADE DERIV CFD accounts cannot be reset to demo funds. Funds are managed exclusively via TRADE DERIV allocations and withdrawals.',
+        });
+        return;
+      }
       if (account.adapterType !== 'paper_clearing') {
         res.status(400).json({ error: 'Only internal virtual paper accounts can be reset.' });
         return;
@@ -350,33 +368,45 @@ brokersRouter.post(
       const paperConfig = await store.getPaperTradingConfig();
       const targetCapital =
         body.initialCapital ?? account.initialCapital ?? paperConfig.defaultVirtualCapital;
-      const nextResetCount = (account.resetCount ?? 0) + 1;
 
-      await store.deleteOrdersAndPositionsForReset(account.id);
-      const updated =
-        (await store.updateAccount(account.id, {
-          balance: targetCapital,
-          credit: 0,
-          equity: targetCapital,
-          margin: 0,
-          freeMargin: targetCapital,
-          marginLevel: 0,
-          initialCapital: targetCapital,
-          resetCount: nextResetCount,
-          isVirtualPaper: true,
-        })) ?? account;
+      const resetResult = await store.resetVirtualPaperAccountAtomic({
+        accountId: account.id,
+        userId: req.auth!.sub,
+        targetCapital,
+        closePositionInfo: (pos) => {
+          const quote = marketData.getQuote(pos.symbol);
+          const closePrice =
+            pos.side === 'buy' ? quote?.bid ?? pos.currentPrice : quote?.ask ?? pos.currentPrice;
+          const realizedProfit = calculatePositionProfitUsd(
+            pos.symbol,
+            pos.side,
+            pos.volume,
+            pos.openPrice,
+            closePrice
+          );
+          return {
+            closePrice,
+            realizedProfit,
+            dealTicket: generateTicketNumber(),
+          };
+        },
+      });
+      const updated = resetResult.account;
 
       await store.createJournalLog({
         userId: req.auth!.sub,
         accountId: account.id,
         source: 'Accounts',
         level: 'info',
-        message: `Reset virtual paper account #${account.accountNumber} to $${targetCapital.toFixed(2)} (reset #${nextResetCount})`,
+        message: `Reset virtual paper account #${account.accountNumber} to $${targetCapital.toFixed(2)} (reset #${updated.resetCount}; closed ${resetResult.closedPositionsCount} positions, cancelled ${resetResult.cancelledOrdersCount} pending orders, logged ${resetResult.ledgerEntriesCreated} ledger entries)`,
       });
 
       const adminSettings = await store.getAdminSettings();
       res.json({
         account: store.sanitizeAccountForUser(updated, adminSettings.accountClassificationVisibility),
+        closedPositionsCount: resetResult.closedPositionsCount,
+        cancelledOrdersCount: resetResult.cancelledOrdersCount,
+        ledgerEntriesCreated: resetResult.ledgerEntriesCreated,
       });
     } catch (err: any) {
       res.status(400).json({ error: err?.message || 'Failed to reset virtual account.' });
@@ -391,7 +421,27 @@ brokersRouter.post('/accounts/:id/sync', requireAuth, async (req: AuthenticatedR
       res.status(404).json({ error: 'Trading account not found' });
       return;
     }
-    const syncRes = await syncBrokerAccountSnapshot(account);
+    if (account.adapterType === 'trade_deriv_cfd' && account.tradeDerivUserId && tradeDerivClient.isConfigured()) {
+      const remote = await tradeDerivClient.fetchAuthoritativeCfdAccount(account.tradeDerivUserId);
+      if (remote.ok) {
+        const delta = Number((remote.snapshot.allocatedBalance - account.balance).toFixed(2));
+        if (delta > 0.01 && account.balance === 0) {
+          await store.applyCfdAllocation({
+            externalUserId: account.tradeDerivUserId,
+            idempotencyKey: `sync_init:${account.id}:${remote.snapshot.allocatedBalance.toFixed(2)}`,
+            amount: remote.snapshot.allocatedBalance,
+            currency: remote.snapshot.currency,
+            notes: 'Initial CFD allocation synced from TRADE DERIV',
+          });
+        }
+        await store.computeAccountReconciliation({
+          externalUserId: account.tradeDerivUserId,
+          authoritativeBalance: remote.snapshot.allocatedBalance,
+        });
+      }
+    }
+    const fresh = (await store.getAccountById(account.id)) ?? account;
+    const syncRes = await syncBrokerAccountSnapshot(fresh);
     const adminSettings = await store.getAdminSettings();
     await store.createJournalLog({
       userId: req.auth!.sub,

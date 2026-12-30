@@ -11,13 +11,24 @@ import { AlpacaBrokerAdapter } from './alpacaAdapter.ts';
 import { metaApiAdapter } from './metaapiAdapter.ts';
 import { OandaBrokerAdapter } from './oandaAdapter.ts';
 import { PaperClearingAdapter } from './paperAdapter.ts';
+import { calculateWithdrawableAmount, tradeDerivCfdAdapter } from './tradeDerivCfdAdapter.ts';
 
 const paperAdapter = new PaperClearingAdapter();
 const oandaAdapter = new OandaBrokerAdapter();
 const alpacaAdapter = new AlpacaBrokerAdapter();
 
+function isInternalExecutionAdapter(type: AdapterType): boolean {
+  return type === 'trade_deriv_cfd' || type === 'paper_clearing';
+}
+
+function getInternalAdapter(type: AdapterType) {
+  return type === 'trade_deriv_cfd' ? tradeDerivCfdAdapter : paperAdapter;
+}
+
 export function getBrokerAdapter(type: AdapterType): IBrokerAdapter {
   switch (type) {
+    case 'trade_deriv_cfd':
+      return tradeDerivCfdAdapter;
     case 'metaapi':
       return metaApiAdapter;
     case 'oanda':
@@ -45,7 +56,7 @@ async function enforcePaperStopOutIfNeeded(
   onAccountEvent?: (userId: string, event: Record<string, unknown>) => void
 ): Promise<void> {
   if (
-    account.adapterType !== 'paper_clearing' ||
+    !isInternalExecutionAdapter(account.adapterType) ||
     stopOutLevelPct <= 0 ||
     account.margin <= 0 ||
     account.marginLevel > stopOutLevelPct ||
@@ -68,9 +79,11 @@ async function enforcePaperStopOutIfNeeded(
 
       inFlightPositionIds.add(worst.id);
       try {
-        const { history, updatedAccount } = await paperAdapter.closePosition({
+        const adapter = getInternalAdapter(current.adapterType);
+        const { history, updatedAccount } = await adapter.closePosition({
           account: current,
           position: worst,
+          ledgerEventType: 'stop_out_close',
         });
         current = updatedAccount;
         await store.createNotification({
@@ -128,7 +141,7 @@ export async function processLiveTickForSymbol(
     if (inFlightOrderIds.has(order.id)) continue;
 
     const account = await store.getAccountById(order.accountId);
-    if (!account || account.adapterType !== 'paper_clearing') continue;
+    if (!account || !isInternalExecutionAdapter(account.adapterType)) continue;
 
     const fillPrice = order.side === 'buy' ? quote.ask : quote.bid;
     let triggered = false;
@@ -242,6 +255,48 @@ export async function processLiveTickForSymbol(
         profit: initialProfit,
         comment: order.comment,
       });
+      if (latestAccount.adapterType === 'trade_deriv_cfd') {
+        await store.appendPaperLedgerEntry({
+          idempotencyKey: `margin_res:${order.id}`,
+          userId: latestAccount.userId,
+          accountId: latestAccount.id,
+          accountNumber: latestAccount.accountNumber,
+          eventType: 'margin_reserve',
+          amount: 0,
+          balanceBefore: latestAccount.balance,
+          balanceAfter: latestAccount.balance,
+          currency: latestAccount.currency,
+          symbol: order.symbol,
+          ticketNumber: order.ticketNumber,
+          referenceId: order.id,
+          notes: `Reserved ${reqMargin.toFixed(2)} ${latestAccount.currency} margin for triggered pending #${order.ticketNumber}`,
+          metadata: { reservedMargin: reqMargin, leverage: latestAccount.leverage },
+        });
+      }
+      await store.appendPaperLedgerEntry({
+        idempotencyKey: `exec:${order.id}`,
+        userId: latestAccount.userId,
+        accountId: latestAccount.id,
+        accountNumber: latestAccount.accountNumber,
+        eventType: 'order_execution',
+        amount: 0,
+        balanceBefore: latestAccount.balance,
+        balanceAfter: latestAccount.balance,
+        currency: latestAccount.currency,
+        symbol: order.symbol,
+        ticketNumber: order.ticketNumber,
+        referenceId: order.id,
+        notes: `Pending order triggered: ${order.type} ${order.side.toUpperCase()} ${order.volume} ${order.symbol} @ ${fillPrice}`,
+        metadata: {
+          pendingOrderType: order.type,
+          side: order.side,
+          volume: order.volume,
+          fillPrice,
+          commissionAccrued: Number((-order.volume * paperConfig.commissionPerLotUsd).toFixed(2)),
+          stopLoss: order.stopLoss,
+          takeProfit: order.takeProfit,
+        },
+      });
       await store.createNotification({
         userId: latestAccount.userId,
         title: `Pending Order Filled`,
@@ -255,7 +310,7 @@ export async function processLiveTickForSymbol(
         level: 'info',
         message: `Triggered pending order #${order.ticketNumber}: ${order.side} ${order.volume} ${order.symbol} at ${fillPrice}`,
       });
-      await paperAdapter.recalculateAccount(latestAccount);
+      await getInternalAdapter(latestAccount.adapterType).recalculateAccount(latestAccount);
       touchedAccounts.add(latestAccount.id);
       onAccountEvent?.(latestAccount.userId, {
         type: 'trade:update',
@@ -279,7 +334,7 @@ export async function processLiveTickForSymbol(
 
     let hitSl = false;
     let hitTp = false;
-    if (account.adapterType === 'paper_clearing') {
+    if (isInternalExecutionAdapter(account.adapterType)) {
       if (pos.stopLoss !== null) {
         if (pos.side === 'buy' && exitPrice <= pos.stopLoss) hitSl = true;
         if (pos.side === 'sell' && exitPrice >= pos.stopLoss) hitSl = true;
@@ -293,7 +348,10 @@ export async function processLiveTickForSymbol(
     if (hitSl || hitTp) {
       inFlightPositionIds.add(pos.id);
       try {
-        const { history } = await paperAdapter.closePosition({ account, position: pos });
+        const { history } = await getInternalAdapter(account.adapterType).closePosition({
+          account,
+          position: pos,
+        });
         await store.createNotification({
           userId: account.userId,
           title: hitTp ? 'Take Profit Hit' : 'Stop Loss Hit',
@@ -323,8 +381,8 @@ export async function processLiveTickForSymbol(
   const now = Date.now();
   for (const accId of touchedAccounts) {
     const acc = await store.getAccountById(accId);
-    if (acc && acc.adapterType === 'paper_clearing') {
-      const updated = await paperAdapter.recalculateAccount(acc);
+    if (acc && isInternalExecutionAdapter(acc.adapterType)) {
+      const updated = await getInternalAdapter(acc.adapterType).recalculateAccount(acc);
       await enforcePaperStopOutIfNeeded(updated, paperConfig.stopOutLevelPct, onAccountEvent);
       const refreshed = (await store.getAccountById(accId)) ?? updated;
       const lastPush = lastEquityPushByAccount.get(accId) ?? 0;
@@ -360,12 +418,15 @@ export async function recalculateAccountSnapshot(account: TradingAccountRecord):
   const equity = Number((account.balance + account.credit + floating).toFixed(2));
   const freeMargin = Number((equity - margin).toFixed(2));
   const marginLevel = margin > 0 ? Number(((equity / margin) * 100).toFixed(2)) : 0;
+  const withdrawableAmount = calculateWithdrawableAmount(account.balance, equity, margin);
   return (
     (await store.updateAccount(account.id, {
       equity,
       margin: Number(margin.toFixed(2)),
       freeMargin,
       marginLevel,
+      marginReserved: Number(margin.toFixed(2)),
+      withdrawableAmount,
     })) ?? account
   );
 }

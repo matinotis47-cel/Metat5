@@ -62,6 +62,8 @@ import {
   validateExternalHttpsUrl,
   verifyStateToken,
 } from '../server/services/oauthHelpers.ts';
+import { MAX_SSO_TICKET_TTL_SECONDS, sanitizeSafeReturnPath } from '../server/routes/sso.ts';
+import { signTradeDerivS2SPayload } from '../server/services/tradeDerivClient.ts';
 import { wsHub } from '../server/ws/socketServer.ts';
 
 test('scrypt password hashing and verification', () => {
@@ -3050,7 +3052,7 @@ test('OAuth/SSO helper security: state+nonce binding, CSRF Origin check, SSRF gu
   assert.equal(html.includes('token:'), false);
 });
 
-test('TRADE DERIV SSO HTTP routes: assertion exchange, $10k virtual account provisioning, session cookie, CSRF logout & state rejection', async () => {
+test('TRADE DERIV SSO HTTP routes: assertion exchange, 0.00 CFD account provisioning, session cookie, CSRF logout & deriv_oauth deprecation', async () => {
   const prevSecret = process.env.TRADE_DERIV_SSO_JWT_SECRET;
   const prevIss = process.env.TRADE_DERIV_SSO_ISSUER;
   const prevAud = process.env.TRADE_DERIV_SSO_AUDIENCE;
@@ -3075,19 +3077,21 @@ test('TRADE DERIV SSO HTTP routes: assertion exchange, $10k virtual account prov
     const statusRes = await fetch(`${baseUrl}/api/auth/sso/status`);
     assert.equal(statusRes.status, 200);
     const statusJson = (await statusRes.json()) as any;
+    assert.equal(statusJson.brokerAuthority, 'trade_deriv');
+    assert.equal(statusJson.defaultProvider, 'trade_deriv_oidc');
     assert.equal(statusJson.jwtAssertionConfigured, true);
-    assert.equal(statusJson.realTradingEnabled, false);
-    assert.equal(statusJson.realBalanceAccessEnabled, false);
-    assert.ok(statusJson.defaultVirtualCapital >= 100);
+    assert.equal(statusJson.officialDerivAccountAuthEnabled, false);
+    assert.equal(statusJson.officialDerivTradingEnabled, false);
+    assert.equal(statusJson.officialDerivBalanceAccessEnabled, false);
+    assert.equal(statusJson.autoGrantDefaultCapital, false);
+    assert.equal(statusJson.defaultVirtualCapital, null);
+    assert.equal(statusJson.marketDataSource, 'deriv_public_ws_only');
 
-    const urlRes = await fetch(`${baseUrl}/api/auth/sso/url?provider=deriv_oauth`);
-    assert.equal(urlRes.status, 200);
-    const urlJson = (await urlRes.json()) as any;
-    assert.ok(String(urlJson.url).includes('oauth.deriv.com/oauth2/authorize'));
-    assert.ok(String(urlJson.url).includes('state='));
-    const setCookieHeader = urlRes.headers.get('set-cookie') || '';
-    assert.ok(setCookieHeader.includes('oauth_state_nonce='));
-    assert.ok(setCookieHeader.includes('HttpOnly'));
+    // Deprecated official Deriv OAuth routes must strictly return 410 Gone
+    const derivUrlRes = await fetch(`${baseUrl}/api/auth/sso/url?provider=deriv_oauth`);
+    assert.equal(derivUrlRes.status, 410);
+    const derivLoginRes = await fetch(`${baseUrl}/api/auth/sso/login?provider=deriv_oauth`, { redirect: 'manual' });
+    assert.equal(derivLoginRes.status, 410);
 
     const badCbRes = await fetch(`${baseUrl}/auth/callback?state=forged&acct1=CR123&token1=secret-deriv-tok`);
     assert.equal(badCbRes.status, 400);
@@ -3123,8 +3127,9 @@ test('TRADE DERIV SSO HTTP routes: assertion exchange, $10k virtual account prov
         name: 'Deriv SSO Trader',
         iss: 'trade-deriv.test',
         aud: 'metat5-terminal',
+        jti: `jti-${crypto.randomUUID()}`,
         iat: nowSec,
-        exp: nowSec + 300,
+        exp: nowSec + 60,
       },
       ssoSecret
     );
@@ -3138,6 +3143,8 @@ test('TRADE DERIV SSO HTTP routes: assertion exchange, $10k virtual account prov
     const exJson = (await exRes.json()) as any;
     assert.ok(exJson.token);
     assert.equal(exJson.user.email, extEmail);
+    assert.equal(exJson.brokerAuthority, 'trade_deriv');
+    assert.equal(exJson.officialDerivTradingEnabled, false);
     const sessionCookieRaw = (exRes.headers.get('set-cookie') || '').split(';')[0];
     assert.ok(sessionCookieRaw.startsWith('oauth_session='));
 
@@ -3147,14 +3154,17 @@ test('TRADE DERIV SSO HTTP routes: assertion exchange, $10k virtual account prov
     assert.equal(accRes.status, 200);
     const accJson = (await accRes.json()) as any;
     assert.equal(accJson.accounts.length, 1);
-    const virt = accJson.accounts[0];
-    assert.equal(virt.balance, 10000);
-    assert.equal(virt.equity, 10000);
-    assert.equal(virt.adapterType, 'paper_clearing');
-    assert.equal(virt.externalAccountRef ?? null, null);
-    assert.equal(virt.serverName, 'METAT5-Deriv-Virtual');
+    const cfdAcc = accJson.accounts[0];
+    // No automatic $10,000 demo grant: TRADE DERIV CFD accounts start strictly at 0.00
+    assert.equal(cfdAcc.balance, 0);
+    assert.equal(cfdAcc.equity, 0);
+    assert.equal(cfdAcc.adapterType, 'trade_deriv_cfd');
+    assert.equal(cfdAcc.externalAccountRef, extId);
+    assert.equal(cfdAcc.serverName, 'TRADE-DERIV-CFD');
 
-    const dbUser = await store.getUserByExternalIdentity('trade_deriv_oidc', extId);
+    const dbUser =
+      (await store.getUserByExternalIdentity('trade_deriv_oidc', extId)) ??
+      (await store.getUserByExternalIdentity('trade_deriv', extId));
     assert.ok(dbUser);
     assert.equal(dbUser.passwordHash.includes('secret-deriv-tok'), false);
 
@@ -3428,7 +3438,761 @@ test('Internal paper-trading engine: live-quote guard, volumeStep, stop-limit tw
   }
 });
 
+test('Deriv v1 public market-data hardening: v1 field mapping, cryLTCUSD exclusion, InvalidSymbol, RateLimit backoff & pong health', () => {
+  const statusBefore = marketData.getDerivStatus();
+  assert.equal(statusBefore.endpointUrl, 'wss://api.derivws.com/trading/v1/options/ws/public');
+  assert.equal(marketData.isDerivSymbolUnsupported('cryLTCUSD'), true);
 
+  const ltcSpec = marketData.getSpec('LTCUSD');
+  assert.ok(ltcSpec);
+  assert.equal(ltcSpec.derivSymbol, undefined);
 
+  // v1 active_symbols payload uses underlying_symbol / underlying_symbol_name / pip_size
+  marketData.handleDerivMessage(
+    JSON.stringify({
+      msg_type: 'active_symbols',
+      active_symbols: [
+        {
+          underlying_symbol: 'R_100',
+          underlying_symbol_name: 'Volatility 100 Index',
+          market: 'synthetic_index',
+          submarket: 'random_index',
+          pip_size: 0.01,
+          exchange_is_open: 1,
+          is_trading_suspended: 0,
+        },
+        {
+          underlying_symbol: 'cryBTCUSD',
+          underlying_symbol_name: 'BTC/USD',
+          market: 'cryptocurrency',
+          submarket: 'non_stable_coin',
+          pip_size: 0.01,
+          exchange_is_open: 1,
+          is_trading_suspended: 0,
+        },
+      ],
+    })
+  );
+  const active = marketData.getDerivActiveSymbols();
+  assert.ok(active.some((s) => s.symbol === 'R_100' && s.displayName === 'Volatility 100 Index'));
+  assert.ok(active.some((s) => s.symbol === 'cryBTCUSD' && s.pip === 0.01));
 
+  // Dynamic InvalidSymbol error marks symbol unsupported without breaking other symbols
+  marketData.handleDerivMessage(
+    JSON.stringify({
+      msg_type: 'error',
+      error: { code: 'InvalidSymbol', message: 'Symbol cryTESTBAD is invalid' },
+      echo_req: { ticks: 'cryTESTBAD' },
+    })
+  );
+  assert.equal(marketData.isDerivSymbolUnsupported('cryTESTBAD'), true);
+  assert.equal(marketData.getDerivStatus().unsupportedSymbolsCount >= 2, true);
 
+  // Rate limit error triggers backoff counter & cooldown timestamp
+  const rlBefore = marketData.getDerivStatus().rateLimitEvents;
+  marketData.handleDerivMessage(
+    JSON.stringify({
+      msg_type: 'error',
+      error: { code: 'RateLimit', message: 'You have reached the rate limit' },
+      echo_req: { ticks: 'frxGBPUSD' },
+    })
+  );
+  const statusAfterRl = marketData.getDerivStatus();
+  assert.ok(statusAfterRl.rateLimitEvents >= rlBefore + 1);
+  assert.ok(statusAfterRl.rateLimitedUntil !== null);
+
+  // Real Deriv WS ping response updates connection liveness timestamp
+  marketData.handleDerivMessage(JSON.stringify({ msg_type: 'ping', ping: 'pong' }));
+  assert.ok(marketData.getDerivStatus().lastPongAt !== null);
+});
+
+test('SSO hardening: atomic single-use tickets, concurrent race protection, strict iss/aud/jti/iat/<=120s TTL & safe redirect handoff', async () => {
+  const prevSecret = process.env.TRADE_DERIV_SSO_JWT_SECRET;
+  const prevIss = process.env.TRADE_DERIV_SSO_ISSUER;
+  const prevAud = process.env.TRADE_DERIV_SSO_AUDIENCE;
+  const prevStrict = process.env.STRICT_SSO_VALIDATION;
+
+  const ssoSecret = 'hardened-sso-test-secret-minimum-32chars!!';
+  process.env.TRADE_DERIV_SSO_JWT_SECRET = ssoSecret;
+  process.env.TRADE_DERIV_SSO_ISSUER = 'https://auth.tradederiv.example';
+  process.env.TRADE_DERIV_SSO_AUDIENCE = 'https://metat5.example';
+  process.env.STRICT_SSO_VALIDATION = 'true';
+
+  const app = createApp();
+  const server = app.listen(0);
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const signJwt = (payload: Record<string, unknown>, secret = ssoSecret) => {
+    const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+    const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+    const sig = crypto.createHmac('sha256', secret).update(`${header}.${body}`).digest('base64url');
+    return `${header}.${body}.${sig}`;
+  };
+
+  try {
+    assert.equal(MAX_SSO_TICKET_TTL_SECONDS, 120);
+    assert.equal(sanitizeSafeReturnPath('https://evil.example/steal'), '/');
+    assert.equal(sanitizeSafeReturnPath('//evil.example/steal'), '/');
+    assert.equal(sanitizeSafeReturnPath('/\\evil.example'), '/');
+    assert.equal(sanitizeSafeReturnPath('/terminal?tab=chart&ticket=leak123'), '/terminal?tab=chart');
+
+    const statusRes = await fetch(`${baseUrl}/api/auth/sso/status`);
+    const statusJson = (await statusRes.json()) as any;
+    assert.equal(statusJson.strictSsoMode, true);
+    assert.equal(statusJson.issuerConfigured, true);
+    assert.equal(statusJson.audienceConfigured, true);
+    assert.equal(statusJson.maxTicketTtlSeconds, 120);
+    assert.equal(statusJson.handoffPath, '/api/auth/sso/handoff');
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const baseClaims = (overrides: Record<string, unknown> = {}) => ({
+      sub: `td-hard-${crypto.randomBytes(4).toString('hex')}`,
+      email: `td-hard-${crypto.randomBytes(4).toString('hex')}@tradederiv.example`,
+      name: 'Hardened SSO Trader',
+      iss: 'https://auth.tradederiv.example',
+      aud: 'https://metat5.example',
+      jti: `jti-${crypto.randomUUID()}`,
+      iat: nowSec,
+      exp: nowSec + 60,
+      ...overrides,
+    });
+
+    // Reject missing jti, missing iat, TTL > 120s, wrong iss, wrong aud, expired
+    const rejectedCases = [
+      baseClaims({ jti: undefined }),
+      baseClaims({ iat: undefined }),
+      baseClaims({ exp: nowSec + 180 }),
+      baseClaims({ iss: 'https://wrong.issuer' }),
+      baseClaims({ aud: 'https://wrong.audience' }),
+      baseClaims({ iat: nowSec - 120, exp: nowSec - 10 }),
+    ];
+    for (const bad of rejectedCases) {
+      const r = await fetch(`${baseUrl}/api/auth/sso/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ assertion: signJwt(bad) }),
+      });
+      assert.equal(r.status, 401, `Expected 401 for bad claims: ${JSON.stringify(bad)}`);
+    }
+
+    // Atomic single-use: simultaneous redemptions must produce strictly ONE 200 and ONE 401
+    const raceTicket = signJwt(baseClaims());
+    const [r1, r2] = await Promise.all([
+      fetch(`${baseUrl}/api/auth/sso/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ assertion: raceTicket }),
+      }),
+      fetch(`${baseUrl}/api/auth/sso/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ assertion: raceTicket }),
+      }),
+    ]);
+    const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+    assert.deepEqual(statuses, [200, 401]);
+
+    // Sequential replay rejected
+    const r3 = await fetch(`${baseUrl}/api/auth/sso/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ assertion: raceTicket }),
+    });
+    assert.equal(r3.status, 401);
+
+    // Fail closed (503) in strict mode when issuer/audience env vars are missing
+    delete process.env.TRADE_DERIV_SSO_ISSUER;
+    const missingIssRes = await fetch(`${baseUrl}/api/auth/sso/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ assertion: signJwt(baseClaims()) }),
+    });
+    assert.equal(missingIssRes.status, 503);
+    process.env.TRADE_DERIV_SSO_ISSUER = 'https://auth.tradederiv.example';
+
+    // Single-use browser redirect handoff sets HttpOnly cookie, Referrer-Policy: no-referrer, and strips ticket from URL
+    const handoffTicket = signJwt(baseClaims());
+    const handoffRes = await fetch(
+      `${baseUrl}/api/auth/sso/handoff?ticket=${encodeURIComponent(handoffTicket)}&returnTo=${encodeURIComponent('https://evil.example/phish')}`,
+      { redirect: 'manual' }
+    );
+    assert.equal(handoffRes.status, 302);
+    assert.equal(handoffRes.headers.get('location'), '/');
+    assert.equal(handoffRes.headers.get('referrer-policy'), 'no-referrer');
+    assert.ok((handoffRes.headers.get('cache-control') || '').includes('no-store'));
+    const handoffCookie = handoffRes.headers.get('set-cookie') || '';
+    assert.ok(handoffCookie.includes('oauth_session='));
+    assert.ok(handoffCookie.includes('HttpOnly'));
+
+    // Replaying handoff ticket must return 401
+    const handoffReplay = await fetch(
+      `${baseUrl}/api/auth/sso/handoff?ticket=${encodeURIComponent(handoffTicket)}`,
+      { redirect: 'manual' }
+    );
+    assert.equal(handoffReplay.status, 401);
+  } finally {
+    server.close();
+    if (prevSecret === undefined) delete process.env.TRADE_DERIV_SSO_JWT_SECRET;
+    else process.env.TRADE_DERIV_SSO_JWT_SECRET = prevSecret;
+    if (prevIss === undefined) delete process.env.TRADE_DERIV_SSO_ISSUER;
+    else process.env.TRADE_DERIV_SSO_ISSUER = prevIss;
+    if (prevAud === undefined) delete process.env.TRADE_DERIV_SSO_AUDIENCE;
+    else process.env.TRADE_DERIV_SSO_AUDIENCE = prevAud;
+    if (prevStrict === undefined) delete process.env.STRICT_SSO_VALIDATION;
+    else process.env.STRICT_SSO_VALIDATION = prevStrict;
+  }
+});
+
+test('Immutable paper_ledger: migration 0011, lifecycle audit trail, idempotency, non-destructive reset, archive-on-delete & isolation', async () => {
+  const migrationSql = fs.readFileSync(
+    path.join(process.cwd(), 'db/migrations/0011_deriv_v1_sso_tickets_and_paper_ledger.sql'),
+    'utf8'
+  );
+  assert.ok(migrationSql.includes('CREATE TABLE IF NOT EXISTS sso_consumed_tickets'));
+  assert.ok(migrationSql.includes('CREATE TABLE IF NOT EXISTS paper_ledger'));
+  assert.ok(migrationSql.includes('prevent_paper_ledger_mutation'));
+  assert.ok(migrationSql.includes('prevent_trading_history_mutation'));
+  assert.ok(migrationSql.includes('ON DELETE RESTRICT'));
+
+  const app = createApp();
+  const server = app.listen(0);
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const suffix = crypto.randomBytes(4).toString('hex');
+    const regA = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: `ledger-a-${suffix}@test.local`,
+        password: 'StrongPassword123!',
+        fullName: 'Ledger Trader A',
+      }),
+    });
+    const authA = (await regA.json()) as any;
+    const regB = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: `ledger-b-${suffix}@test.local`,
+        password: 'StrongPassword123!',
+        fullName: 'Ledger Trader B',
+      }),
+    });
+    const authB = (await regB.json()) as any;
+
+    // Create virtual $10,000 account -> must append initial_capital entry
+    const createRes = await fetch(`${baseUrl}/api/brokers/accounts/virtual`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${authA.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ initialCapital: 10000, createNew: true }),
+    });
+    const acc = ((await createRes.json()) as any).account;
+
+    // Seed live EURUSD tick
+    marketData.handleDerivMessage(
+      JSON.stringify({
+        msg_type: 'tick',
+        tick: { symbol: 'frxEURUSD', quote: 1.1000, epoch: Math.floor(Date.now() / 1000), pip_size: 5 },
+      })
+    );
+
+    // Execute market buy (0.20 lots) -> appends order_execution entry
+    const ordRes = await fetch(`${baseUrl}/api/trading/orders`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${authA.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: acc.id,
+        symbol: 'EURUSD',
+        side: 'buy',
+        type: 'market',
+        volume: 0.2,
+      }),
+    });
+    const pos = ((await ordRes.json()) as any).position;
+    assert.ok(pos);
+
+    // Partial close 0.10 lots -> appends partial_close entry
+    marketData.handleDerivMessage(
+      JSON.stringify({
+        msg_type: 'tick',
+        tick: { symbol: 'frxEURUSD', quote: 1.1020, epoch: Math.floor(Date.now() / 1000), pip_size: 5 },
+      })
+    );
+    const partRes = await fetch(`${baseUrl}/api/trading/positions/${pos.id}/close`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${authA.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ volume: 0.1 }),
+    });
+    assert.equal(partRes.status, 200);
+
+    // Also place a pending order so reset must cancel it explicitly
+    const pendRes = await fetch(`${baseUrl}/api/trading/orders`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${authA.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: acc.id,
+        symbol: 'EURUSD',
+        side: 'buy',
+        type: 'buy_limit',
+        volume: 0.1,
+        requestedPrice: 1.0900,
+      }),
+    });
+    const pendOrder = ((await pendRes.json()) as any).order;
+
+    // Duplicate idempotency key must NOT double-credit balance
+    const balBeforeDup = (await store.getAccountById(acc.id))!.balance;
+    const tx1 = await store.applyPaperBalanceTransaction({
+      accountId: acc.id,
+      userId: authA.user.id,
+      idempotencyKey: `idem-test-${suffix}`,
+      eventType: 'balance_adjustment',
+      amount: 50,
+      notes: 'First adjustment',
+    });
+    const tx2 = await store.applyPaperBalanceTransaction({
+      accountId: acc.id,
+      userId: authA.user.id,
+      idempotencyKey: `idem-test-${suffix}`,
+      eventType: 'balance_adjustment',
+      amount: 50,
+      notes: 'Duplicate adjustment',
+    });
+    assert.equal(tx1.duplicate, false);
+    assert.equal(tx2.duplicate, true);
+    assert.equal((await store.getAccountById(acc.id))!.balance, Number((balBeforeDup + 50).toFixed(2)));
+
+    // Reset with 1 open position (remaining 0.10 lot) + 1 pending order:
+    // MUST close open position into trading_history + position_cancelled_on_reset ledger entry,
+    // cancel pending order, and append account_reset ledger entry restoring $10,000
+    const resetRes = await fetch(`${baseUrl}/api/brokers/accounts/${acc.id}/reset`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${authA.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ initialCapital: 10000 }),
+    });
+    assert.equal(resetRes.status, 200);
+    const resetJson = (await resetRes.json()) as any;
+    assert.equal(resetJson.closedPositionsCount, 1);
+    assert.equal(resetJson.cancelledOrdersCount, 1);
+    assert.equal(resetJson.ledgerEntriesCreated, 2);
+    assert.equal(resetJson.account.balance, 10000);
+    assert.equal((await store.getOrderById(pendOrder.id))?.status, 'cancelled');
+
+    const history = await store.listHistoryByAccount(acc.id);
+    assert.equal(history.length, 2); // partial close + reset close preserved!
+
+    // User A can read ledger; User B is isolated (404)
+    const ledgerB = await fetch(`${baseUrl}/api/trading/ledger?accountId=${acc.id}`, {
+      headers: { Authorization: `Bearer ${authB.token}` },
+    });
+    assert.equal(ledgerB.status, 404);
+
+    const ledgerA = await fetch(`${baseUrl}/api/trading/ledger?accountId=${acc.id}`, {
+      headers: { Authorization: `Bearer ${authA.token}` },
+    });
+    assert.equal(ledgerA.status, 200);
+    const ledgerJson = (await ledgerA.json()) as any;
+    const types = new Set(ledgerJson.entries.map((e: any) => e.eventType));
+    assert.ok(types.has('initial_capital'));
+    assert.ok(types.has('order_execution'));
+    assert.ok(types.has('partial_close'));
+    assert.ok(types.has('balance_adjustment'));
+    assert.ok(types.has('position_cancelled_on_reset'));
+    assert.ok(types.has('account_reset'));
+
+    // Frozen records in store prevent accidental in-memory mutation
+    const rawEntries = await store.listPaperLedgerByAccount(acc.id);
+    assert.equal(Object.isFrozen(rawEntries[0]), true);
+
+    // Deleting account with history/ledger must archive (soft-deactivate), NOT erase financial records
+    await store.deleteAccount(acc.id);
+    const archivedAcc = await store.getAccountById(acc.id);
+    assert.ok(archivedAcc);
+    assert.equal(archivedAcc.isActive, false);
+    assert.equal((await store.listHistoryByAccount(acc.id)).length, 2);
+    assert.equal((await store.listPaperLedgerByAccount(acc.id)).length, rawEntries.length);
+  } finally {
+    server.close();
+  }
+});
+
+test('TRADE DERIV CFD integration: zero Deriv OAuth, migration 0012, S2S HMAC auth, allocations, margin-aware withdrawals, trading, pending trigger, reset block & reconciliation', async () => {
+  // 1. Confirm official Deriv OAuth / identity-verification code is absent from SSO router
+  const ssoSource = fs.readFileSync(path.join(process.cwd(), 'server/routes/sso.ts'), 'utf8');
+  assert.equal(ssoSource.includes('oauth.deriv.com'), false);
+  assert.equal(ssoSource.includes('verifyDerivIdentityOnly'), false);
+  assert.equal(ssoSource.includes('ensureVirtualPaperAccountForUser'), false);
+
+  // 2. Verify migration 0012 defines authoritative CFD link, immutable wallet_transfers, reconciliation_runs & policy flags
+  const migration0012 = fs.readFileSync(
+    path.join(process.cwd(), 'db/migrations/0012_trade_deriv_cfd_integration.sql'),
+    'utf8'
+  );
+  assert.ok(migration0012.includes('CREATE TABLE IF NOT EXISTS trade_deriv_cfd_links'));
+  assert.ok(migration0012.includes('CREATE TABLE IF NOT EXISTS wallet_transfers'));
+  assert.ok(migration0012.includes('prevent_wallet_transfers_mutation'));
+  assert.ok(migration0012.includes('CREATE TABLE IF NOT EXISTS reconciliation_runs'));
+  assert.ok(migration0012.includes('TRADE-DERIV-CFD'));
+  assert.ok(migration0012.includes('auto_grant_default_capital'));
+
+  const prevSsoSecret = process.env.TRADE_DERIV_SSO_JWT_SECRET;
+  const prevSsoIss = process.env.TRADE_DERIV_SSO_ISSUER;
+  const prevSsoAud = process.env.TRADE_DERIV_SSO_AUDIENCE;
+  const prevS2sSecret = process.env.TRADE_DERIV_S2S_SECRET;
+
+  const ssoSecret = 'cfd-integ-sso-secret-minimum-32-chars!!';
+  const s2sSecret = 'cfd-integ-s2s-hmac-secret-32-chars-min!';
+  process.env.TRADE_DERIV_SSO_JWT_SECRET = ssoSecret;
+  process.env.TRADE_DERIV_SSO_ISSUER = 'https://auth.tradederiv.test';
+  process.env.TRADE_DERIV_SSO_AUDIENCE = 'https://metat5.test';
+  delete process.env.TRADE_DERIV_S2S_SECRET;
+
+  const app = createApp();
+  const server = app.listen(0);
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const signJwt = (payload: Record<string, unknown>) => {
+    const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+    const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+    const sig = crypto.createHmac('sha256', ssoSecret).update(`${header}.${body}`).digest('base64url');
+    return `${header}.${body}.${sig}`;
+  };
+
+  const s2sFetch = async (
+    method: string,
+    pathOnly: string,
+    body?: unknown,
+    opts?: { timestamp?: string; nonce?: string; signatureOverride?: string }
+  ) => {
+    const rawBody = body === undefined ? '' : JSON.stringify(body);
+    const timestamp = opts?.timestamp ?? String(Math.floor(Date.now() / 1000));
+    const nonce = opts?.nonce ?? crypto.randomBytes(18).toString('base64url');
+    const signature =
+      opts?.signatureOverride ??
+      signTradeDerivS2SPayload({
+        secret: s2sSecret,
+        timestamp,
+        nonce,
+        method,
+        path: pathOnly,
+        rawBody,
+      });
+    return fetch(`${baseUrl}${pathOnly}`, {
+      method,
+      headers: {
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        'X-TradeDeriv-Timestamp': timestamp,
+        'X-TradeDeriv-Nonce': nonce,
+        'X-TradeDeriv-Signature': signature,
+      },
+      body: body !== undefined ? rawBody : undefined,
+    });
+  };
+
+  try {
+    // 3. Public status reports TRADE DERIV authority and zero official Deriv access
+    const tdStatusRes = await fetch(`${baseUrl}/api/trade-deriv/status`);
+    assert.equal(tdStatusRes.status, 200);
+    const tdStatus = (await tdStatusRes.json()) as any;
+    assert.equal(tdStatus.brokerAuthority, 'trade_deriv');
+    assert.equal(tdStatus.officialDerivAccountAuthEnabled, false);
+    assert.equal(tdStatus.officialDerivTradingEnabled, false);
+    assert.equal(tdStatus.officialDerivBalanceAccessEnabled, false);
+    assert.equal(tdStatus.autoGrantDefaultCapital, false);
+    assert.equal(tdStatus.marketDataSource, 'deriv_public_ws_only');
+    assert.equal(tdStatus.s2sInboundConfigured, false);
+
+    // 4. Fail closed (503) when TRADE_DERIV_S2S_SECRET is unset
+    const noSecretRes = await fetch(`${baseUrl}/api/trade-deriv/allocations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(noSecretRes.status, 503);
+
+    // Enable S2S secret and test HMAC guards
+    process.env.TRADE_DERIV_S2S_SECRET = s2sSecret;
+
+    const missingHdrRes = await fetch(`${baseUrl}/api/trade-deriv/allocations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(missingHdrRes.status, 401);
+
+    const badSigRes = await s2sFetch('POST', '/api/trade-deriv/allocations', { test: 1 }, {
+      signatureOverride: 'deadbeef'.repeat(8),
+    });
+    assert.equal(badSigRes.status, 401);
+
+    const expiredTsRes = await s2sFetch('POST', '/api/trade-deriv/allocations', { test: 1 }, {
+      timestamp: String(Math.floor(Date.now() / 1000) - 600),
+    });
+    assert.equal(expiredTsRes.status, 401);
+
+    // 5. SSO provisions TRADE DERIV CFD account starting strictly at 0.00 USD
+    const extUserId = `td-cfd-${crypto.randomBytes(4).toString('hex')}`;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const ssoRes = await fetch(`${baseUrl}/api/auth/sso/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        assertion: signJwt({
+          sub: extUserId,
+          email: `${extUserId}@tradederiv.test`,
+          name: 'CFD Real Trader',
+          iss: 'https://auth.tradederiv.test',
+          aud: 'https://metat5.test',
+          jti: `jti-${crypto.randomUUID()}`,
+          iat: nowSec,
+          exp: nowSec + 60,
+        }),
+      }),
+    });
+    assert.equal(ssoRes.status, 200);
+    const ssoJson = (await ssoRes.json()) as any;
+    const traderToken = ssoJson.token as string;
+    const cfdAccountId = ssoJson.account.id as string;
+    assert.equal(ssoJson.account.balance, 0);
+    assert.equal(ssoJson.account.equity, 0);
+    assert.equal(ssoJson.account.adapterType, 'trade_deriv_cfd');
+    assert.equal(ssoJson.account.serverName, 'TRADE-DERIV-CFD');
+
+    // Seed live EURUSD quote from public Deriv feed handler
+    marketData.handleDerivMessage(
+      JSON.stringify({
+        msg_type: 'tick',
+        tick: { symbol: 'frxEURUSD', quote: 1.1000, epoch: Math.floor(Date.now() / 1000), pip_size: 5 },
+      })
+    );
+
+    // 6. Trading MUST be rejected when CFD allocation is 0.00
+    const zeroBalOrderRes = await fetch(`${baseUrl}/api/trading/orders`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${traderToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: cfdAccountId,
+        symbol: 'EURUSD',
+        side: 'buy',
+        type: 'market',
+        volume: 0.1,
+      }),
+    });
+    assert.equal(zeroBalOrderRes.status, 400);
+
+    // 7. Initial CFD allocation ($500.00 USD) + replay nonce rejection + idempotent duplicate protection
+    const allocNonce = `nonce-alloc-${crypto.randomBytes(12).toString('hex')}`;
+    const allocPayload = {
+      externalUserId: extUserId,
+      idempotencyKey: `alloc-init-${extUserId}`,
+      externalTransferId: `td-tx-init-${extUserId}`,
+      amount: 500,
+      currency: 'USD',
+      notes: 'Initial wallet-to-CFD allocation',
+    };
+    const alloc1Res = await s2sFetch('POST', '/api/trade-deriv/allocations', allocPayload, { nonce: allocNonce });
+    assert.equal(alloc1Res.status, 201);
+    const alloc1 = (await alloc1Res.json()) as any;
+    assert.equal(alloc1.duplicate, false);
+    assert.equal(alloc1.account.balance, 500);
+
+    // Exact nonce replay MUST be rejected (401)
+    const replayNonceRes = await s2sFetch('POST', '/api/trade-deriv/allocations', allocPayload, { nonce: allocNonce });
+    assert.equal(replayNonceRes.status, 401);
+
+    // Fresh nonce with same idempotencyKey MUST return 200 duplicate:true with NO double-credit
+    const allocDupRes = await s2sFetch('POST', '/api/trade-deriv/allocations', allocPayload);
+    assert.equal(allocDupRes.status, 200);
+    const allocDup = (await allocDupRes.json()) as any;
+    assert.equal(allocDup.duplicate, true);
+    assert.equal(allocDup.account.balance, 500);
+
+    // Currency mismatch MUST be rejected (400)
+    const badCurrRes = await s2sFetch('POST', '/api/trade-deriv/allocations', {
+      externalUserId: extUserId,
+      idempotencyKey: `alloc-eur-${extUserId}`,
+      amount: 100,
+      currency: 'EUR',
+    });
+    assert.equal(badCurrRes.status, 400);
+
+    // Additional CFD allocation ($250.00 -> total $750.00)
+    const alloc2Res = await s2sFetch('POST', '/api/trade-deriv/allocations', {
+      externalUserId: extUserId,
+      idempotencyKey: `alloc-add-${extUserId}`,
+      externalTransferId: `td-tx-add-${extUserId}`,
+      amount: 250,
+      currency: 'USD',
+      notes: 'Top-up CFD allocation',
+    });
+    assert.equal(alloc2Res.status, 201);
+    assert.equal(((await alloc2Res.json()) as any).account.balance, 750);
+
+    // 8. Market BUY 0.10 EURUSD (reserves margin ~$110 at 1:100 leverage)
+    const buyRes = await fetch(`${baseUrl}/api/trading/orders`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${traderToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: cfdAccountId,
+        symbol: 'EURUSD',
+        side: 'buy',
+        type: 'market',
+        volume: 0.1,
+        stopLoss: 1.09,
+        takeProfit: 1.12,
+      }),
+    });
+    assert.equal(buyRes.status, 201);
+    const buyJson = (await buyRes.json()) as any;
+    assert.ok(buyJson.position);
+    assert.ok(buyJson.account.margin > 50);
+
+    // 9. Oversized withdrawal ($700.00 violates safe 120% margin buffer) MUST return 409 and record 'rejected' audit transfer
+    const badWithdrawRes = await s2sFetch('POST', '/api/trade-deriv/withdrawals', {
+      externalUserId: extUserId,
+      idempotencyKey: `wd-too-large-${extUserId}`,
+      amount: 700,
+      currency: 'USD',
+      safeMarginLevelPct: 120,
+    });
+    assert.equal(badWithdrawRes.status, 409);
+    const badWd = (await badWithdrawRes.json()) as any;
+    assert.equal(badWd.allowed, false);
+    assert.equal(badWd.transfer.status, 'rejected');
+
+    // Valid withdrawal ($50.00 -> balance $700.00)
+    const okWithdrawRes = await s2sFetch('POST', '/api/trade-deriv/withdrawals', {
+      externalUserId: extUserId,
+      idempotencyKey: `wd-ok-${extUserId}`,
+      externalTransferId: `td-wd-${extUserId}`,
+      amount: 50,
+      currency: 'USD',
+      safeMarginLevelPct: 120,
+    });
+    assert.equal(okWithdrawRes.status, 201);
+    const okWd = (await okWithdrawRes.json()) as any;
+    assert.equal(okWd.allowed, true);
+    assert.equal(okWd.account.balance, 700);
+
+    // 10. Partial close 0.05 lot -> move price to 1.1020
+    marketData.handleDerivMessage(
+      JSON.stringify({
+        msg_type: 'tick',
+        tick: { symbol: 'frxEURUSD', quote: 1.1020, epoch: Math.floor(Date.now() / 1000), pip_size: 5 },
+      })
+    );
+    const partialCloseRes = await fetch(`${baseUrl}/api/trading/positions/${buyJson.position.id}/close`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${traderToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ volume: 0.05 }),
+    });
+    assert.equal(partialCloseRes.status, 200);
+
+    // 11. Pending Buy Limit order triggered by live tick + closed by Take Profit
+    const pendOrderRes = await fetch(`${baseUrl}/api/trading/orders`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${traderToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: cfdAccountId,
+        symbol: 'EURUSD',
+        side: 'buy',
+        type: 'buy_limit',
+        volume: 0.05,
+        requestedPrice: 1.1000,
+        takeProfit: 1.1050,
+      }),
+    });
+    assert.equal(pendOrderRes.status, 201);
+    const pendOrder = ((await pendOrderRes.json()) as any).order;
+
+    const eurQuote = marketData.getQuote('EURUSD')!;
+    await processLiveTickForSymbol({
+      ...eurQuote,
+      symbol: 'EURUSD',
+      bid: 1.0996,
+      ask: 1.0998,
+      isLive: true,
+      feedSource: 'Deriv WS Live',
+    });
+    assert.equal((await store.getOrderById(pendOrder.id))?.status, 'filled');
+
+    // Trigger TP on the newly filled pending order
+    await processLiveTickForSymbol({
+      ...eurQuote,
+      symbol: 'EURUSD',
+      bid: 1.1055,
+      ask: 1.1057,
+      isLive: true,
+      feedSource: 'Deriv WS Live',
+    });
+
+    // Full close the remaining original 0.05 lot position
+    const remainingOpen = await store.listPositionsByAccount(cfdAccountId);
+    for (const pos of remainingOpen) {
+      const clsRes = await fetch(`${baseUrl}/api/trading/positions/${pos.id}/close`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${traderToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(clsRes.status, 200);
+    }
+
+    // 12. Demo reset MUST be forbidden (403) on authoritative TRADE DERIV CFD accounts
+    const resetBlockedRes = await fetch(`${baseUrl}/api/brokers/accounts/${cfdAccountId}/reset`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${traderToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ initialCapital: 10000 }),
+    });
+    assert.equal(resetBlockedRes.status, 403);
+
+    // 13. Live account snapshot + reconciliation + full ledger audit event types
+    const snapRes = await s2sFetch('GET', `/api/trade-deriv/accounts/${encodeURIComponent(extUserId)}`);
+    assert.equal(snapRes.status, 200);
+    const snap = (await snapRes.json()) as any;
+    assert.equal(snap.openPositionsCount, 0);
+    assert.equal(snap.margin, 0);
+    assert.equal(snap.withdrawableAmount, snap.balance);
+    assert.ok(snap.balance > 700); // profitable closes added to $700
+
+    const reconRes = await s2sFetch('GET', `/api/trade-deriv/reconciliation/${encodeURIComponent(extUserId)}`);
+    assert.equal(reconRes.status, 200);
+    const recon = ((await reconRes.json()) as any).reconciliation;
+    assert.equal(recon.ledgerConsistent, true);
+    assert.equal(recon.status, 'local_only_unconfigured');
+    assert.equal(recon.metat5Balance, snap.balance);
+    assert.equal(recon.ledgerNetSum, snap.balance);
+
+    const ledgerRes = await fetch(`${baseUrl}/api/trading/ledger?accountId=${cfdAccountId}`, {
+      headers: { Authorization: `Bearer ${traderToken}` },
+    });
+    assert.equal(ledgerRes.status, 200);
+    const ledgerTypes = new Set(((await ledgerRes.json()) as any).entries.map((e: any) => e.eventType));
+    assert.ok(ledgerTypes.has('initial_cfd_allocation'));
+    assert.ok(ledgerTypes.has('cfd_allocation'));
+    assert.ok(ledgerTypes.has('cfd_withdrawal'));
+    assert.ok(ledgerTypes.has('margin_reserve'));
+    assert.ok(ledgerTypes.has('order_execution'));
+    assert.ok(ledgerTypes.has('partial_close'));
+    assert.ok(ledgerTypes.has('full_close'));
+    assert.ok(ledgerTypes.has('margin_release'));
+
+    const transfers = await store.listWalletTransfersByAccount(cfdAccountId);
+    assert.equal(transfers.filter((t) => t.status === 'completed' && t.direction === 'allocation_in').length, 2);
+    assert.equal(transfers.filter((t) => t.status === 'rejected' && t.direction === 'withdrawal_out').length, 1);
+    assert.equal(transfers.filter((t) => t.status === 'completed' && t.direction === 'withdrawal_out').length, 1);
+  } finally {
+    server.close();
+    if (prevSsoSecret === undefined) delete process.env.TRADE_DERIV_SSO_JWT_SECRET;
+    else process.env.TRADE_DERIV_SSO_JWT_SECRET = prevSsoSecret;
+    if (prevSsoIss === undefined) delete process.env.TRADE_DERIV_SSO_ISSUER;
+    else process.env.TRADE_DERIV_SSO_ISSUER = prevSsoIss;
+    if (prevSsoAud === undefined) delete process.env.TRADE_DERIV_SSO_AUDIENCE;
+    else process.env.TRADE_DERIV_SSO_AUDIENCE = prevSsoAud;
+    if (prevS2sSecret === undefined) delete process.env.TRADE_DERIV_S2S_SECRET;
+    else process.env.TRADE_DERIV_S2S_SECRET = prevS2sSecret;
+  }
+});

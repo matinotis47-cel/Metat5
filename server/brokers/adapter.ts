@@ -57,6 +57,7 @@ export interface ClosePositionParams {
   account: TradingAccountRecord;
   position: PositionRecord;
   volume?: number;
+  ledgerEventType?: 'partial_close' | 'full_close' | 'stop_out_close';
 }
 
 export interface IBrokerAdapter {

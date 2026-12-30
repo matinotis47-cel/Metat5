@@ -12,7 +12,7 @@ export type OrderType =
   | 'buy_stop_limit'
   | 'sell_stop_limit';
 export type OrderStatus = 'pending' | 'filled' | 'cancelled' | 'rejected' | 'expired';
-export type AdapterType = 'metaapi' | 'oanda' | 'alpaca' | 'paper_clearing';
+export type AdapterType = 'metaapi' | 'oanda' | 'alpaca' | 'paper_clearing' | 'trade_deriv_cfd';
 
 export type TradingPlatform = 'mt4' | 'mt5';
 export type MetaApiCloudType = 'cloud-g1' | 'cloud-g2';
@@ -98,7 +98,7 @@ export interface UserRecord {
     lockScreen?: boolean;
     mql5Login?: string | null;
   };
-  authProvider?: 'local' | 'deriv_oauth' | 'trade_deriv_oidc' | string;
+  authProvider?: 'local' | 'trade_deriv' | 'trade_deriv_oidc' | 'deriv_oauth' | string;
   externalUserId?: string | null;
   externalEmail?: string | null;
   ssoLinkedAt?: string | null;
@@ -186,6 +186,11 @@ export interface TradingAccountRecord {
   isVirtualPaper?: boolean;
   initialCapital?: number | null;
   resetCount?: number;
+  marginReserved?: number;
+  withdrawableAmount?: number;
+  tradeDerivUserId?: string | null;
+  walletSyncedAt?: string | null;
+  fundingSource?: 'trade_deriv_cfd' | 'unfunded' | 'paper_demo' | 'external_broker' | string;
   isActive: boolean;
   isSelected: boolean;
   lastSyncedAt: string;
@@ -260,6 +265,113 @@ export interface TradingHistoryRecord {
   comment: string;
   openedAt: string;
   closedAt: string;
+}
+
+export type PaperLedgerEventType =
+  | 'initial_capital'
+  | 'initial_cfd_allocation'
+  | 'cfd_allocation'
+  | 'cfd_withdrawal'
+  | 'virtual_deposit'
+  | 'balance_adjustment'
+  | 'reconciliation_adjustment'
+  | 'account_reset'
+  | 'margin_reserve'
+  | 'margin_release'
+  | 'order_execution'
+  | 'commission_fee'
+  | 'swap_fee'
+  | 'partial_close'
+  | 'full_close'
+  | 'stop_out_close'
+  | 'position_cancelled_on_reset'
+  | 'realized_pnl';
+
+export interface PaperLedgerRecord {
+  id: string;
+  seqNo: number;
+  idempotencyKey: string;
+  userId: string;
+  accountId: string;
+  accountNumber: string;
+  eventType: PaperLedgerEventType;
+  amount: number;
+  balanceBefore: number;
+  balanceAfter: number;
+  currency: string;
+  symbol?: string | null;
+  ticketNumber?: number | null;
+  referenceId?: string | null;
+  notes: string;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface SsoConsumedTicketRecord {
+  ticketHash: string;
+  jti: string;
+  provider: string;
+  issuer?: string | null;
+  audience?: string | null;
+  externalUserId?: string | null;
+  expiresAt: string;
+  consumedAt: string;
+}
+
+export interface TradeDerivCfdLinkRecord {
+  id: string;
+  externalUserId: string;
+  userId: string;
+  accountId: string;
+  accountNumber: string;
+  currency: string;
+  authoritativeBalance: number;
+  reservedMargin: number;
+  withdrawableAmount: number;
+  lastReconciledAt: string | null;
+  reconciliationStatus: 'pending' | 'reconciled' | 'mismatch' | 'unconfigured' | string;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WalletTransferRecord {
+  id: string;
+  seqNo: number;
+  idempotencyKey: string;
+  externalTransferId: string | null;
+  externalUserId: string;
+  userId: string;
+  accountId: string;
+  direction: 'allocation_in' | 'withdrawal_out';
+  amount: number;
+  currency: string;
+  balanceBefore: number;
+  balanceAfter: number;
+  freeMarginBefore: number;
+  freeMarginAfter: number;
+  status: 'completed' | 'rejected';
+  reason: string | null;
+  metadata: Record<string, unknown>;
+  reconciledAt: string | null;
+  createdAt: string;
+}
+
+export interface ReconciliationRunRecord {
+  id: string;
+  externalUserId: string;
+  accountId: string;
+  metat5Balance: number;
+  authoritativeBalance: number | null;
+  discrepancy: number | null;
+  ledgerNetSum: number;
+  ledgerConsistent: boolean;
+  usedMargin: number;
+  freeMargin: number;
+  openPositionsCount: number;
+  status: 'reconciled' | 'mismatch' | 'local_only_unconfigured' | 'error' | string;
+  details: Record<string, unknown>;
+  createdAt: string;
 }
 
 export interface EaRegistryRecord {

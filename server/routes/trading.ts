@@ -355,6 +355,44 @@ tradingRouter.get('/ea-status', requireAuth, async (req: AuthenticatedRequest, r
   });
 });
 
+tradingRouter.get('/ledger', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const userId = req.auth!.sub;
+  const requestedAccId = typeof req.query.accountId === 'string' ? req.query.accountId.trim() : null;
+  const userAccounts = await store.listAccountsByUser(userId);
+
+  if (requestedAccId) {
+    const target = userAccounts.find((a) => a.id === requestedAccId);
+    if (!target) {
+      res.status(404).json({ error: 'Trading account not found' });
+      return;
+    }
+    const entries = await store.listPaperLedgerByAccount(target.id);
+    res.json({
+      accountId: target.id,
+      accountNumber: target.accountNumber,
+      balance: target.balance,
+      currency: target.currency,
+      entries,
+    });
+    return;
+  }
+
+  const active = userAccounts.find((a) => a.isSelected) ?? userAccounts[0];
+  if (!active) {
+    res.json({ accountId: null, accountNumber: null, balance: 0, currency: 'USD', entries: [] });
+    return;
+  }
+
+  const entries = await store.listPaperLedgerByAccount(active.id);
+  res.json({
+    accountId: active.id,
+    accountNumber: active.accountNumber,
+    balance: active.balance,
+    currency: active.currency,
+    entries,
+  });
+});
+
 tradingRouter.post('/notifications/:id/read', requireAuth, async (req: AuthenticatedRequest, res) => {
   await store.markNotificationRead(req.params.id, req.auth!.sub);
   res.json({ ok: true });

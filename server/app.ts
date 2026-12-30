@@ -8,6 +8,7 @@ import { authRouter } from './routes/auth.ts';
 import { brokersRouter } from './routes/brokers.ts';
 import { marketRouter } from './routes/market.ts';
 import { handleOAuthCallback, ssoRouter } from './routes/sso.ts';
+import { tradeDerivRouter } from './routes/tradeDeriv.ts';
 import { tradingRouter } from './routes/trading.ts';
 import { workerRouter } from './routes/worker.ts';
 import { verifyToken } from './services/crypto.ts';
@@ -15,6 +16,7 @@ import { marketData } from './services/marketData.ts';
 import { store } from './services/store.ts';
 import { strategyEngine } from './services/strategyEngine.ts';
 import { strategyEvaluator } from './services/strategyEvaluator.ts';
+import { getTradeDerivS2SConfig } from './services/tradeDerivClient.ts';
 
 function safeStringEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a);
@@ -117,6 +119,12 @@ export function createApp() {
       },
       quotesLoaded: marketData.getQuotes().length,
       deriv: marketData.getDerivStatus(),
+      brokerAuthority: 'trade_deriv',
+      officialDerivAccountAuthEnabled: false,
+      marketDataOnlyDeriv: true,
+      autoGrantDefaultCapital: false,
+      tradeDerivS2SInboundConfigured: getTradeDerivS2SConfig().secretConfigured,
+      tradeDerivS2SOutboundConfigured: getTradeDerivS2SConfig().configured,
       timestamp: new Date().toISOString(),
     });
   });
@@ -166,13 +174,17 @@ export function createApp() {
       }
     }
 
-    const purgedSessions = await store.purgeExpiredSessions();
+    const [purgedSessions, purgedSsoTickets] = await Promise.all([
+      store.purgeExpiredSessions(),
+      store.purgeExpiredSsoTickets(),
+    ]);
 
     res.json({
       ok: true,
       checkedWorkers: workers.length,
       markedOffline,
       purgedSessions,
+      purgedSsoTickets,
       timestamp: new Date().toISOString(),
     });
   });
@@ -233,6 +245,7 @@ export function createApp() {
 
   app.use('/api/auth/sso', ssoRouter);
   app.use('/api/auth', authRouter);
+  app.use('/api/trade-deriv', tradeDerivRouter);
   app.use('/api/brokers', brokersRouter);
   app.use('/api/market', marketRouter);
   app.use('/api/trading', tradingRouter);

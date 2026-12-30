@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
-import WebSocket from 'ws';
 import { z } from 'zod';
 import {
   OAUTH_SESSION_COOKIE,
@@ -16,39 +15,34 @@ import {
   renderOAuthCallbackHtml,
   safeEqualStrings,
   serializeCookie,
+  sha256Hex,
   validateExternalHttpsUrl,
   verifyStateToken,
 } from '../services/oauthHelpers.ts';
 import { generateId, hashPassword, signToken, verifyToken } from '../services/crypto.ts';
 import { store } from '../services/store.ts';
+import { tradeDerivClient } from '../services/tradeDerivClient.ts';
+import { tradeDerivCfdAdapter } from '../brokers/tradeDerivCfdAdapter.ts';
 
 export const ssoRouter = Router();
 
-export type SsoProviderId = 'trade_deriv_oidc' | 'deriv_oauth';
+export type SsoProviderId = 'trade_deriv_oidc';
 
 interface VerifiedExternalIdentity {
   provider: SsoProviderId;
   externalUserId: string;
   email: string;
   fullName: string;
+  currency?: string;
+  leverage?: number;
 }
 
-const DEFAULT_DERIV_APP_ID = '1089';
-const DEFAULT_DERIV_WS_URL = 'wss://ws.derivws.com/websockets/v3';
 const SESSION_TTL_SECONDS = 60 * 60 * 24;
+export const MAX_SSO_TICKET_TTL_SECONDS = 120;
+const CLOCK_SKEW_LEEWAY_SECONDS = 30;
 
-function getDerivAppId(): string {
-  const raw = process.env.DERIV_APP_ID?.trim();
-  if (raw && /^[0-9]+$/.test(raw)) return raw;
-  return DEFAULT_DERIV_APP_ID;
-}
-
-function getDerivWsUrl(): string {
-  const configured = process.env.DERIV_WS_URL?.trim();
-  if (configured && /^wss:\/\//i.test(configured)) {
-    return `${configured}${configured.includes('?') ? '&' : '?'}app_id=${encodeURIComponent(getDerivAppId())}`;
-  }
-  return `${DEFAULT_DERIV_WS_URL}?app_id=${encodeURIComponent(getDerivAppId())}`;
+function isStrictSsoMode(): boolean {
+  return process.env.NODE_ENV === 'production' || process.env.STRICT_SSO_VALIDATION === 'true';
 }
 
 export function getOidcConfig() {
@@ -62,14 +56,6 @@ export function getOidcConfig() {
   return { configured, authorizeUrl, tokenUrl, userInfoUrl, clientId, clientSecret, scopes };
 }
 
-export function getDefaultSsoProvider(requested?: string): SsoProviderId {
-  const oidc = getOidcConfig();
-  if (requested === 'trade_deriv_oidc' && oidc.configured) return 'trade_deriv_oidc';
-  if (requested === 'deriv_oauth') return 'deriv_oauth';
-  if (oidc.configured) return 'trade_deriv_oidc';
-  return 'deriv_oauth';
-}
-
 function buildRedirectUri(): string | null {
   const appUrl = getCanonicalAppUrl();
   if (!appUrl) return null;
@@ -79,98 +65,6 @@ function buildRedirectUri(): string | null {
 function sanitizeUser(user: any) {
   const { passwordHash: _ph, ...safe } = user;
   return safe;
-}
-
-/**
- * Identity-ONLY verification against Deriv WebSocket API.
- * Strictly reads ONLY user_id, email, and fullname from the authorize response,
- * then IMMEDIATELY closes the socket and discards the token.
- * NEVER reads balances, statements, transactions, or executes trades.
- */
-async function verifyDerivIdentityOnly(derivToken: string): Promise<VerifiedExternalIdentity> {
-  const trimmed = derivToken.trim();
-  if (!trimmed || trimmed.length < 8 || trimmed.length > 512) {
-    throw new Error('Invalid Deriv authorization token format.');
-  }
-
-  return new Promise<VerifiedExternalIdentity>((resolve, reject) => {
-    let settled = false;
-    let ws: WebSocket | null = null;
-    const finish = (err: Error | null, identity?: VerifiedExternalIdentity) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (ws) {
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-        ws = null;
-      }
-      if (err || !identity) {
-        reject(err ?? new Error('Unable to verify identity with Deriv.'));
-      } else {
-        resolve(identity);
-      }
-    };
-
-    const timer = setTimeout(() => finish(new Error('Deriv identity verification timed out.')), 7000);
-
-    try {
-      ws = new WebSocket(getDerivWsUrl());
-      ws.on('open', () => {
-        ws?.send(JSON.stringify({ authorize: trimmed }));
-      });
-      ws.on('message', (raw) => {
-        try {
-          const msg = JSON.parse(raw.toString()) as {
-            msg_type?: string;
-            error?: { message?: string };
-            authorize?: {
-              user_id?: number | string;
-              email?: string;
-              fullname?: string;
-              loginid?: string;
-            };
-          };
-          if (msg.error) {
-            finish(new Error('Deriv rejected the identity verification token.'));
-            return;
-          }
-          if (msg.msg_type === 'authorize' && msg.authorize) {
-            const rawUserId = msg.authorize.user_id ?? msg.authorize.loginid;
-            const externalUserId = rawUserId !== undefined ? String(rawUserId).trim() : '';
-            const email = (msg.authorize.email || '').trim().toLowerCase();
-            if (!externalUserId || !email) {
-              finish(new Error('Deriv did not return required identity fields (user_id, email).'));
-              return;
-            }
-            const fullName =
-              (msg.authorize.fullname || '').trim() ||
-              email.split('@')[0] ||
-              `Deriv Trader ${externalUserId}`;
-
-            // Token is deliberately discarded immediately; never returned, cached, or stored.
-            finish(null, {
-              provider: 'deriv_oauth',
-              externalUserId,
-              email,
-              fullName,
-            });
-          }
-        } catch {
-          finish(new Error('Invalid identity response from Deriv.'));
-        }
-      });
-      ws.on('error', () => finish(new Error('Failed to reach Deriv identity service.')));
-      ws.on('close', () => {
-        if (!settled) finish(new Error('Deriv identity connection closed unexpectedly.'));
-      });
-    } catch {
-      finish(new Error('Could not open Deriv identity connection.'));
-    }
-  });
 }
 
 async function exchangeOidcCodeForIdentity(params: {
@@ -221,6 +115,7 @@ async function exchangeOidcCodeForIdentity(params: {
     name?: string;
     fullName?: string;
     preferred_username?: string;
+    currency?: string;
   };
   const externalUserId = String(profile.sub ?? profile.id ?? '').trim();
   const email = String(profile.email ?? '').trim().toLowerCase();
@@ -237,67 +132,234 @@ async function exchangeOidcCodeForIdentity(params: {
     externalUserId,
     email,
     fullName,
+    currency: typeof profile.currency === 'string' ? profile.currency : undefined,
   };
 }
 
-/**
- * Verifies a signed HS256 JWT assertion for backend-to-backend / direct TRADE DERIV SSO handoff.
- * Unsigned tokens are always rejected.
- */
-function verifySignedSsoAssertion(jwtToken: string): VerifiedExternalIdentity | null {
-  const secret = process.env.TRADE_DERIV_SSO_JWT_SECRET?.trim();
-  if (!secret || secret.length < 16) return null;
+export type SsoAssertionVerificationResult =
+  | {
+      valid: true;
+      identity: VerifiedExternalIdentity;
+      jti: string;
+      issuer: string | null;
+      audience: string | null;
+      expiresAt: string;
+      ticketHash: string;
+    }
+  | {
+      valid: false;
+      code: 'unconfigured' | 'invalid_format' | 'invalid_signature' | 'expired' | 'invalid_claims';
+      reason: string;
+    };
 
+/**
+ * Verifies a signed HS256 JWT SSO ticket issued by TRADE DERIV.
+ * Fails closed on missing secret, missing/mismatched iss or aud (mandatory in strict/production mode),
+ * missing jti or iat, expired tokens, future nbf/iat, or ticket lifetimes exceeding 120 seconds.
+ */
+function verifySignedSsoAssertionDetailed(jwtToken: string): SsoAssertionVerificationResult {
+  const secret = process.env.TRADE_DERIV_SSO_JWT_SECRET?.trim();
+  if (!secret || secret.length < 16) {
+    return {
+      valid: false,
+      code: 'unconfigured',
+      reason: 'Signed SSO ticket validation secret is not configured.',
+    };
+  }
+
+  const strict = isStrictSsoMode();
   const expectedIssuer = process.env.TRADE_DERIV_SSO_ISSUER?.trim() || undefined;
   const expectedAudience = process.env.TRADE_DERIV_SSO_AUDIENCE?.trim() || undefined;
 
-  const parts = jwtToken.trim().split('.');
-  if (parts.length !== 3) return null;
+  if (strict && (!expectedIssuer || !expectedAudience)) {
+    return {
+      valid: false,
+      code: 'unconfigured',
+      reason:
+        'TRADE_DERIV_SSO_ISSUER and TRADE_DERIV_SSO_AUDIENCE must both be configured in strict/production SSO mode.',
+    };
+  }
+
+  const trimmed = jwtToken.trim();
+  const parts = trimmed.split('.');
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    return { valid: false, code: 'invalid_format', reason: 'Malformed SSO ticket.' };
+  }
   const [headerB64, bodyB64, sigB64] = parts;
   try {
     const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
       alg?: string;
     };
-    if (header.alg !== 'HS256') return null;
+    if (header.alg !== 'HS256') {
+      return {
+        valid: false,
+        code: 'invalid_signature',
+        reason: 'Unsupported SSO ticket signing algorithm.',
+      };
+    }
 
     const expectedSig = crypto
       .createHmac('sha256', secret)
       .update(`${headerB64}.${bodyB64}`)
       .digest('base64url');
-    if (!safeEqualStrings(sigB64, expectedSig)) return null;
+    if (!safeEqualStrings(sigB64, expectedSig)) {
+      return {
+        valid: false,
+        code: 'invalid_signature',
+        reason: 'Invalid SSO ticket signature.',
+      };
+    }
 
     const claims = JSON.parse(Buffer.from(bodyB64, 'base64url').toString('utf8')) as {
       sub?: string;
       email?: string;
       name?: string;
+      currency?: string;
+      leverage?: number;
       iss?: string;
       aud?: string | string[];
-      exp?: number;
+      jti?: string;
+      iat?: number;
       nbf?: number;
+      exp?: number;
     };
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (!claims.exp || claims.exp < nowSec) return null;
-    if (claims.nbf && claims.nbf > nowSec + 30) return null;
-    if (expectedIssuer && claims.iss !== expectedIssuer) return null;
-    if (expectedAudience) {
-      const auds = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
-      if (!auds.includes(expectedAudience)) return null;
+
+    const jti = typeof claims.jti === 'string' ? claims.jti.trim() : '';
+    if (!jti || jti.length < 8 || jti.length > 256) {
+      return {
+        valid: false,
+        code: 'invalid_claims',
+        reason: 'SSO ticket missing required unique jti claim (min 8 chars).',
+      };
     }
+    if (typeof claims.iat !== 'number' || !Number.isFinite(claims.iat)) {
+      return { valid: false, code: 'invalid_claims', reason: 'SSO ticket missing required iat timestamp.' };
+    }
+    if (typeof claims.exp !== 'number' || !Number.isFinite(claims.exp)) {
+      return { valid: false, code: 'invalid_claims', reason: 'SSO ticket missing required exp timestamp.' };
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (claims.exp <= nowSec) {
+      return { valid: false, code: 'expired', reason: 'SSO ticket has expired.' };
+    }
+    if (claims.iat > nowSec + CLOCK_SKEW_LEEWAY_SECONDS) {
+      return { valid: false, code: 'invalid_claims', reason: 'SSO ticket iat is in the future.' };
+    }
+    if (claims.nbf !== undefined) {
+      if (typeof claims.nbf !== 'number' || !Number.isFinite(claims.nbf)) {
+        return { valid: false, code: 'invalid_claims', reason: 'SSO ticket nbf is invalid.' };
+      }
+      if (claims.nbf > nowSec + CLOCK_SKEW_LEEWAY_SECONDS) {
+        return { valid: false, code: 'invalid_claims', reason: 'SSO ticket is not yet valid.' };
+      }
+    }
+    const lifetimeSeconds = claims.exp - claims.iat;
+    if (lifetimeSeconds <= 0 || lifetimeSeconds > MAX_SSO_TICKET_TTL_SECONDS) {
+      return {
+        valid: false,
+        code: 'invalid_claims',
+        reason: `SSO ticket lifetime (${lifetimeSeconds}s) exceeds maximum allowed ${MAX_SSO_TICKET_TTL_SECONDS}s.`,
+      };
+    }
+
+    const claimIssuer = typeof claims.iss === 'string' ? claims.iss.trim() : '';
+    if (expectedIssuer && (!claimIssuer || !safeEqualStrings(claimIssuer, expectedIssuer))) {
+      return { valid: false, code: 'invalid_claims', reason: 'SSO ticket issuer mismatch.' };
+    }
+
+    const audList = Array.isArray(claims.aud)
+      ? claims.aud.filter((v): v is string => typeof v === 'string').map((v) => v.trim())
+      : typeof claims.aud === 'string' && claims.aud.trim()
+        ? [claims.aud.trim()]
+        : [];
+    if (expectedAudience && !audList.some((a) => safeEqualStrings(a, expectedAudience))) {
+      return { valid: false, code: 'invalid_claims', reason: 'SSO ticket audience mismatch.' };
+    }
+
     const externalUserId = String(claims.sub ?? '').trim();
     const email = String(claims.email ?? '').trim().toLowerCase();
-    if (!externalUserId || !email) return null;
+    if (!externalUserId || !email) {
+      return { valid: false, code: 'invalid_claims', reason: 'SSO ticket missing required sub or email claim.' };
+    }
 
     return {
-      provider: 'trade_deriv_oidc',
-      externalUserId,
-      email,
-      fullName: String(claims.name ?? '').trim() || email.split('@')[0] || 'TRADE DERIV Trader',
+      valid: true,
+      identity: {
+        provider: 'trade_deriv_oidc',
+        externalUserId,
+        email,
+        fullName: String(claims.name ?? '').trim() || email.split('@')[0] || 'TRADE DERIV Trader',
+        currency: typeof claims.currency === 'string' ? claims.currency.trim().toUpperCase().slice(0, 8) : undefined,
+        leverage: typeof claims.leverage === 'number' && Number.isFinite(claims.leverage) ? claims.leverage : undefined,
+      },
+      jti,
+      issuer: claimIssuer || null,
+      audience: audList.length > 0 ? audList.join(',') : null,
+      expiresAt: new Date(claims.exp * 1000).toISOString(),
+      ticketHash: sha256Hex(trimmed),
     };
   } catch {
-    return null;
+    return { valid: false, code: 'invalid_format', reason: 'Malformed SSO ticket payload.' };
   }
 }
 
+function verifySignedSsoAssertion(jwtToken: string): VerifiedExternalIdentity | null {
+  const result = verifySignedSsoAssertionDetailed(jwtToken);
+  return result.valid ? result.identity : null;
+}
+
+async function redeemSingleUseSsoTicket(rawTicket: string): Promise<
+  | { ok: true; identity: VerifiedExternalIdentity; jti: string }
+  | { ok: false; status: number; error: string }
+> {
+  const check = verifySignedSsoAssertionDetailed(rawTicket);
+  if (!check.valid) {
+    const status = check.code === 'unconfigured' ? 503 : 401;
+    return { ok: false, status, error: check.reason };
+  }
+
+  const consumed = await store.consumeSsoTicket({
+    ticketHash: check.ticketHash,
+    jti: check.jti,
+    provider: check.identity.provider,
+    issuer: check.issuer,
+    audience: check.audience,
+    externalUserId: check.identity.externalUserId,
+    expiresAt: check.expiresAt,
+  });
+
+  if (!consumed) {
+    return { ok: false, status: 401, error: 'SSO ticket has already been consumed.' };
+  }
+
+  return { ok: true, identity: check.identity, jti: check.jti };
+}
+
+function sanitizeSafeReturnPath(raw: unknown): string {
+  if (typeof raw !== 'string') return '/';
+  const trimmed = raw.trim();
+  if (!trimmed || !trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('\\')) {
+    return '/';
+  }
+  if (/^\/[a-z]+:/i.test(trimmed)) return '/';
+  try {
+    const parsed = new URL(trimmed, 'http://local.invalid');
+    parsed.searchParams.delete('ticket');
+    parsed.searchParams.delete('assertion');
+    parsed.searchParams.delete('token');
+    parsed.searchParams.delete('token1');
+    return `${parsed.pathname}${parsed.search}${parsed.hash}` || '/';
+  } catch {
+    return '/';
+  }
+}
+
+/**
+ * Provisions / links a TRADE DERIV identity and guarantees an authoritative TRADE-DERIV-CFD account.
+ * CRITICAL: NEVER grants fabricated $10,000 demo capital. Account starts at 0.00 unless synced from
+ * the TRADE DERIV S2S wallet endpoint.
+ */
 export async function provisionSsoUserAndSession(params: {
   identity: VerifiedExternalIdentity;
   ipAddress: string | null;
@@ -306,19 +368,19 @@ export async function provisionSsoUserAndSession(params: {
   const { identity } = params;
   const now = new Date().toISOString();
 
-  // 1. Lookup strictly by (provider, externalUserId) first
-  let user = await store.getUserByExternalIdentity(identity.provider, identity.externalUserId);
+  let user =
+    (await store.getUserByExternalIdentity(identity.provider, identity.externalUserId)) ??
+    (await store.getUserByExternalIdentity('trade_deriv', identity.externalUserId));
 
-  // 2. Link existing email account safely if not yet linked to another external identity
   if (!user) {
     const byEmail = await store.getUserByEmail(identity.email);
     if (byEmail) {
       if (
         byEmail.externalUserId &&
-        byEmail.authProvider === identity.provider &&
+        (byEmail.authProvider === 'trade_deriv_oidc' || byEmail.authProvider === 'trade_deriv') &&
         byEmail.externalUserId !== identity.externalUserId
       ) {
-        throw new Error('This email address is already linked to a different external identity.');
+        throw new Error('This email address is already linked to a different TRADE DERIV identity.');
       }
       user =
         (await store.updateUser(byEmail.id, {
@@ -330,13 +392,11 @@ export async function provisionSsoUserAndSession(params: {
     }
   }
 
-  // 3. Auto-provision brand new METAT5 user if allowed
   if (!user) {
     const adminSettings = await store.getAdminSettings();
     if (!adminSettings.allowNewRegistrations) {
       throw new Error('New registrations are currently disabled by the administrator.');
     }
-    // Generate unusable high-entropy random password hash for SSO-only accounts
     const randomPass = crypto.randomBytes(48).toString('base64url');
     user = await store.createUser({
       email: identity.email,
@@ -351,8 +411,8 @@ export async function provisionSsoUserAndSession(params: {
     });
     await store.createNotification({
       userId: user.id,
-      title: 'Welcome to METAT5 Paper Trading',
-      body: 'Your TRADE DERIV identity is verified. An independent virtual paper-trading account has been provisioned using live Deriv market prices. No real-money trades or balances are accessed.',
+      title: 'Welcome to METAT5 Trading Terminal',
+      body: 'Your TRADE DERIV identity is verified. Your CFD account balance reflects funds allocated to CFDs in TRADE DERIV. Official Deriv account access is disabled; public Deriv data is used strictly for live market prices.',
       category: 'system',
     });
   }
@@ -361,10 +421,32 @@ export async function provisionSsoUserAndSession(params: {
     throw new Error(`Your account is ${user.status}. Contact support.`);
   }
 
-  // 4. Always guarantee an isolated virtual paper-trading account ($10,000 default, configurable)
-  const virtualAccount = await store.ensureVirtualPaperAccountForUser(user.id, user.fullName);
+  // Provision authoritative TRADE-DERIV-CFD account (starts strictly at 0.00; zero fake demo grants)
+  const { account: baseCfdAccount } = await store.ensureTradeDerivCfdAccountForUser({
+    userId: user.id,
+    externalUserId: identity.externalUserId,
+    displayName: user.fullName,
+    currency: identity.currency ?? 'USD',
+    leverage: identity.leverage,
+  });
 
-  // 5. Create independent server-side METAT5 session (zero Deriv token storage)
+  let cfdAccount = baseCfdAccount;
+  if (tradeDerivClient.isConfigured()) {
+    const remote = await tradeDerivClient.fetchAuthoritativeCfdAccount(identity.externalUserId);
+    if (remote.ok && cfdAccount.balance === 0 && remote.snapshot.allocatedBalance > 0) {
+      const alloc = await store.applyCfdAllocation({
+        externalUserId: identity.externalUserId,
+        idempotencyKey: `sso_init_sync:${identity.externalUserId}:${remote.snapshot.allocatedBalance.toFixed(2)}`,
+        amount: remote.snapshot.allocatedBalance,
+        currency: remote.snapshot.currency,
+        notes: 'Initial CFD allocation synced from TRADE DERIV on SSO login',
+      });
+      cfdAccount = await tradeDerivCfdAdapter.recalculateAccount(alloc.account);
+    }
+  }
+
+  await store.selectAccount(user.id, cfdAccount.id);
+
   const jti = generateId();
   const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
   await store.createSession({
@@ -388,10 +470,10 @@ export async function provisionSsoUserAndSession(params: {
   });
   await store.createJournalLog({
     userId: user.id,
-    accountId: virtualAccount.id,
+    accountId: cfdAccount.id,
     source: 'SSO',
     level: 'info',
-    message: `Verified ${identity.provider} identity for ${user.email}; virtual paper account #${virtualAccount.accountNumber} ready ($${virtualAccount.balance.toFixed(2)}).`,
+    message: `Verified TRADE DERIV identity for ${user.email}; CFD account #${cfdAccount.accountNumber} ready (${cfdAccount.balance.toFixed(2)} ${cfdAccount.currency}).`,
   });
 
   const token = signToken(
@@ -405,81 +487,72 @@ export async function provisionSsoUserAndSession(params: {
     SESSION_TTL_SECONDS
   );
 
-  return { token, user, virtualAccount };
+  return { token, user, cfdAccount, virtualAccount: cfdAccount };
 }
 
-function buildProviderAuthorizeUrl(params: {
-  provider: SsoProviderId;
-  state: string;
-  pkceChallenge?: string;
-}): string {
-  if (params.provider === 'trade_deriv_oidc') {
-    const cfg = getOidcConfig();
-    if (!cfg.configured || !cfg.authorizeUrl) {
-      throw new Error('TRADE DERIV OIDC provider is not configured.');
-    }
-    const redirectUri = buildRedirectUri();
-    if (!redirectUri) {
-      throw new Error('APP_URL must be configured before initiating OIDC sign-in.');
-    }
-    const url = new URL(cfg.authorizeUrl);
-    url.searchParams.set('response_type', 'code');
-    url.searchParams.set('client_id', cfg.clientId);
-    url.searchParams.set('redirect_uri', redirectUri);
-    url.searchParams.set('scope', cfg.scopes);
-    url.searchParams.set('state', params.state);
-    if (params.pkceChallenge) {
-      url.searchParams.set('code_challenge', params.pkceChallenge);
-      url.searchParams.set('code_challenge_method', 'S256');
-    }
-    return url.toString();
+function buildOidcAuthorizeUrl(state: string, pkceChallenge: string): string {
+  const cfg = getOidcConfig();
+  if (!cfg.configured || !cfg.authorizeUrl) {
+    throw new Error('TRADE DERIV OIDC provider is not configured.');
   }
-
-  // Deriv Official OAuth 2.0 (identity verification ONLY; token is discarded on callback)
-  const url = new URL('https://oauth.deriv.com/oauth2/authorize');
-  url.searchParams.set('app_id', getDerivAppId());
-  url.searchParams.set('l', 'EN');
-  url.searchParams.set('brand', 'deriv');
-  url.searchParams.set('state', params.state);
+  const redirectUri = buildRedirectUri();
+  if (!redirectUri) {
+    throw new Error('APP_URL must be configured before initiating TRADE DERIV OIDC sign-in.');
+  }
+  const url = new URL(cfg.authorizeUrl);
+  url.searchParams.set('response_type', 'code');
+  url.searchParams.set('client_id', cfg.clientId);
+  url.searchParams.set('redirect_uri', redirectUri);
+  url.searchParams.set('scope', cfg.scopes);
+  url.searchParams.set('state', state);
+  url.searchParams.set('code_challenge', pkceChallenge);
+  url.searchParams.set('code_challenge_method', 'S256');
   return url.toString();
 }
 
 // Public SSO capability metadata (no secrets exposed)
-ssoRouter.get('/status', async (_req, res) => {
+ssoRouter.get('/status', (_req, res) => {
   const oidc = getOidcConfig();
-  const paperConfig = await store.getPaperTradingConfig();
   res.json({
     enabled: true,
-    defaultProvider: getDefaultSsoProvider(),
+    brokerAuthority: 'trade_deriv',
+    defaultProvider: 'trade_deriv_oidc',
     providers: [
-      { id: 'deriv_oauth', label: 'Deriv OAuth (Identity Only)', configured: true },
-      { id: 'trade_deriv_oidc', label: 'TRADE DERIV OIDC / OAuth 2.0', configured: oidc.configured },
+      { id: 'trade_deriv_oidc', label: 'TRADE DERIV SSO / OIDC', configured: oidc.configured },
     ],
+    officialDerivAccountAuthEnabled: false,
+    officialDerivTradingEnabled: false,
+    officialDerivBalanceAccessEnabled: false,
+    autoGrantDefaultCapital: false,
+    defaultVirtualCapital: null,
+    marketDataSource: 'deriv_public_ws_only',
     jwtAssertionConfigured: Boolean(
       process.env.TRADE_DERIV_SSO_JWT_SECRET?.trim() &&
         process.env.TRADE_DERIV_SSO_JWT_SECRET.trim().length >= 16
     ),
-    defaultVirtualCapital: paperConfig.defaultVirtualCapital,
-    realTradingEnabled: false,
-    realBalanceAccessEnabled: false,
+    strictSsoMode: isStrictSsoMode(),
+    issuerConfigured: Boolean(process.env.TRADE_DERIV_SSO_ISSUER?.trim()),
+    audienceConfigured: Boolean(process.env.TRADE_DERIV_SSO_AUDIENCE?.trim()),
+    maxTicketTtlSeconds: MAX_SSO_TICKET_TTL_SECONDS,
+    handoffPath: '/api/auth/sso/handoff',
     callbackPath: '/auth/callback',
   });
 });
 
-// Returns authorization URL and binds browser-specific state cookie
+// Returns TRADE DERIV OIDC authorization URL; strictly rejects deprecated official Deriv OAuth
 ssoRouter.get('/url', (req: Request, res: Response) => {
-  try {
-    const requested = typeof req.query.provider === 'string' ? req.query.provider : undefined;
-    const provider = getDefaultSsoProvider(requested);
-    const usePkce = provider === 'trade_deriv_oidc';
-    const pkce = usePkce ? generatePkcePair() : undefined;
-    const { state, cookiePayload } = createStateToken(provider, pkce?.verifier);
-    const url = buildProviderAuthorizeUrl({
-      provider,
-      state,
-      pkceChallenge: pkce?.challenge,
+  const requested = typeof req.query.provider === 'string' ? req.query.provider.trim() : '';
+  if (requested === 'deriv_oauth') {
+    res.status(410).json({
+      error:
+        'Official Deriv OAuth authentication is disabled. Authenticate exclusively through TRADE DERIV SSO.',
     });
-
+    return;
+  }
+  try {
+    const pkce = generatePkcePair();
+    const { state, cookiePayload } = createStateToken('trade_deriv_oidc', pkce.verifier);
+    const url = buildOidcAuthorizeUrl(state, pkce.challenge);
     appendSetCookie(
       res,
       serializeCookie(OAUTH_STATE_COOKIE, cookiePayload, {
@@ -491,26 +564,26 @@ ssoRouter.get('/url', (req: Request, res: Response) => {
       })
     );
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ url, provider, state });
+    res.json({ url, provider: 'trade_deriv_oidc', state });
   } catch (err: any) {
-    res.status(400).json({ error: err?.message || 'Unable to generate SSO authorization URL.' });
+    res.status(400).json({ error: err?.message || 'TRADE DERIV OIDC is not configured.' });
   }
 });
 
-// Direct redirect helper for TRADE DERIV "Open METAT5" links
+// Direct redirect helper for TRADE DERIV OIDC sign-in
 ssoRouter.get('/login', (req: Request, res: Response) => {
-  try {
-    const requested = typeof req.query.provider === 'string' ? req.query.provider : undefined;
-    const provider = getDefaultSsoProvider(requested);
-    const usePkce = provider === 'trade_deriv_oidc';
-    const pkce = usePkce ? generatePkcePair() : undefined;
-    const { state, cookiePayload } = createStateToken(provider, pkce?.verifier);
-    const url = buildProviderAuthorizeUrl({
-      provider,
-      state,
-      pkceChallenge: pkce?.challenge,
+  const requested = typeof req.query.provider === 'string' ? req.query.provider.trim() : '';
+  if (requested === 'deriv_oauth') {
+    res.status(410).json({
+      error:
+        'Official Deriv OAuth authentication is disabled. Authenticate exclusively through TRADE DERIV SSO.',
     });
-
+    return;
+  }
+  try {
+    const pkce = generatePkcePair();
+    const { state, cookiePayload } = createStateToken('trade_deriv_oidc', pkce.verifier);
+    const url = buildOidcAuthorizeUrl(state, pkce.challenge);
     appendSetCookie(
       res,
       serializeCookie(OAUTH_STATE_COOKIE, cookiePayload, {
@@ -523,11 +596,11 @@ ssoRouter.get('/login', (req: Request, res: Response) => {
     );
     res.redirect(302, url);
   } catch (err: any) {
-    res.status(400).json({ error: err?.message || 'Unable to initiate SSO login.' });
+    res.status(400).json({ error: err?.message || 'TRADE DERIV OIDC is not configured.' });
   }
 });
 
-// Exchanges HttpOnly oauth_session cookie into in-memory METAT5 JWT session (no tokens in localStorage)
+// Exchanges HttpOnly oauth_session cookie into in-memory METAT5 JWT session
 ssoRouter.get('/session', async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   const cookies = parseCookies(req.headers.cookie);
@@ -589,27 +662,25 @@ const exchangeAssertionSchema = z.object({
   assertion: z.string().min(20).max(4096),
 });
 
-// Optional signed HS256 JWT assertion exchange for backend-issued TRADE DERIV SSO tokens
+// Single-use signed HS256 JWT assertion exchange for backend-issued TRADE DERIV SSO tickets
 ssoRouter.post('/exchange', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Referrer-Policy', 'no-referrer');
   const parsed = exchangeAssertionSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Signed SSO assertion is required.' });
     return;
   }
-  if (!process.env.TRADE_DERIV_SSO_JWT_SECRET?.trim()) {
-    res.status(503).json({ error: 'Signed SSO assertion exchange is not configured.' });
-    return;
-  }
 
-  const identity = verifySignedSsoAssertion(parsed.data.assertion);
-  if (!identity) {
-    res.status(401).json({ error: 'Invalid or expired SSO assertion.' });
+  const redeemed = await redeemSingleUseSsoTicket(parsed.data.assertion);
+  if (!redeemed.ok) {
+    res.status(redeemed.status).json({ error: redeemed.error });
     return;
   }
 
   try {
-    const { token, user, virtualAccount } = await provisionSsoUserAndSession({
-      identity,
+    const { token, user, cfdAccount } = await provisionSsoUserAndSession({
+      identity: redeemed.identity,
       ipAddress: req.ip ?? null,
       userAgent: req.headers['user-agent'] ?? null,
     });
@@ -627,25 +698,77 @@ ssoRouter.post('/exchange', async (req: Request, res: Response) => {
     res.status(200).json({
       token,
       user: sanitizeUser(user),
-      account: store.sanitizeAccountForUser(virtualAccount, adminSettings.accountClassificationVisibility),
-      realTradingEnabled: false,
+      account: store.sanitizeAccountForUser(cfdAccount, adminSettings.accountClassificationVisibility),
+      brokerAuthority: 'trade_deriv',
+      officialDerivTradingEnabled: false,
     });
   } catch (err: any) {
     res.status(403).json({ error: err?.message || 'SSO login rejected.' });
   }
 });
 
+// Single-use browser redirect handoff from TRADE DERIV CFDs tab
+ssoRouter.get('/handoff', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+
+  const rawTicket = typeof req.query.ticket === 'string' ? req.query.ticket.trim() : '';
+  const returnTo = sanitizeSafeReturnPath(req.query.returnTo);
+
+  if (!rawTicket) {
+    res.status(400).send(
+      renderOAuthCallbackHtml({ ok: false, error: 'Missing single-use SSO handoff ticket.' })
+    );
+    return;
+  }
+
+  const redeemed = await redeemSingleUseSsoTicket(rawTicket);
+  if (!redeemed.ok) {
+    res.status(redeemed.status).send(
+      renderOAuthCallbackHtml({ ok: false, error: redeemed.error })
+    );
+    return;
+  }
+
+  try {
+    const { token } = await provisionSsoUserAndSession({
+      identity: redeemed.identity,
+      ipAddress: req.ip ?? null,
+      userAgent: req.headers['user-agent'] ?? null,
+    });
+    const secure = isSecureRequest(req);
+    appendSetCookie(
+      res,
+      serializeCookie(OAUTH_SESSION_COOKIE, token, {
+        maxAgeSeconds: SESSION_TTL_SECONDS,
+        path: '/',
+        httpOnly: true,
+        secure,
+        sameSite: secure ? 'None' : 'Lax',
+      })
+    );
+    res.redirect(302, returnTo);
+  } catch (err: any) {
+    res.status(403).send(
+      renderOAuthCallbackHtml({
+        ok: false,
+        error: err?.message ? String(err.message).slice(0, 140) : 'SSO handoff rejected.',
+      })
+    );
+  }
+});
+
 /**
- * Shared OAuth callback handler mounted at BOTH /auth/callback and /auth/callback/.
- * Always avoids 502/503/504 responses and never emits tokens in postMessage.
+ * Shared OAuth callback handler strictly for TRADE DERIV OIDC.
+ * Official Deriv OAuth tokens (token1/token2) are strictly ignored/rejected.
  */
 export async function handleOAuthCallback(req: Request, res: Response): Promise<void> {
   res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Referrer-Policy', 'no-referrer');
   const secure = isSecureRequest(req);
   const cookies = parseCookies(req.headers.cookie);
   const stateCookie = cookies[OAUTH_STATE_COOKIE];
 
-  // Single-use state cookie: clear immediately regardless of outcome
   clearCookie(res, OAUTH_STATE_COOKIE, '/auth/callback', secure);
 
   const errorParam = typeof req.query.error === 'string' ? req.query.error : '';
@@ -658,49 +781,30 @@ export async function handleOAuthCallback(req: Request, res: Response): Promise<
 
   const stateParam = typeof req.query.state === 'string' ? req.query.state : undefined;
   const stateCheck = verifyStateToken(stateParam, stateCookie);
-  if (!stateCheck.valid || !stateCheck.provider) {
+  if (!stateCheck.valid || stateCheck.provider !== 'trade_deriv_oidc') {
     res.status(400).send(
       renderOAuthCallbackHtml({
         ok: false,
-        error: 'Security check failed (invalid or expired OAuth state). Please try again.',
+        error: 'Security check failed (invalid or unsupported OAuth state). Use TRADE DERIV SSO.',
       })
     );
     return;
   }
 
   try {
-    let identity: VerifiedExternalIdentity;
-    if (stateCheck.provider === 'trade_deriv_oidc') {
-      const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
-      const redirectUri = buildRedirectUri();
-      if (!code || !redirectUri) {
-        res.status(400).send(
-          renderOAuthCallbackHtml({ ok: false, error: 'Missing authorization code or APP_URL.' })
-        );
-        return;
-      }
-      identity = await exchangeOidcCodeForIdentity({
-        code,
-        redirectUri,
-        codeVerifier: stateCheck.codeVerifier,
-      });
-    } else {
-      // Deriv official OAuth returns token1/acct1/cur1. Use token1 ONLY to verify identity, then discard immediately.
-      const derivToken =
-        typeof req.query.token1 === 'string'
-          ? req.query.token1
-          : typeof req.query.token2 === 'string'
-            ? req.query.token2
-            : '';
-      if (!derivToken) {
-        res.status(400).send(
-          renderOAuthCallbackHtml({ ok: false, error: 'Missing Deriv authorization token.' })
-        );
-        return;
-      }
-      identity = await verifyDerivIdentityOnly(derivToken);
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    const redirectUri = buildRedirectUri();
+    if (!code || !redirectUri) {
+      res.status(400).send(
+        renderOAuthCallbackHtml({ ok: false, error: 'Missing authorization code or APP_URL.' })
+      );
+      return;
     }
-
+    const identity = await exchangeOidcCodeForIdentity({
+      code,
+      redirectUri,
+      codeVerifier: stateCheck.codeVerifier,
+    });
     const { token } = await provisionSsoUserAndSession({
       identity,
       ipAddress: req.ip ?? null,
@@ -717,7 +821,6 @@ export async function handleOAuthCallback(req: Request, res: Response): Promise<
         sameSite: secure ? 'None' : 'Lax',
       })
     );
-
     res.status(200).send(renderOAuthCallbackHtml({ ok: true, provider: identity.provider }));
   } catch (err: any) {
     console.error('[SSO Callback] Error:', err?.message || err);
@@ -730,5 +833,4 @@ export async function handleOAuthCallback(req: Request, res: Response): Promise<
   }
 }
 
-// Export test helper for unit testing without live external Deriv network
-export { verifySignedSsoAssertion };
+export { verifySignedSsoAssertion, verifySignedSsoAssertionDetailed, sanitizeSafeReturnPath };
