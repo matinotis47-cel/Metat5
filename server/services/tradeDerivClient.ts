@@ -103,8 +103,8 @@ export const CANONICAL_TRADE_DERIV_PATHS: CanonicalTradeDerivPaths = {
   rolloverSwap: `${TRADE_DERIV_API_PREFIX}/rollover/swap`,
   allocations: `${TRADE_DERIV_API_PREFIX}/allocations`,
   withdrawals: `${TRADE_DERIV_API_PREFIX}/withdrawals`,
-  marginSync: `${TRADE_DERIV_API_PREFIX}/margin-sync`,
-  reconcile: `${TRADE_DERIV_API_PREFIX}/reconcile`,
+  marginSync: `${TRADE_DERIV_API_PREFIX}/accounts/{accountRef}/margin-sync`,
+  reconcile: `${TRADE_DERIV_API_PREFIX}/accounts/{accountRef}/reconcile`,
   ledger: `${TRADE_DERIV_API_PREFIX}/ledger`,
   reconciliationReports: `${TRADE_DERIV_API_PREFIX}/reconciliation/reports`,
 };
@@ -1734,21 +1734,29 @@ class TradeDerivS2SClient {
     });
   }
 
-  /** POST /api/integrations/metat5/margin-sync */
-  public async syncMargin(payload: Record<string, unknown>, idempotencyKey?: string) {
+  /** POST /api/integrations/metat5/accounts/:accountRef/margin-sync */
+  public async syncMargin(
+    accountRef: string,
+    payload: Record<string, unknown>,
+    idempotencyKey?: string
+  ) {
     return this.request<Record<string, unknown>>({
       method: 'POST',
-      path: CANONICAL_TRADE_DERIV_PATHS.marginSync,
+      path: fillPath(CANONICAL_TRADE_DERIV_PATHS.marginSync, { accountRef }),
       body: payload,
       idempotencyKey,
     });
   }
 
-  /** POST /api/integrations/metat5/reconcile */
-  public async reconcile(payload: Record<string, unknown>, idempotencyKey: string) {
+  /** POST /api/integrations/metat5/accounts/:accountRef/reconcile */
+  public async reconcile(
+    accountRef: string,
+    payload: Record<string, unknown>,
+    idempotencyKey: string
+  ) {
     return this.request<Record<string, unknown>>({
       method: 'POST',
-      path: CANONICAL_TRADE_DERIV_PATHS.reconcile,
+      path: fillPath(CANONICAL_TRADE_DERIV_PATHS.reconcile, { accountRef }),
       body: { ...payload, idempotencyKey },
       idempotencyKey,
     });
@@ -1788,11 +1796,12 @@ class TradeDerivS2SClient {
     return this.createWithdrawal(payload, payload.idempotencyKey);
   }
 
-  /** POST /api/integrations/metat5/reconcile */
+  /** POST /api/integrations/metat5/accounts/:accountRef/reconcile */
   public async notifyTradeSettlement(payload: {
     idempotencyKey: string;
     externalUserId: string;
     accountNumber: string;
+    accountRef?: string;
     eventType: string;
     symbol: string;
     ticketNumber: number;
@@ -1804,7 +1813,8 @@ class TradeDerivS2SClient {
     occurredAt: string;
     metadata?: Record<string, unknown>;
   }): Promise<{ ok: boolean; configured: boolean; error?: string }> {
-    const result = await this.reconcile(payload, payload.idempotencyKey);
+    const accountRef = payload.accountRef || payload.accountNumber || payload.externalUserId;
+    const result = await this.reconcile(accountRef, payload, payload.idempotencyKey);
     if (!result.ok) {
       return { ok: false, configured: result.configured, error: result.error };
     }

@@ -591,10 +591,34 @@ class TradeDerivWsClient {
           : typeof parsedJson.message === 'string'
             ? parsedJson.message
             : 'Broker WebSocket error';
+      const errCode = typeof parsedJson.code === 'string' ? parsedJson.code.trim().toUpperCase() : '';
       this.lastError = errMsg.slice(0, 160);
-      if (streamState && msgType === 'auth_error') {
-        streamState.authenticated = false;
-        streamState.token = null; // Trigger fresh stream JWT on reconnect
+      if (streamState) {
+        const isForbidden =
+          errCode === 'FORBIDDEN' ||
+          errCode === 'ACCOUNT_OWNERSHIP_VIOLATION' ||
+          errCode === 'ACCOUNT_ACCESS_DENIED';
+        const isAuthError =
+          msgType === 'auth_error' ||
+          errCode === 'INVALID_STREAM_TOKEN' ||
+          errCode === 'EXPIRED_STREAM_TOKEN' ||
+          errCode === 'UNAUTHORIZED' ||
+          errCode === 'AUTH_REQUIRED';
+        if (isForbidden) {
+          streamState.authenticated = false;
+          streamState.token = null;
+          streamState.running = false;
+          this.streams.delete(streamState.externalUserId);
+          if (streamState.ws && streamState.ws.readyState === WebSocket.OPEN) {
+            streamState.ws.close(4003, errCode || 'forbidden');
+          }
+        } else if (isAuthError) {
+          streamState.authenticated = false;
+          streamState.token = null; // Trigger fresh stream JWT on reconnect
+          if (streamState.ws && streamState.ws.readyState === WebSocket.OPEN) {
+            streamState.ws.close(4001, errCode || 'auth_error');
+          }
+        }
       }
       return { accepted: false, reason: 'broker_error' };
     }

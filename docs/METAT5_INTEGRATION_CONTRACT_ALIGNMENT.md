@@ -110,41 +110,40 @@ Mapping rules:
 
 | Method | Path | Client Method |
 |---|---|---|
-| `GET` | `/api/integrations/metat5/status` | `getStatus()` |
-| `POST` | `/api/integrations/metat5/status` | `updateStatus()` |
-| `GET` | `/api/integrations/metat5/config` | `getConfig()` |
-| `GET` | `/api/integrations/metat5/accounts` | `listAccounts()` |
-| `POST` | `/api/integrations/metat5/auth/verify-credentials` | `verifyCustomerCredentials()` |
-| `POST` | `/api/integrations/metat5/sso/tickets` | `createSsoTicket()` |
-| `POST` | `/api/integrations/metat5/sso/tickets/:ticketId/revoke` | `revokeSsoTicket()` |
-| `POST` | `/api/integrations/metat5/sso/redeem` | `redeemSsoCode()` |
-| `POST` | `/api/integrations/metat5/sso/revoke` | `revokeSsoSession()` |
-| `POST` | `/api/integrations/metat5/stream/token` | `requestStreamToken()` |
-| `POST` | `/api/integrations/metat5/accounts/:accountRef/stream-token` | `requestAccountStreamToken()` |
-| `GET` | `/api/integrations/metat5/instruments` | `getInstruments()` |
-| `GET` | `/api/integrations/metat5/instruments/:symbol` | `getInstrument()` |
-| `GET` | `/api/integrations/metat5/quotes` | `getQuotes()` |
-| `GET` | `/api/integrations/metat5/candles` | `getCandles()` |
-| `GET` | `/api/integrations/metat5/accounts/:accountRef` | `getAccountByRef()` |
-| `GET` | `/api/integrations/metat5/accounts/by-user/:externalUserId` | `getAccountByUser()` / `fetchAuthoritativeCfdAccount()` |
-| `GET` | `/api/integrations/metat5/accounts/:accountRef/snapshot` | `getAccountSnapshot()` / `fetchAuthoritativeCfdAccount()` |
-| `GET` | `/api/integrations/metat5/accounts/:accountRef/positions` | `fetchPositions()` |
-| `GET` | `/api/integrations/metat5/accounts/:accountRef/orders` | `fetchOrders()` |
-| `POST` | `/api/integrations/metat5/accounts/:accountRef/orders` | `createOrder()` (`Idempotency-Key`) |
-| `PATCH` | `/api/integrations/metat5/accounts/:accountRef/orders/:orderId` | `modifyOrder()` (`Idempotency-Key`) |
-| `POST` | `/api/integrations/metat5/accounts/:accountRef/orders/:orderId/cancel` | `cancelOrder()` (`Idempotency-Key`) |
-| `PATCH` | `/api/integrations/metat5/accounts/:accountRef/positions/:positionId` | `modifyPosition()` (`Idempotency-Key`) |
-| `POST` | `/api/integrations/metat5/accounts/:accountRef/positions/:positionId/close` | `closePosition()` (`Idempotency-Key`) |
-| `GET` | `/api/integrations/metat5/accounts/:accountRef/deals` | `fetchDeals()` |
-| `GET` | `/api/integrations/metat5/accounts/:accountRef/events` | `fetchEventsSince()` |
-| `POST` | `/api/integrations/metat5/accounts/:accountRef/risk-check` | `riskCheck()` |
-| `POST` | `/api/integrations/metat5/rollover/swap` | `triggerRolloverSwap()` (`Idempotency-Key`) |
-| `POST` | `/api/integrations/metat5/allocations` | `createAllocation()` (`Idempotency-Key`) |
-| `POST` | `/api/integrations/metat5/withdrawals` | `createWithdrawal()` (`Idempotency-Key`) |
-| `POST` | `/api/integrations/metat5/margin-sync` | `syncMargin()` |
-| `POST` | `/api/integrations/metat5/reconcile` | `reconcile()` / `notifyTradeSettlement()` (`Idempotency-Key`) |
-| `GET` | `/api/integrations/metat5/ledger` | `fetchLedger()` |
-| `GET` | `/api/integrations/metat5/reconciliation/reports` | `fetchReconciliationReports()` |
+| `GET` | `/api/integrations/metat5/status` | `getStatus()` (public read-only; live-verified `200`) |
+| `GET` | `/api/integrations/metat5/config` | `getConfig()` (requires customer auth on live TradeDeriv) |
+| `GET` | `/api/integrations/metat5/accounts` | `listAccounts()` (requires customer auth on live TradeDeriv) |
+| `POST` | `/api/integrations/metat5/auth/verify-credentials` | `verifyCustomerCredentials()` (HMAC S2S) |
+| `POST` | `/api/integrations/metat5/sso/tickets` | `createSsoTicket()` (requires customer auth on live TradeDeriv) |
+| `POST` | `/api/integrations/metat5/sso/tickets/:ticketId/revoke` | `revokeSsoTicket()` (requires customer auth on live TradeDeriv) |
+| `POST` | `/api/integrations/metat5/sso/redeem` | `redeemSsoCode()` (HMAC S2S) |
+| `POST` | `/api/integrations/metat5/sso/revoke` | `revokeSsoSession()` (HMAC S2S) |
+| `POST` | `/api/integrations/metat5/stream/token` | `requestStreamToken()` (HMAC S2S) |
+| `POST` | `/api/integrations/metat5/accounts/:accountRef/stream-token` | `requestAccountStreamToken()` (requires customer auth on live TradeDeriv) |
+| `GET` | `/api/integrations/metat5/instruments` | `getInstruments()` (HMAC S2S) |
+| `GET` | `/api/integrations/metat5/instruments/:symbol` | `getInstrument()` (HMAC S2S) |
+| `GET` | `/api/integrations/metat5/quotes` | `getQuotes()` (HMAC S2S) |
+| `GET` | `/api/integrations/metat5/candles` | `getCandles()` (HMAC S2S) |
+| `GET` | `/api/integrations/metat5/accounts/:accountRef` | `getAccountByRef()` (HMAC S2S) |
+| `GET` | `/api/integrations/metat5/accounts/by-user/:externalUserId` | `getAccountByUser()` / `fetchAuthoritativeCfdAccount()` (HMAC S2S) |
+| `GET` | `/api/integrations/metat5/accounts/:accountRef/snapshot` | `getAccountSnapshot()` / `fetchAuthoritativeCfdAccount()` (HMAC S2S) |
+| `GET` | `/api/integrations/metat5/accounts/:accountRef/positions` | `fetchPositions()` (HMAC S2S) |
+| `GET` | `/api/integrations/metat5/accounts/:accountRef/orders` | `fetchOrders()` (HMAC S2S) |
+| `POST` | `/api/integrations/metat5/accounts/:accountRef/orders` | `createOrder()` (`Idempotency-Key`, HMAC S2S) |
+| `PATCH` | `/api/integrations/metat5/accounts/:accountRef/orders/:orderId` | `modifyOrder()` (`Idempotency-Key`, HMAC S2S) |
+| `POST` | `/api/integrations/metat5/accounts/:accountRef/orders/:orderId/cancel` | `cancelOrder()` (`Idempotency-Key`, HMAC S2S) |
+| `PATCH` | `/api/integrations/metat5/accounts/:accountRef/positions/:positionId` | `modifyPosition()` (`Idempotency-Key`, HMAC S2S) |
+| `POST` | `/api/integrations/metat5/accounts/:accountRef/positions/:positionId/close` | `closePosition()` (`Idempotency-Key`, HMAC S2S) |
+| `GET` | `/api/integrations/metat5/accounts/:accountRef/deals` | `fetchDeals()` (HMAC S2S) |
+| `GET` | `/api/integrations/metat5/accounts/:accountRef/events` | `fetchEventsSince()` (HMAC S2S) |
+| `POST` | `/api/integrations/metat5/accounts/:accountRef/risk-check` | `riskCheck()` (HMAC S2S) |
+| `POST` | `/api/integrations/metat5/rollover/swap` | `triggerRolloverSwap()` (`Idempotency-Key`, HMAC S2S) |
+| `POST` | `/api/integrations/metat5/allocations` | `createAllocation()` (requires customer auth on live TradeDeriv) |
+| `POST` | `/api/integrations/metat5/withdrawals` | `createWithdrawal()` (requires customer auth on live TradeDeriv) |
+| `POST` | `/api/integrations/metat5/accounts/:accountRef/margin-sync` | `syncMargin()` (HMAC S2S) |
+| `POST` | `/api/integrations/metat5/accounts/:accountRef/reconcile` | `reconcile()` / `notifyTradeSettlement()` (`Idempotency-Key`, HMAC S2S) |
+| `GET` | `/api/integrations/metat5/ledger` | `fetchLedger()` (requires customer auth on live TradeDeriv) |
+| `GET` | `/api/integrations/metat5/reconciliation/reports` | `fetchReconciliationReports()` (HMAC S2S) |
 
 ---
 
