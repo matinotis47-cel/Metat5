@@ -113,8 +113,8 @@ export const KNOWN_BROKERS: SeedBrokerDef[] = [
   {
     id: '20000000-0000-0000-0000-000000000009',
     code: 'deriv_svg',
-    name: 'Deriv (SVG) LLC',
-    company: 'DerivSVG',
+    name: 'DERIV SVG LLC',
+    company: 'DERIV SVG LLC',
     adapterType: 'metaapi',
     website: 'https://deriv.com',
     requiresApiCredentials: true,

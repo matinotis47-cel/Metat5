@@ -4028,6 +4028,7 @@ test('TRADE DERIV CFD integration: zero Deriv OAuth, migration 0012, S2S HMAC au
       externalUserId: extUserId,
       idempotencyKey: `alloc-init-${extUserId}`,
       externalTransferId: `td-tx-init-${extUserId}`,
+      metat5AccountRef: `mt5-ref-${extUserId}`,
       amount: 500,
       currency: 'USD',
       notes: 'Initial wallet-to-CFD allocation',

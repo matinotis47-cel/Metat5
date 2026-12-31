@@ -338,6 +338,7 @@ class TradeDerivWsClient {
     const fresh = await tradeDerivClient.requestStreamToken({
       externalUserId: s.externalUserId,
       accountRef: s.accountRef,
+      metat5AccountRef: s.accountRef,
       cfdAccountId: s.cfdAccountId,
       accountNumber: s.accountNumber,
     });
@@ -398,6 +399,7 @@ class TradeDerivWsClient {
       const issued = await tradeDerivClient.requestStreamToken({
         externalUserId: s.externalUserId,
         accountRef: s.accountRef,
+        metat5AccountRef: s.accountRef,
         cfdAccountId: s.cfdAccountId,
         accountNumber: s.accountNumber,
       });
@@ -712,6 +714,34 @@ class TradeDerivWsClient {
         if (a.currency !== undefined) patch.currency = a.currency.toUpperCase();
 
         await store.updateAccount(link.accountId, patch as any);
+      }
+      if (
+        (msgType === 'allocation:completed' || msgType === 'withdrawal:completed') &&
+        tradeDerivClient.isConfigured()
+      ) {
+        void tradeDerivClient
+          .fetchAuthoritativeCfdAccount(eventExternalUserId, link.metat5AccountRef ?? undefined)
+          .then(async (remote) => {
+            if (!remote.ok) return;
+            const snap = remote.snapshot;
+            await store.syncTradeDerivAccountSnapshot({
+              accountId: link.accountId,
+              externalUserId: eventExternalUserId,
+              metat5AccountRef: snap.metat5AccountRef ?? snap.accountRef,
+              cfdAccountId: snap.cfdAccountId,
+              accountNumber: snap.accountNumber,
+              fullName: snap.fullName,
+              serverName: snap.serverName,
+              serverRegion: snap.serverRegion,
+              marginMode: snap.marginMode,
+              accountEnv: snap.accountEnv,
+              currency: snap.currency,
+              balance: snap.allocatedBalance,
+              withdrawableAmount: snap.availableBalance ?? snap.freeMargin,
+              marginReserved: snap.reservedMargin ?? snap.usedMargin,
+            });
+          })
+          .catch(() => {});
       }
     }
 

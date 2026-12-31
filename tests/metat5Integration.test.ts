@@ -1,0 +1,589 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import express from 'express';
+import { store } from '../server/services/store.ts';
+import { generateId, hashPassword, signToken } from '../server/services/crypto.ts';
+import { tradeDerivClient } from '../server/services/tradeDerivClient.ts';
+import { tradingRouter } from '../server/routes/trading.ts';
+import { tradeDerivRouter } from '../server/routes/tradeDeriv.ts';
+import { tradeDerivWsClient } from '../server/services/tradeDerivWsClient.ts';
+
+function sha256Hex(raw: string): string {
+  return crypto.createHash('sha256').update(raw).digest('hex');
+}
+
+function buildHmacHeaders(params: {
+  secret: string;
+  keyId: string;
+  method: string;
+  pathWithQuery: string;
+  rawBody: string;
+  idempotencyKey?: string;
+}) {
+  const ts = String(Math.floor(Date.now() / 1000));
+  const nonce = `testnonce_${crypto.randomBytes(16).toString('hex')}`;
+  const canonical = `${params.method.toUpperCase()}\n${params.pathWithQuery}\n${ts}\n${nonce}\n${sha256Hex(params.rawBody)}`;
+  const sig = crypto.createHmac('sha256', params.secret).update(canonical).digest('hex');
+  return {
+    'Content-Type': 'application/json',
+    'X-MetaT5-Key-Id': params.keyId,
+    'X-MetaT5-Timestamp': ts,
+    'X-MetaT5-Nonce': nonce,
+    'X-MetaT5-Signature': `v1=${sig}`,
+    ...(params.idempotencyKey ? { 'Idempotency-Key': params.idempotencyKey } : {}),
+  };
+}
+
+async function createAuthedTrader(label: string) {
+  const email = `integ_${label}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}@example.test`;
+  const user = await store.createUser({
+    email,
+    fullName: `Trader ${label}`,
+    passwordHash: hashPassword('StrongPass!234'),
+    roleName: 'trader',
+    status: 'active',
+    authProvider: 'trade_deriv_oidc',
+    externalUserId: `td_user_${label}_${generateId().slice(0, 8)}`,
+    externalEmail: email,
+    ssoLinkedAt: new Date().toISOString(),
+  });
+  const jti = generateId();
+  await store.createSession({
+    userId: user.id,
+    tokenJti: jti,
+    isAdminSession: false,
+    ipAddress: '127.0.0.1',
+    userAgent: 'metat5-integration-test',
+    expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+  });
+  const token = signToken(
+    { sub: user.id, email: user.email, role: user.roleName, jti, isAdmin: false },
+    3600
+  );
+  return { user, token, jti };
+}
+
+describe('METAT5 <-> TRADE DERIV (DERIV SVG LLC) Integration Suite', () => {
+  const HMAC_SECRET = 'test_s2s_hmac_secret_32bytes_minimum_value_0123456789';
+  const KEY_ID = 'metat5-test-key';
+
+  const HTTPS_BROKER_ORIGIN = 'https://app.dqianalyser.site';
+  const originalFetch = globalThis.fetch;
+  let appServer: http.Server;
+  let appUrl = '';
+
+  const brokerState: {
+    snapshots: Map<string, Record<string, any>>;
+    receivedTransfers: Array<{ path: string; body: any; headers: Headers }>;
+    nextTransferStatus: number;
+    nextTransferError: string;
+    omitMetat5RefInSnapshot: boolean;
+  } = {
+    snapshots: new Map(),
+    receivedTransfers: [],
+    nextTransferStatus: 200,
+    nextTransferError: '',
+    omitMetat5RefInSnapshot: false,
+  };
+
+  const savedEnv: Record<string, string | undefined> = {};
+
+  before(async () => {
+    savedEnv.TRADEDERIV_BASE_URL = process.env.TRADEDERIV_BASE_URL;
+    savedEnv.METAT5_HMAC_SECRET = process.env.METAT5_HMAC_SECRET;
+    savedEnv.METAT5_SERVICE_KEY_ID = process.env.METAT5_SERVICE_KEY_ID;
+    savedEnv.TRADE_DERIV_S2S_SECRET = process.env.TRADE_DERIV_S2S_SECRET;
+    savedEnv.TRADE_DERIV_API_BASE_URL = process.env.TRADE_DERIV_API_BASE_URL;
+
+    process.env.TRADEDERIV_BASE_URL = HTTPS_BROKER_ORIGIN;
+    process.env.TRADE_DERIV_API_BASE_URL = HTTPS_BROKER_ORIGIN;
+    process.env.METAT5_HMAC_SECRET = HMAC_SECRET;
+    process.env.TRADE_DERIV_S2S_SECRET = HMAC_SECRET;
+    process.env.METAT5_SERVICE_KEY_ID = KEY_ID;
+    tradeDerivClient.resetCircuitBreaker();
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (!urlStr.startsWith(`${HTTPS_BROKER_ORIGIN}/`)) {
+        return originalFetch(input, init);
+      }
+
+      const url = new URL(urlStr);
+      const method = (init?.method || 'GET').toUpperCase();
+      const rawBody = typeof init?.body === 'string' ? init.body : '';
+      const headers = new Headers(init?.headers);
+
+      // GET /api/integrations/metat5/accounts/by-user/:externalUserId
+      const byUserMatch = url.pathname.match(/^\/api\/integrations\/metat5\/accounts\/by-user\/([^/]+)$/);
+      if (method === 'GET' && byUserMatch) {
+        const extId = decodeURIComponent(byUserMatch[1]);
+        const snap = brokerState.snapshots.get(extId);
+        if (!snap) {
+          return new Response(JSON.stringify({ error: 'Account not found on TRADE DERIV' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        const copy = { ...snap };
+        if (brokerState.omitMetat5RefInSnapshot) {
+          delete copy.accountRef;
+          delete copy.metat5AccountRef;
+          delete copy.metat5_account_ref;
+        }
+        return new Response(JSON.stringify({ ok: true, account: copy }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      // GET /api/integrations/metat5/accounts/:accountRef/snapshot
+      const snapMatch = url.pathname.match(/^\/api\/integrations\/metat5\/accounts\/([^/]+)\/snapshot$/);
+      if (method === 'GET' && snapMatch) {
+        const ref = decodeURIComponent(snapMatch[1]);
+        const found = [...brokerState.snapshots.values()].find(
+          (s) => s.metat5AccountRef === ref || s.accountRef === ref
+        );
+        if (!found) {
+          return new Response(JSON.stringify({ error: 'Snapshot not found' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true, snapshot: found }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      // POST /api/integrations/metat5/allocations or /withdrawals
+      if (
+        method === 'POST' &&
+        (url.pathname === '/api/integrations/metat5/allocations' ||
+          url.pathname === '/api/integrations/metat5/withdrawals')
+      ) {
+        const body = rawBody ? JSON.parse(rawBody) : {};
+        brokerState.receivedTransfers.push({ path: url.pathname, body, headers });
+
+        if (!body.metat5_account_ref && !body.metat5AccountRef) {
+          return new Response(
+            JSON.stringify({
+              error: 'null value in column "metat5_account_ref" of relation "cfd_transfers"',
+            }),
+            { status: 422, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (brokerState.nextTransferStatus >= 400) {
+          return new Response(
+            JSON.stringify({ error: brokerState.nextTransferError || 'Upstream rejection' }),
+            { status: brokerState.nextTransferStatus, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        const extId = String(body.externalUserId);
+        const snap = brokerState.snapshots.get(extId);
+        const amt = Number(body.amount);
+        if (snap) {
+          if (url.pathname.endsWith('/allocations')) {
+            snap.walletBalance = Number((Number(snap.walletBalance) - amt).toFixed(2));
+            snap.allocatedBalance = Number((Number(snap.allocatedBalance) + amt).toFixed(2));
+            snap.availableBalance = snap.allocatedBalance;
+            snap.freeMargin = snap.allocatedBalance;
+            snap.equity = snap.allocatedBalance;
+          } else {
+            snap.allocatedBalance = Number((Number(snap.allocatedBalance) - amt).toFixed(2));
+            snap.walletBalance = Number((Number(snap.walletBalance) + amt).toFixed(2));
+            snap.availableBalance = snap.allocatedBalance;
+            snap.freeMargin = snap.allocatedBalance;
+            snap.equity = snap.allocatedBalance;
+          }
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            transfer: {
+              id: `td_tx_${crypto.randomBytes(6).toString('hex')}`,
+              status: 'completed',
+              metat5_account_ref: body.metat5_account_ref,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response(JSON.stringify({ error: 'Not found' }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const app = express();
+    app.use(
+      express.json({
+        verify: (req: any, _res, buf) => {
+          req.rawBody = buf.toString('utf8');
+        },
+      })
+    );
+    app.use('/api/trading', tradingRouter);
+    app.use('/api/trade-deriv', tradeDerivRouter);
+
+    appServer = http.createServer(app);
+    await new Promise<void>((resolve) => appServer.listen(0, '127.0.0.1', resolve));
+    const aAddr = appServer.address() as { port: number };
+    appUrl = `http://127.0.0.1:${aAddr.port}`;
+  });
+
+  after(async () => {
+    globalThis.fetch = originalFetch;
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await new Promise<void>((resolve) => appServer.close(() => resolve()));
+  });
+
+  it('rejects transfers fail-closed (422) when required metat5_account_ref is missing', async () => {
+    const { user, token } = await createAuthedTrader('missing_ref');
+    const extId = user.externalUserId!;
+    const { account } = await store.ensureTradeDerivCfdAccountForUser({
+      userId: user.id,
+      externalUserId: extId,
+      displayName: user.fullName,
+      currency: 'USD',
+    });
+
+    brokerState.snapshots.set(extId, {
+      externalUserId: extId,
+      customerRef: extId,
+      accountNumber: '62599901',
+      currency: 'USD',
+      allocatedBalance: 100,
+      walletBalance: 250,
+      serverName: 'DerivSVG-Server',
+      serverRegion: 'Singapore',
+    });
+    brokerState.omitMetat5RefInSnapshot = true;
+
+    const directFail = await tradeDerivClient.executeAuthoritativeTransfer({
+      externalUserId: extId,
+      direction: 'allocation_in',
+      amount: 25,
+      currency: 'USD',
+      idempotencyKey: `idem_missing_${generateId().slice(0, 10)}`,
+      sourceAccountRef: `wallet:real:${extId}`,
+      destinationAccountRef: '',
+      metat5AccountRef: '',
+    });
+    assert.equal(directFail.ok, false);
+    assert.equal(directFail.status, 422);
+
+    const res = await fetch(`${appUrl}/api/trading/transfers`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'Idempotency-Key': `idem_http_miss_${generateId().slice(0, 10)}`,
+      },
+      body: JSON.stringify({
+        direction: 'allocation_in',
+        sourceAccountId: `wallet:real:${extId}`,
+        destinationAccountId: account.id,
+        amount: 25,
+        currency: 'USD',
+      }),
+    });
+    brokerState.omitMetat5RefInSnapshot = false;
+    assert.equal(res.status, 422);
+    const body = (await res.json()) as any;
+    assert.match(String(body.error), /metat5_account_ref/i);
+  });
+
+  it('persists metat5_account_ref across account re-fetch, executes Wallet -> CFD and CFD -> Wallet transfers, enforces idempotency and duplicate protection', async () => {
+    brokerState.receivedTransfers.length = 0;
+    const { user, token } = await createAuthedTrader('full_flow');
+    const extId = user.externalUserId!;
+    const metat5Ref = `mt5_ref_${generateId().slice(0, 8)}`;
+    const walletRef = `wal_ref_${generateId().slice(0, 8)}`;
+
+    const { account } = await store.ensureTradeDerivCfdAccountForUser({
+      userId: user.id,
+      externalUserId: extId,
+      displayName: 'DANIEL TEST TRADER',
+      currency: 'USD',
+    });
+
+    brokerState.snapshots.set(extId, {
+      externalUserId: extId,
+      customerRef: extId,
+      metat5AccountRef: metat5Ref,
+      accountRef: metat5Ref,
+      cfdAccountId: `cfd_${generateId().slice(0, 8)}`,
+      accountNumber: '62593243',
+      walletAccountRef: walletRef,
+      walletBalance: 500,
+      allocatedBalance: 100,
+      availableBalance: 100,
+      freeMargin: 100,
+      equity: 100,
+      currency: 'USD',
+      fullName: 'DANIEL TEST TRADER',
+      serverName: 'DerivSVG-Server',
+      serverRegion: 'Singapore',
+      marginMode: 'Hedge',
+      accountEnv: 'real',
+    });
+
+    // 1) Context endpoint resolves and persists missing metat5AccountRef
+    const ctxRes = await fetch(`${appUrl}/api/trading/transfers/context?accountId=${account.id}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(ctxRes.status, 200);
+    const ctxData = (await ctxRes.json()) as any;
+    assert.equal(ctxData.brokerName, 'DERIV SVG LLC');
+    assert.equal(ctxData.metat5AccountRef, metat5Ref);
+    assert.equal(ctxData.walletBalance, 500);
+    assert.equal(ctxData.missingRefs.length, 0);
+
+    // Reload from store to prove persistence across reloads / re-logins
+    const reloaded = await store.getAccountById(account.id);
+    assert.equal(reloaded?.metat5AccountRef, metat5Ref);
+    assert.equal(reloaded?.brokerName, 'DERIV SVG LLC');
+    assert.equal(reloaded?.serverRegion, 'Singapore');
+    assert.equal(reloaded?.accountNumber, '62593243');
+
+    // 2) Wallet -> CFD transfer (200 USD)
+    const allocIdem = `idem_alloc_${generateId().slice(0, 12)}`;
+    const allocRes = await fetch(`${appUrl}/api/trading/transfers`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'Idempotency-Key': allocIdem,
+      },
+      body: JSON.stringify({
+        direction: 'allocation_in',
+        sourceAccountId: `wallet:real:${extId}`,
+        destinationAccountId: account.id,
+        amount: 200,
+        currency: 'USD',
+      }),
+    });
+    assert.equal(allocRes.status, 200);
+    const allocBody = (await allocRes.json()) as any;
+    assert.equal(allocBody.ok, true);
+    assert.equal(allocBody.account.balance, 300);
+    assert.equal(allocBody.walletBalance, 300);
+
+    // Assert exact wire payload sent to TRADE DERIV
+    const sentAlloc = brokerState.receivedTransfers[0];
+    assert.equal(sentAlloc.path, '/api/integrations/metat5/allocations');
+    assert.equal(sentAlloc.body.metat5_account_ref, metat5Ref);
+    assert.equal(sentAlloc.body.source_account_ref, walletRef);
+    assert.equal(sentAlloc.body.destination_account_ref, metat5Ref);
+    assert.equal(sentAlloc.body.customer_ref, extId);
+    assert.equal(sentAlloc.body.idempotencyKey, allocIdem);
+
+    // 3) Duplicate idempotent retry must NOT double-credit or call upstream twice
+    const dupRes = await fetch(`${appUrl}/api/trading/transfers`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'Idempotency-Key': allocIdem,
+      },
+      body: JSON.stringify({
+        direction: 'allocation_in',
+        sourceAccountId: `wallet:real:${extId}`,
+        destinationAccountId: account.id,
+        amount: 200,
+        currency: 'USD',
+      }),
+    });
+    assert.equal(dupRes.status, 200);
+    const dupBody = (await dupRes.json()) as any;
+    assert.equal(dupBody.duplicate, true);
+    assert.equal(brokerState.receivedTransfers.length, 1);
+
+    // 4) CFD -> Wallet transfer (75 USD)
+    const wdrIdem = `idem_wdr_${generateId().slice(0, 12)}`;
+    const wdrRes = await fetch(`${appUrl}/api/trading/transfers`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'Idempotency-Key': wdrIdem,
+      },
+      body: JSON.stringify({
+        direction: 'withdrawal_out',
+        sourceAccountId: account.id,
+        destinationAccountId: `wallet:real:${extId}`,
+        amount: 75,
+        currency: 'USD',
+      }),
+    });
+    assert.equal(wdrRes.status, 200);
+    const wdrBody = (await wdrRes.json()) as any;
+    assert.equal(wdrBody.ok, true);
+    assert.equal(wdrBody.account.balance, 225);
+    assert.equal(wdrBody.walletBalance, 375);
+    assert.equal(wdrBody.transfers.length, 2);
+
+    const sentWdr = brokerState.receivedTransfers[1];
+    assert.equal(sentWdr.path, '/api/integrations/metat5/withdrawals');
+    assert.equal(sentWdr.body.metat5_account_ref, metat5Ref);
+    assert.equal(sentWdr.body.source_account_ref, metat5Ref);
+    assert.equal(sentWdr.body.destination_account_ref, walletRef);
+  });
+
+  it('rejects failed upstream API responses without mutating local balance and blocks invalid/cross-env transfers', async () => {
+    const { user, token } = await createAuthedTrader('validation');
+    const extId = user.externalUserId!;
+    const metat5Ref = `mt5_val_${generateId().slice(0, 8)}`;
+
+    const { account } = await store.ensureTradeDerivCfdAccountForUser({
+      userId: user.id,
+      externalUserId: extId,
+      displayName: user.fullName,
+      currency: 'USD',
+      metat5AccountRef: metat5Ref,
+      initialBalance: 100,
+    });
+    brokerState.snapshots.set(extId, {
+      externalUserId: extId,
+      customerRef: extId,
+      metat5AccountRef: metat5Ref,
+      accountNumber: '62593244',
+      walletAccountRef: `wal_${extId}`,
+      walletBalance: 200,
+      allocatedBalance: 100,
+      availableBalance: 100,
+      freeMargin: 100,
+      currency: 'USD',
+      accountEnv: 'real',
+    });
+
+    // Cross-environment Real <-> Demo transfer must be blocked (403)
+    const crossRes = await fetch(`${appUrl}/api/trading/transfers`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'Idempotency-Key': `idem_cross_${generateId().slice(0, 10)}`,
+      },
+      body: JSON.stringify({
+        sourceAccountId: `wallet:demo:${extId}`,
+        destinationAccountId: account.id,
+        amount: 10,
+        currency: 'USD',
+      }),
+    });
+    assert.equal(crossRes.status, 403);
+
+    // Same source and destination must be rejected (400)
+    const sameRes = await fetch(`${appUrl}/api/trading/transfers`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'Idempotency-Key': `idem_same_${generateId().slice(0, 10)}`,
+      },
+      body: JSON.stringify({
+        sourceAccountId: account.id,
+        destinationAccountId: account.id,
+        amount: 10,
+        currency: 'USD',
+      }),
+    });
+    assert.equal(sameRes.status, 400);
+
+    // Currency mismatch must be rejected (400)
+    const curRes = await fetch(`${appUrl}/api/trading/transfers`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'Idempotency-Key': `idem_cur_${generateId().slice(0, 10)}`,
+      },
+      body: JSON.stringify({
+        sourceAccountId: `wallet:real:${extId}`,
+        destinationAccountId: account.id,
+        amount: 10,
+        currency: 'EUR',
+      }),
+    });
+    assert.equal(curRes.status, 400);
+
+    // Upstream 500 failure must NOT mutate local balance
+    brokerState.nextTransferStatus = 500;
+    brokerState.nextTransferError = 'Simulated TRADE DERIV failure';
+    const failRes = await fetch(`${appUrl}/api/trading/transfers`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'Idempotency-Key': `idem_fail_${generateId().slice(0, 10)}`,
+      },
+      body: JSON.stringify({
+        sourceAccountId: `wallet:real:${extId}`,
+        destinationAccountId: account.id,
+        amount: 50,
+        currency: 'USD',
+      }),
+    });
+    brokerState.nextTransferStatus = 200;
+    brokerState.nextTransferError = '';
+    assert.equal(failRes.status, 500);
+    const unchanged = await store.getAccountById(account.id);
+    assert.equal(unchanged?.balance, 100);
+  });
+
+  it('validates inbound S2S allocations require metat5_account_ref and keeps user session active across WS disconnects', async () => {
+    const { user, jti } = await createAuthedTrader('s2s_ws');
+    const extId = user.externalUserId!;
+    await store.ensureTradeDerivCfdAccountForUser({
+      userId: user.id,
+      externalUserId: extId,
+      displayName: user.fullName,
+      currency: 'USD',
+    });
+
+    // Inbound allocation without metat5_account_ref must fail closed (422)
+    const rawMissing = JSON.stringify({
+      externalUserId: extId,
+      idempotencyKey: `s2s_miss_${generateId().slice(0, 10)}`,
+      amount: 40,
+      currency: 'USD',
+    });
+    const missRes = await fetch(`${appUrl}/api/trade-deriv/allocations`, {
+      method: 'POST',
+      headers: buildHmacHeaders({
+        secret: HMAC_SECRET,
+        keyId: KEY_ID,
+        method: 'POST',
+        pathWithQuery: '/api/trade-deriv/allocations',
+        rawBody: rawMissing,
+      }),
+      body: rawMissing,
+    });
+    assert.equal(missRes.status, 422);
+
+    // Stopping WS stream must NEVER revoke the authenticated user session
+    tradeDerivWsClient.stopUserStream(extId);
+    const session = await store.getSessionByJti(jti);
+    assert.ok(session);
+    assert.equal(session.revokedAt, null);
+  });
+
+  it('verifies AccountManagementScreen renders exact DERIV SVG LLC and real Access Server region without repeating serverName', () => {
+    const filePath = path.resolve(process.cwd(), 'src/components/auth/AccountManagementScreen.tsx');
+    const src = fs.readFileSync(filePath, 'utf8');
+    assert.match(src, /DERIV SVG LLC/);
+    assert.match(src, /Access Server - \$\{region\}, \$\{mode\}/);
+    assert.doesNotMatch(src, /Access Server - \{activeAccount\.serverName\}, Hedge/);
+    assert.match(src, /TransferModal/);
+  });
+});

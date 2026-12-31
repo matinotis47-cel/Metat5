@@ -530,11 +530,18 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         method: 'POST',
       });
       if (res.ok) {
+        setPositions([]);
+        setOrders([]);
+        setHistory([]);
+        setActiveAccount((prev) => {
+          const found = accounts.find((a) => a.id === accountId);
+          return found ? { ...found, isSelected: true } : prev;
+        });
         await refreshAccounts();
         await refreshTradingState();
       }
     },
-    [apiFetch, refreshAccounts, refreshTradingState]
+    [apiFetch, accounts, refreshAccounts, refreshTradingState]
   );
 
   // WebSocket real-time streaming + fallback polling when WS unavailable (e.g. Vercel serverless)

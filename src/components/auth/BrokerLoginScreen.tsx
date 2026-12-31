@@ -11,7 +11,7 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { useTerminal } from '../../context/TerminalContext';
-import type { BrokerItem, BrokerServerItem } from '../../types/mt5';
+import type { AdapterType, BrokerItem, BrokerServerItem } from '../../types/mt5';
 import { getBrokerBadge } from '../mt5/NavigationDrawer';
 
 function findMatchingServer(broker: BrokerItem, query: string): BrokerServerItem | undefined {
@@ -39,9 +39,7 @@ export const BrokerLoginScreen: React.FC = () => {
   const [customBrokerName, setCustomBrokerName] = useState('');
   const [customServerName, setCustomServerName] = useState('');
   const [platform, setPlatform] = useState<'mt4' | 'mt5'>('mt5');
-  const [connectionMode, setConnectionMode] = useState<
-    'paper_clearing' | 'metaapi' | 'oanda' | 'alpaca'
-  >('paper_clearing');
+  const [connectionMode, setConnectionMode] = useState<AdapterType>('paper_clearing');
 
   const [accountNumber, setAccountNumber] = useState('');
   const [accountName, setAccountName] = useState('');

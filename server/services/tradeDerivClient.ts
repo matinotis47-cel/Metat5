@@ -798,9 +798,13 @@ export function requireTradeDerivS2S(req: Request, res: Response, next: NextFunc
 
 export interface AuthoritativeCfdAccountSnapshot {
   externalUserId: string;
+  customerRef?: string;
   accountRef?: string;
+  metat5AccountRef?: string;
   cfdAccountId?: string;
   accountNumber?: string;
+  walletAccountRef?: string;
+  walletBalance?: number;
   currency: string;
   allocatedBalance: number;
   availableBalance?: number;
@@ -813,6 +817,12 @@ export interface AuthoritativeCfdAccountSnapshot {
   realizedPnl?: number;
   email?: string;
   fullName?: string;
+  serverName?: string;
+  serverRegion?: string;
+  marginMode?: string;
+  isVirtual?: boolean;
+  accountEnv?: 'real' | 'demo';
+  status?: string;
   leverage?: number;
   updatedAt?: string;
 }
@@ -1202,6 +1212,7 @@ class TradeDerivS2SClient {
   public async requestStreamToken(params: {
     externalUserId: string;
     accountRef?: string;
+    metat5AccountRef?: string;
     cfdAccountId?: string;
     accountNumber?: string;
   }) {
@@ -1215,13 +1226,14 @@ class TradeDerivS2SClient {
       };
     }
 
+    const resolvedRef = params.metat5AccountRef || params.accountRef;
     const result = await this.request<Record<string, any>>({
       method: 'POST',
       path: cfg.streamTokenPath,
       body: {
         externalUserId: params.externalUserId,
         userId: params.externalUserId,
-        ...(params.accountRef ? { accountRef: params.accountRef } : {}),
+        ...(resolvedRef ? { accountRef: resolvedRef, metat5AccountRef: resolvedRef, metat5_account_ref: resolvedRef } : {}),
         ...(params.cfdAccountId ? { cfdAccountId: params.cfdAccountId } : {}),
         ...(params.accountNumber ? { accountNumber: params.accountNumber } : {}),
       },
@@ -1546,15 +1558,82 @@ class TradeDerivS2SClient {
       return n !== undefined ? Number(n.toFixed(2)) : undefined;
     };
 
+    const wallet =
+      root.wallet && typeof root.wallet === 'object'
+        ? root.wallet
+        : data.wallet && typeof data.wallet === 'object'
+          ? data.wallet
+          : undefined;
+    const rawAccountRef = readOptionalString(
+      data.metat5AccountRef ??
+        data.metat5_account_ref ??
+        data.accountRef ??
+        data.account_ref ??
+        root.metat5AccountRef ??
+        root.metat5_account_ref ??
+        root.accountRef ??
+        root.account_ref
+    );
+    const rawIsVirtual =
+      typeof data.isVirtual === 'boolean'
+        ? data.isVirtual
+        : typeof data.is_virtual === 'boolean'
+          ? data.is_virtual
+          : String(data.accountEnv ?? data.account_env ?? data.accountType ?? data.account_type ?? '').toLowerCase() === 'demo'
+            ? true
+            : String(data.accountEnv ?? data.account_env ?? data.accountType ?? data.account_type ?? '').toLowerCase() === 'real'
+              ? false
+              : undefined;
+    const accountEnv: 'real' | 'demo' | undefined =
+      rawIsVirtual === true ? 'demo' : rawIsVirtual === false ? 'real' : undefined;
+
     return {
       ok: true,
       configured: true,
       snapshot: {
-        externalUserId: String(data.externalUserId ?? data.external_user_id ?? data.userId ?? externalUserId),
-        accountRef: readOptionalString(data.accountRef ?? data.account_ref),
-        cfdAccountId: readOptionalString(data.cfdAccountId ?? data.cfd_account_id),
-        accountNumber: readOptionalString(data.accountNumber ?? data.account_number),
-        currency: String(data.currency ?? 'USD').toUpperCase().slice(0, 8),
+        externalUserId: String(
+          data.externalUserId ??
+            data.external_user_id ??
+            data.userId ??
+            root.externalUserId ??
+            externalUserId
+        ),
+        customerRef: readOptionalString(
+          data.customerRef ??
+            data.customer_ref ??
+            root.customerRef ??
+            root.customer_ref ??
+            data.externalUserId ??
+            data.external_user_id ??
+            externalUserId
+        ),
+        accountRef: rawAccountRef,
+        metat5AccountRef: rawAccountRef,
+        cfdAccountId: readOptionalString(
+          data.cfdAccountId ?? data.cfd_account_id ?? root.cfdAccountId ?? root.cfd_account_id
+        ),
+        accountNumber: readOptionalString(
+          data.accountNumber ?? data.account_number ?? data.login ?? root.accountNumber ?? root.account_number
+        ),
+        walletAccountRef: readOptionalString(
+          wallet?.accountRef ??
+            wallet?.account_ref ??
+            wallet?.id ??
+            data.walletAccountRef ??
+            data.wallet_account_ref ??
+            root.walletAccountRef ??
+            root.wallet_account_ref
+        ),
+        walletBalance: numOpt(
+          wallet?.availableBalance ??
+            wallet?.available_balance ??
+            wallet?.balance ??
+            data.walletBalance ??
+            data.wallet_balance ??
+            root.walletBalance ??
+            root.wallet_balance
+        ),
+        currency: String(data.currency ?? root.currency ?? 'USD').toUpperCase().slice(0, 8),
         allocatedBalance: Number(numericBal.toFixed(2)),
         availableBalance: numOpt(data.availableBalance ?? data.available_balance),
         reservedMargin: numOpt(data.reservedMargin ?? data.reserved_margin),
@@ -1564,13 +1643,29 @@ class TradeDerivS2SClient {
         marginLevel: numOpt(data.marginLevel ?? data.margin_level),
         floatingPnl: numOpt(data.floatingPnl ?? data.floating_pnl),
         realizedPnl: numOpt(data.realizedPnl ?? data.realized_pnl),
-        email: readOptionalString(data.email),
-        fullName: readOptionalString(data.fullName ?? data.full_name),
+        email: readOptionalString(data.email ?? root.email),
+        fullName: readOptionalString(data.fullName ?? data.full_name ?? root.fullName ?? root.full_name),
+        serverName: readOptionalString(
+          data.serverName ?? data.server_name ?? data.server ?? root.serverName ?? root.server
+        ),
+        serverRegion: readOptionalString(
+          data.serverRegion ??
+            data.server_region ??
+            data.accessServer ??
+            data.access_server ??
+            data.region ??
+            root.serverRegion ??
+            root.region
+        ),
+        marginMode: readOptionalString(data.marginMode ?? data.margin_mode ?? root.marginMode),
+        isVirtual: rawIsVirtual,
+        accountEnv,
+        status: readOptionalString(data.status ?? root.status),
         leverage:
           numOpt(data.leverage) !== undefined
             ? Math.max(1, Math.min(2000, Math.floor(numOpt(data.leverage)!)))
             : undefined,
-        updatedAt: readOptionalString(data.updatedAt ?? data.updated_at),
+        updatedAt: readOptionalString(data.updatedAt ?? data.updated_at ?? root.updatedAt),
       },
     };
   }
@@ -1783,17 +1878,217 @@ class TradeDerivS2SClient {
   /** Routes allocation/withdrawal transfers to exact /allocations or /withdrawals endpoints. */
   public async requestFundsTransfer(payload: {
     externalUserId: string;
+    customerRef?: string;
     direction: 'allocation_in' | 'withdrawal_out';
     amount: number;
     currency: string;
     idempotencyKey: string;
     accountRef?: string;
+    metat5AccountRef?: string;
+    sourceAccountRef?: string;
+    destinationAccountRef?: string;
+    cfdAccountId?: string;
+    accountNumber?: string;
+    accountEnv?: 'real' | 'demo';
     notes?: string;
   }) {
+    const resolvedMetat5Ref = (payload.metat5AccountRef || payload.accountRef || '').trim() || undefined;
+    const wireBody: Record<string, unknown> = {
+      externalUserId: payload.externalUserId,
+      customerRef: payload.customerRef || payload.externalUserId,
+      customer_ref: payload.customerRef || payload.externalUserId,
+      direction: payload.direction,
+      amount: payload.amount,
+      currency: payload.currency,
+      idempotencyKey: payload.idempotencyKey,
+      ...(resolvedMetat5Ref
+        ? {
+            accountRef: resolvedMetat5Ref,
+            account_ref: resolvedMetat5Ref,
+            metat5AccountRef: resolvedMetat5Ref,
+            metat5_account_ref: resolvedMetat5Ref,
+          }
+        : {}),
+      ...(payload.sourceAccountRef
+        ? { sourceAccountRef: payload.sourceAccountRef, source_account_ref: payload.sourceAccountRef }
+        : {}),
+      ...(payload.destinationAccountRef
+        ? {
+            destinationAccountRef: payload.destinationAccountRef,
+            destination_account_ref: payload.destinationAccountRef,
+          }
+        : {}),
+      ...(payload.cfdAccountId
+        ? { cfdAccountId: payload.cfdAccountId, cfd_account_id: payload.cfdAccountId }
+        : {}),
+      ...(payload.accountNumber
+        ? { accountNumber: payload.accountNumber, account_number: payload.accountNumber }
+        : {}),
+      ...(payload.accountEnv ? { accountEnv: payload.accountEnv, account_env: payload.accountEnv } : {}),
+      ...(payload.notes ? { notes: payload.notes } : {}),
+    };
     if (payload.direction === 'allocation_in') {
-      return this.createAllocation(payload, payload.idempotencyKey);
+      return this.createAllocation(wireBody, payload.idempotencyKey);
     }
-    return this.createWithdrawal(payload, payload.idempotencyKey);
+    return this.createWithdrawal(wireBody, payload.idempotencyKey);
+  }
+
+  /**
+   * Resolves missing persistent account references through the authoritative TRADE DERIV
+   * account synchronization API without guessing or inserting placeholders.
+   */
+  public async resolveAuthoritativeAccountRefs(params: {
+    externalUserId: string;
+    metat5AccountRef?: string | null;
+    cfdAccountId?: string | null;
+    accountNumber?: string | null;
+    walletAccountRef?: string | null;
+  }): Promise<
+    | {
+        ok: true;
+        snapshot: AuthoritativeCfdAccountSnapshot | null;
+        customerRef: string;
+        metat5AccountRef: string;
+        cfdAccountId?: string;
+        accountNumber?: string;
+        walletAccountRef?: string;
+      }
+    | { ok: false; configured: boolean; status: number; error: string }
+  > {
+    const cleanRef = (params.metat5AccountRef || '').trim();
+    const cleanWalletRef = (params.walletAccountRef || '').trim();
+    const fetched = await this.fetchAuthoritativeCfdAccount(
+      params.externalUserId,
+      cleanRef || undefined
+    );
+
+    if (!fetched.ok) {
+      if (!fetched.configured) {
+        return fetched;
+      }
+      if (cleanRef) {
+        return {
+          ok: true,
+          snapshot: null,
+          customerRef: params.externalUserId,
+          metat5AccountRef: cleanRef,
+          cfdAccountId: (params.cfdAccountId || '').trim() || undefined,
+          accountNumber: (params.accountNumber || '').trim() || undefined,
+          walletAccountRef: cleanWalletRef || undefined,
+        };
+      }
+      return {
+        ok: false,
+        configured: fetched.configured,
+        status: fetched.status,
+        error: `Unable to resolve metat5_account_ref from TRADE DERIV: ${fetched.error}`,
+      };
+    }
+
+    const snap = fetched.snapshot;
+    const resolvedMetat5Ref = (snap.metat5AccountRef || snap.accountRef || cleanRef || '').trim();
+    if (!resolvedMetat5Ref) {
+      return {
+        ok: false,
+        configured: true,
+        status: 422,
+        error:
+          'TRADE DERIV account synchronization did not return a persistent metat5_account_ref. Transfer blocked to prevent incomplete financial records.',
+      };
+    }
+
+    return {
+      ok: true,
+      snapshot: snap,
+      customerRef: (snap.customerRef || params.externalUserId).trim(),
+      metat5AccountRef: resolvedMetat5Ref,
+      cfdAccountId: (snap.cfdAccountId || params.cfdAccountId || '').trim() || undefined,
+      accountNumber: (snap.accountNumber || params.accountNumber || '').trim() || undefined,
+      walletAccountRef: (snap.walletAccountRef || cleanWalletRef || '').trim() || undefined,
+    };
+  }
+
+  /**
+   * Fail-closed authoritative transfer wrapper requiring resolved customerRef,
+   * metat5AccountRef, sourceAccountRef, destinationAccountRef, amount, currency,
+   * and idempotencyKey before submitting to TRADE DERIV.
+   */
+  public async executeAuthoritativeTransfer(params: {
+    externalUserId: string;
+    customerRef?: string;
+    direction: 'allocation_in' | 'withdrawal_out';
+    amount: number;
+    currency: string;
+    idempotencyKey: string;
+    metat5AccountRef?: string | null;
+    sourceAccountRef?: string | null;
+    destinationAccountRef?: string | null;
+    cfdAccountId?: string | null;
+    accountNumber?: string | null;
+    accountEnv?: 'real' | 'demo';
+    notes?: string;
+  }) {
+    if (!Number.isFinite(params.amount) || params.amount <= 0) {
+      return {
+        ok: false as const,
+        configured: true,
+        status: 400,
+        error: 'Transfer amount must be strictly positive.',
+      };
+    }
+    const cleanCurrency = (params.currency || '').trim().toUpperCase();
+    if (!cleanCurrency || cleanCurrency.length > 8) {
+      return {
+        ok: false as const,
+        configured: true,
+        status: 400,
+        error: 'A valid currency code is required.',
+      };
+    }
+    const cleanIdem = (params.idempotencyKey || '').trim();
+    if (cleanIdem.length < 8) {
+      return {
+        ok: false as const,
+        configured: true,
+        status: 400,
+        error: 'A valid Idempotency-Key (minimum 8 characters) is required.',
+      };
+    }
+    const resolvedMetat5Ref = (params.metat5AccountRef || '').trim();
+    const resolvedSourceRef = (params.sourceAccountRef || '').trim();
+    const resolvedDestRef = (params.destinationAccountRef || '').trim();
+    const resolvedCustomerRef = (params.customerRef || params.externalUserId || '').trim();
+
+    if (!resolvedCustomerRef || !resolvedMetat5Ref || !resolvedSourceRef || !resolvedDestRef) {
+      const missing: string[] = [];
+      if (!resolvedCustomerRef) missing.push('customer_ref');
+      if (!resolvedMetat5Ref) missing.push('metat5_account_ref');
+      if (!resolvedSourceRef) missing.push('source_account_ref');
+      if (!resolvedDestRef) missing.push('destination_account_ref');
+      return {
+        ok: false as const,
+        configured: true,
+        status: 422,
+        error: `Transfer rejected: missing required persistent account reference(s): ${missing.join(', ')}.`,
+      };
+    }
+
+    return this.requestFundsTransfer({
+      externalUserId: params.externalUserId,
+      customerRef: resolvedCustomerRef,
+      direction: params.direction,
+      amount: Number(params.amount.toFixed(2)),
+      currency: cleanCurrency,
+      idempotencyKey: cleanIdem,
+      accountRef: resolvedMetat5Ref,
+      metat5AccountRef: resolvedMetat5Ref,
+      sourceAccountRef: resolvedSourceRef,
+      destinationAccountRef: resolvedDestRef,
+      cfdAccountId: (params.cfdAccountId || '').trim() || undefined,
+      accountNumber: (params.accountNumber || '').trim() || undefined,
+      accountEnv: params.accountEnv,
+      notes: params.notes,
+    });
   }
 
   /** POST /api/integrations/metat5/accounts/:accountRef/reconcile */

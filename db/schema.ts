@@ -182,6 +182,11 @@ export interface TradingAccountRecord {
   marginLevel: number;
   connectionStatus: ConnectionStatus;
   externalAccountRef?: string | null;
+  metat5AccountRef?: string | null;
+  cfdAccountId?: string | null;
+  brokerCompany?: string | null;
+  serverRegion?: string | null;
+  marginMode?: string | null;
   encryptedCredentials?: string | null;
   isVirtualPaper?: boolean;
   initialCapital?: number | null;
@@ -324,6 +329,11 @@ export interface TradeDerivCfdLinkRecord {
   userId: string;
   accountId: string;
   accountNumber: string;
+  metat5AccountRef?: string | null;
+  cfdAccountId?: string | null;
+  accountEnv?: 'real' | 'demo';
+  serverName?: string | null;
+  serverRegion?: string | null;
   currency: string;
   authoritativeBalance: number;
   reservedMargin: number;
@@ -343,6 +353,10 @@ export interface WalletTransferRecord {
   externalUserId: string;
   userId: string;
   accountId: string;
+  metat5AccountRef?: string | null;
+  sourceAccountRef?: string | null;
+  destinationAccountRef?: string | null;
+  accountEnv?: 'real' | 'demo';
   direction: 'allocation_in' | 'withdrawal_out';
   amount: number;
   currency: string;

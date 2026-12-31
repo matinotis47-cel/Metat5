@@ -38,6 +38,15 @@ interface VerifiedExternalIdentity {
   fullName: string;
   currency?: string;
   leverage?: number;
+  accountRef?: string;
+  metat5AccountRef?: string;
+  cfdAccountId?: string;
+  accountNumber?: string;
+  serverName?: string;
+  serverRegion?: string;
+  marginMode?: string;
+  isVirtual?: boolean;
+  initialBalance?: number;
 }
 
 const SESSION_TTL_SECONDS = 60 * 60 * 24;
@@ -427,24 +436,50 @@ export async function provisionSsoUserAndSession(params: {
     throw new Error(`Your account is ${user.status}. Contact support.`);
   }
 
-  // Provision authoritative TRADE-DERIV-CFD account (starts strictly at 0.00; zero fake demo grants)
+  // Provision authoritative Deriv SVG LLC / TRADE DERIV CFD account persisting real broker refs.
   const { account: baseCfdAccount } = await store.ensureTradeDerivCfdAccountForUser({
     userId: user.id,
     externalUserId: identity.externalUserId,
     displayName: user.fullName,
     currency: identity.currency ?? 'USD',
     leverage: identity.leverage,
+    accountRef: identity.accountRef,
+    metat5AccountRef: identity.metat5AccountRef ?? identity.accountRef,
+    cfdAccountId: identity.cfdAccountId,
+    accountNumber: identity.accountNumber,
+    serverName: identity.serverName,
+    serverRegion: identity.serverRegion,
+    marginMode: identity.marginMode,
+    isVirtual: identity.isVirtual,
+    initialBalance: identity.initialBalance,
   });
 
   let cfdAccount = baseCfdAccount;
   if (tradeDerivClient.isConfigured()) {
-    const remote = await tradeDerivClient.fetchAuthoritativeCfdAccount(identity.externalUserId);
+    const remote = await tradeDerivClient.fetchAuthoritativeCfdAccount(
+      identity.externalUserId,
+      baseCfdAccount.metat5AccountRef ?? identity.metat5AccountRef ?? identity.accountRef ?? undefined
+    );
     if (remote.ok) {
       const snap = remote.snapshot;
-      const patch: Record<string, unknown> = {
-        balance: snap.allocatedBalance,
+      const syncedPair = await store.syncTradeDerivAccountSnapshot({
+        accountId: cfdAccount.id,
+        externalUserId: identity.externalUserId,
+        metat5AccountRef: snap.metat5AccountRef ?? snap.accountRef,
+        cfdAccountId: snap.cfdAccountId,
+        accountNumber: snap.accountNumber,
+        fullName: snap.fullName,
+        serverName: snap.serverName,
+        serverRegion: snap.serverRegion,
+        marginMode: snap.marginMode,
+        accountEnv: snap.accountEnv,
         currency: snap.currency,
-      };
+        balance: snap.allocatedBalance,
+        withdrawableAmount: snap.availableBalance ?? snap.freeMargin,
+        marginReserved: snap.reservedMargin ?? snap.usedMargin,
+        reconciliationStatus: 'reconciled',
+      });
+      const patch: Record<string, unknown> = {};
       if (Number.isFinite(snap.leverage)) patch.leverage = snap.leverage;
       if (Number.isFinite(snap.equity)) patch.equity = snap.equity;
       if (Number.isFinite(snap.usedMargin ?? snap.reservedMargin)) {
@@ -454,8 +489,11 @@ export async function provisionSsoUserAndSession(params: {
       if (Number.isFinite(snap.freeMargin ?? snap.availableBalance)) {
         patch.freeMargin = snap.freeMargin ?? snap.availableBalance;
       }
-      const synced = (await store.updateAccount(cfdAccount.id, patch)) ?? cfdAccount;
-      cfdAccount = await tradeDerivCfdAdapter.recalculateAccount(synced);
+      const nextAcc =
+        Object.keys(patch).length > 0 && syncedPair.account
+          ? (await store.updateAccount(syncedPair.account.id, patch)) ?? syncedPair.account
+          : syncedPair.account ?? cfdAccount;
+      cfdAccount = await tradeDerivCfdAdapter.recalculateAccount(nextAcc);
     }
   }
 
@@ -744,7 +782,8 @@ ssoRouter.post('/exchange', async (req: Request, res: Response) => {
     if (process.env.TRADEDERIV_WS_URL?.trim()) {
       tradeDerivWsClient.ensureUserStream({
         externalUserId: redeemed.identity.externalUserId,
-        accountRef: cfdAccount.externalAccountRef ?? cfdAccount.accountNumber,
+        accountRef: cfdAccount.metat5AccountRef ?? cfdAccount.externalAccountRef ?? cfdAccount.accountNumber,
+        cfdAccountId: cfdAccount.cfdAccountId ?? undefined,
         accountNumber: cfdAccount.accountNumber,
       });
     }
@@ -863,7 +902,8 @@ ssoRouter.post('/redeem', async (req: Request, res: Response) => {
     if (process.env.TRADEDERIV_WS_URL?.trim()) {
       tradeDerivWsClient.ensureUserStream({
         externalUserId: redeemed.identity.externalUserId,
-        accountRef: cfdAccount.externalAccountRef ?? cfdAccount.accountNumber,
+        accountRef: cfdAccount.metat5AccountRef ?? cfdAccount.externalAccountRef ?? cfdAccount.accountNumber,
+        cfdAccountId: cfdAccount.cfdAccountId ?? undefined,
         accountNumber: cfdAccount.accountNumber,
       });
     }

@@ -1,6 +1,6 @@
 export type AccountVisibilityMode = 'hide_classification' | 'show_actual';
 export type AccountClassification = 'demo' | 'real';
-export type AdapterType = 'metaapi' | 'oanda' | 'alpaca' | 'paper_clearing';
+export type AdapterType = 'metaapi' | 'oanda' | 'alpaca' | 'paper_clearing' | 'trade_deriv_cfd';
 export type TradingPlatform = 'mt4' | 'mt5';
 export type ExecutionEngine = 'METAAPI_G1' | 'WINDOWS_VPS' | 'NONE';
 
@@ -71,14 +71,25 @@ export interface TradingAccountClient {
   userId: string;
   brokerId: string;
   brokerName: string;
+  brokerCompany?: string | null;
   serverId: string;
   serverName: string;
+  serverRegion?: string | null;
+  marginMode?: string | null;
   adapterType: AdapterType;
   platform?: TradingPlatform;
   metaapiCloudType?: 'cloud-g1' | 'cloud-g2' | null;
   executionEngine?: ExecutionEngine;
   accountNumber: string;
   accountName: string;
+  externalAccountRef?: string | null;
+  metat5AccountRef?: string | null;
+  cfdAccountId?: string | null;
+  tradeDerivUserId?: string | null;
+  withdrawableAmount?: number | null;
+  marginReserved?: number | null;
+  walletSyncedAt?: string | null;
+  fundingSource?: string | null;
   displayAccountType: AccountClassification | null;
   classificationHidden: boolean;
   currency: string;
@@ -93,6 +104,53 @@ export interface TradingAccountClient {
   isActive: boolean;
   isSelected: boolean;
   lastSyncedAt: string;
+}
+
+export interface TransferEndpointClient {
+  id: string;
+  kind: 'wallet' | 'cfd';
+  label: string;
+  accountRef: string | null;
+  accountNumber: string | null;
+  currency: string;
+  availableBalance: number | null;
+  accountEnv: 'real' | 'demo';
+  serverName: string | null;
+}
+
+export interface WalletTransferClient {
+  id: string;
+  seqNo: number;
+  idempotencyKey: string;
+  externalTransferId: string | null;
+  metat5AccountRef?: string | null;
+  sourceAccountRef?: string | null;
+  destinationAccountRef?: string | null;
+  accountEnv?: 'real' | 'demo';
+  direction: 'allocation_in' | 'withdrawal_out';
+  amount: number;
+  currency: string;
+  balanceBefore: number;
+  balanceAfter: number;
+  status: 'completed' | 'rejected';
+  reason: string | null;
+  createdAt: string;
+}
+
+export interface TransferContextClient {
+  configured: boolean;
+  brokerName?: string;
+  accountEnv?: 'real' | 'demo';
+  customerRef?: string | null;
+  metat5AccountRef?: string | null;
+  walletAccountRef?: string | null;
+  walletBalance?: number | null;
+  withdrawableBalance?: number | null;
+  syncError?: string | null;
+  missingRefs: string[];
+  account: TradingAccountClient | null;
+  endpoints: TransferEndpointClient[];
+  transfers: WalletTransferClient[];
 }
 
 export interface SymbolSpecClient {

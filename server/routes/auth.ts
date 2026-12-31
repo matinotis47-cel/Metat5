@@ -205,14 +205,22 @@ authRouter.post('/login', validateBody(loginSchema), async (req, res) => {
         return;
       }
 
+      const pa = authRes.primaryAccount;
       const { token, user, cfdAccount } = await provisionSsoUserAndSession({
         identity: {
           provider: 'trade_deriv_oidc',
           externalUserId: authRes.externalUserId,
           email: authRes.email,
           fullName: authRes.fullName,
-          currency: authRes.currency,
-          leverage: authRes.leverage,
+          currency: pa?.currency ?? authRes.currency,
+          leverage: pa?.leverage ?? authRes.leverage,
+          accountRef: authRes.accountRef ?? pa?.accountRef,
+          metat5AccountRef: authRes.accountRef ?? pa?.accountRef,
+          cfdAccountId: authRes.cfdAccountId ?? pa?.cfdAccountId,
+          accountNumber: authRes.accountNumber ?? pa?.accountNumber,
+          serverName: pa?.server ?? undefined,
+          isVirtual: typeof pa?.isVirtual === 'boolean' ? pa.isVirtual : (isVirtual ?? false),
+          initialBalance: typeof pa?.balance === 'number' && Number.isFinite(pa.balance) ? pa.balance : undefined,
         },
         ipAddress: req.ip ?? null,
         userAgent: req.headers['user-agent'] ?? null,
@@ -233,9 +241,14 @@ authRouter.post('/login', validateBody(loginSchema), async (req, res) => {
       if (authRes.stream?.token || process.env.TRADEDERIV_WS_URL?.trim()) {
         tradeDerivWsClient.ensureUserStream({
           externalUserId: authRes.externalUserId,
-          accountRef: authRes.accountRef ?? cfdAccount.externalAccountRef ?? cfdAccount.accountNumber,
-          cfdAccountId: authRes.cfdAccountId,
-          accountNumber: authRes.accountNumber ?? cfdAccount.accountNumber,
+          accountRef:
+            authRes.accountRef ??
+            pa?.accountRef ??
+            cfdAccount.metat5AccountRef ??
+            cfdAccount.externalAccountRef ??
+            cfdAccount.accountNumber,
+          cfdAccountId: authRes.cfdAccountId ?? pa?.cfdAccountId ?? cfdAccount.cfdAccountId ?? undefined,
+          accountNumber: authRes.accountNumber ?? pa?.accountNumber ?? cfdAccount.accountNumber,
           initialToken: authRes.stream?.token,
           expiresAt: authRes.stream?.expiresAt,
           expiresInSeconds: authRes.stream?.expiresInSeconds,

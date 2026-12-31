@@ -16,6 +16,15 @@ const allocationSchema = z.object({
   externalUserId: z.string().min(1).max(128),
   idempotencyKey: z.string().min(8).max(160),
   externalTransferId: z.string().min(1).max(128).optional().nullable(),
+  metat5AccountRef: z.string().min(1).max(160).optional(),
+  metat5_account_ref: z.string().min(1).max(160).optional(),
+  accountRef: z.string().min(1).max(160).optional(),
+  sourceAccountRef: z.string().min(1).max(160).optional(),
+  source_account_ref: z.string().min(1).max(160).optional(),
+  destinationAccountRef: z.string().min(1).max(160).optional(),
+  destination_account_ref: z.string().min(1).max(160).optional(),
+  cfdAccountId: z.string().min(1).max(160).optional(),
+  accountNumber: z.string().min(1).max(100).optional(),
   amount: z.number().positive().max(100_000_000),
   currency: z.string().min(3).max(8).default('USD'),
   email: z.string().email().max(255).optional(),
@@ -29,6 +38,13 @@ const withdrawalSchema = z.object({
   externalUserId: z.string().min(1).max(128),
   idempotencyKey: z.string().min(8).max(160),
   externalTransferId: z.string().min(1).max(128).optional().nullable(),
+  metat5AccountRef: z.string().min(1).max(160).optional(),
+  metat5_account_ref: z.string().min(1).max(160).optional(),
+  accountRef: z.string().min(1).max(160).optional(),
+  sourceAccountRef: z.string().min(1).max(160).optional(),
+  source_account_ref: z.string().min(1).max(160).optional(),
+  destinationAccountRef: z.string().min(1).max(160).optional(),
+  destination_account_ref: z.string().min(1).max(160).optional(),
   amount: z.number().positive().max(100_000_000),
   currency: z.string().min(3).max(8).default('USD'),
   safeMarginLevelPct: z.number().min(100).max(1000).optional(),
@@ -117,14 +133,29 @@ tradeDerivRouter.post('/allocations', requireTradeDerivS2S, async (req, res: Res
         displayName: body.fullName || user.fullName,
         currency: body.currency,
         leverage: body.leverage,
+        metat5AccountRef: body.metat5AccountRef ?? body.metat5_account_ref ?? body.accountRef,
+        cfdAccountId: body.cfdAccountId,
+        accountNumber: body.accountNumber,
       });
       link = ensured.link;
+    }
+
+    const metat5Ref =
+      body.metat5AccountRef ?? body.metat5_account_ref ?? body.accountRef ?? link.metat5AccountRef ?? null;
+    if (!metat5Ref) {
+      res.status(422).json({
+        error: 'Missing required metat5_account_ref for CFD allocation. Sync the account reference first.',
+      });
+      return;
     }
 
     const result = await store.applyCfdAllocation({
       externalUserId: body.externalUserId,
       idempotencyKey: body.idempotencyKey,
       externalTransferId: body.externalTransferId ?? null,
+      metat5AccountRef: metat5Ref,
+      sourceAccountRef: body.sourceAccountRef ?? body.source_account_ref ?? null,
+      destinationAccountRef: body.destinationAccountRef ?? body.destination_account_ref ?? metat5Ref,
       amount: body.amount,
       currency: body.currency,
       notes: body.notes,
@@ -150,6 +181,7 @@ tradeDerivRouter.post('/allocations', requireTradeDerivS2S, async (req, res: Res
       account: {
         id: refreshed.id,
         accountNumber: refreshed.accountNumber,
+        metat5AccountRef: refreshed.metat5AccountRef ?? metat5Ref,
         currency: refreshed.currency,
         balance: refreshed.balance,
         equity: refreshed.equity,
@@ -160,7 +192,8 @@ tradeDerivRouter.post('/allocations', requireTradeDerivS2S, async (req, res: Res
       ledgerEntryId: result.ledgerEntry?.id ?? null,
     });
   } catch (err: any) {
-    res.status(400).json({ error: err?.message || 'Failed to apply CFD allocation.' });
+    const msg = err?.message || 'Failed to apply CFD allocation.';
+    res.status(msg.includes('metat5_account_ref') ? 422 : 400).json({ error: msg });
   }
 });
 
@@ -188,10 +221,22 @@ tradeDerivRouter.post('/withdrawals', requireTradeDerivS2S, async (req, res: Res
     }
     await tradeDerivCfdAdapter.recalculateAccount(currentAcc);
 
+    const metat5Ref =
+      body.metat5AccountRef ?? body.metat5_account_ref ?? body.accountRef ?? link.metat5AccountRef ?? currentAcc.metat5AccountRef ?? null;
+    if (!metat5Ref) {
+      res.status(422).json({
+        error: 'Missing required metat5_account_ref for CFD withdrawal. Sync the account reference first.',
+      });
+      return;
+    }
+
     const result = await store.applyCfdWithdrawal({
       externalUserId: body.externalUserId,
       idempotencyKey: body.idempotencyKey,
       externalTransferId: body.externalTransferId ?? null,
+      metat5AccountRef: metat5Ref,
+      sourceAccountRef: body.sourceAccountRef ?? body.source_account_ref ?? metat5Ref,
+      destinationAccountRef: body.destinationAccountRef ?? body.destination_account_ref ?? null,
       amount: body.amount,
       currency: body.currency,
       safeMarginLevelPct: body.safeMarginLevelPct,

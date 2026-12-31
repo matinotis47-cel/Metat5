@@ -1645,6 +1645,11 @@ class UnifiedStore {
       marginLevel: Number(r.margin_level),
       connectionStatus: r.connection_status,
       externalAccountRef: r.external_account_ref,
+      metat5AccountRef: r.metat5_account_ref ?? null,
+      cfdAccountId: r.cfd_account_id ?? null,
+      brokerCompany: r.broker_company ?? null,
+      serverRegion: r.server_region ?? r.bs_server_region ?? null,
+      marginMode: r.margin_mode ?? 'Hedge',
       encryptedCredentials: r.encrypted_credentials,
       isVirtualPaper: Boolean(r.is_virtual_paper),
       initialCapital: r.initial_capital !== null && r.initial_capital !== undefined ? Number(r.initial_capital) : null,
@@ -1665,7 +1670,7 @@ class UnifiedStore {
   async listAccountsByUser(userId: string): Promise<TradingAccountRecord[]> {
     if (this.pool) {
       const res = await this.pool.query(
-        `SELECT ta.*, bp.name AS broker_name, bp.adapter_type, bs.server_name
+        `SELECT ta.*, bp.name AS broker_name, bp.company AS broker_company, bp.adapter_type, bs.server_name, bs.region AS bs_server_region
          FROM trading_accounts ta
          JOIN broker_providers bp ON ta.broker_id = bp.id
          JOIN broker_servers bs ON ta.server_id = bs.id
@@ -1676,13 +1681,26 @@ class UnifiedStore {
     }
     return this.state.accounts
       .filter((a) => a.userId === userId)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((a) => this.enrichFallbackAccount(a));
+  }
+
+  private enrichFallbackAccount(a: TradingAccountRecord): TradingAccountRecord {
+    const broker = this.state.brokers.find((b) => b.id === a.brokerId);
+    const server = this.state.servers.find((s) => s.id === a.serverId);
+    return {
+      ...a,
+      brokerCompany: a.brokerCompany ?? broker?.company ?? null,
+      serverRegion: a.serverRegion ?? server?.region ?? null,
+      marginMode: a.marginMode ?? 'Hedge',
+      metat5AccountRef: a.metat5AccountRef ?? null,
+    };
   }
 
   async listAllAccounts(): Promise<TradingAccountRecord[]> {
     if (this.pool) {
       const res = await this.pool.query(
-        `SELECT ta.*, bp.name AS broker_name, bp.adapter_type, bs.server_name
+        `SELECT ta.*, bp.name AS broker_name, bp.company AS broker_company, bp.adapter_type, bs.server_name, bs.region AS bs_server_region
          FROM trading_accounts ta
          JOIN broker_providers bp ON ta.broker_id = bp.id
          JOIN broker_servers bs ON ta.server_id = bs.id
@@ -1690,7 +1708,9 @@ class UnifiedStore {
       );
       return res.rows.map((r) => this.mapPgAccount(r));
     }
-    return [...this.state.accounts].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return [...this.state.accounts]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((a) => this.enrichFallbackAccount(a));
   }
 
   async listAccountsPaginated(params: {
@@ -1730,7 +1750,7 @@ class UnifiedStore {
       const limitIdx = values.length + 1;
       const offsetIdx = values.length + 2;
       const dataRes = await this.pool.query(
-        `SELECT ta.*, bp.name AS broker_name, bp.adapter_type, bs.server_name
+        `SELECT ta.*, bp.name AS broker_name, bp.company AS broker_company, bp.adapter_type, bs.server_name, bs.region AS bs_server_region
          FROM trading_accounts ta
          JOIN broker_providers bp ON ta.broker_id = bp.id
          JOIN broker_servers bs ON ta.server_id = bs.id
@@ -1767,7 +1787,7 @@ class UnifiedStore {
       const cached = this.getCached<TradingAccountRecord>(`account:${id}`);
       if (cached) return cached;
       const res = await this.pool.query(
-        `SELECT ta.*, bp.name AS broker_name, bp.adapter_type, bs.server_name
+        `SELECT ta.*, bp.name AS broker_name, bp.company AS broker_company, bp.adapter_type, bs.server_name, bs.region AS bs_server_region
          FROM trading_accounts ta
          JOIN broker_providers bp ON ta.broker_id = bp.id
          JOIN broker_servers bs ON ta.server_id = bs.id
@@ -1778,7 +1798,8 @@ class UnifiedStore {
       if (acc) this.setCached(`account:${id}`, acc, 5_000);
       return acc;
     }
-    return this.state.accounts.find((a) => a.id === id);
+    const found = this.state.accounts.find((a) => a.id === id);
+    return found ? this.enrichFallbackAccount(found) : undefined;
   }
 
   async createAccount(
@@ -1807,10 +1828,11 @@ class UnifiedStore {
           actual_account_type, platform, metaapi_cloud_type, execution_engine,
           currency, leverage, balance, credit, equity,
           margin, free_margin, margin_level, connection_status, external_account_ref,
+          metat5_account_ref, cfd_account_id, server_region, margin_mode,
           encrypted_credentials, is_virtual_paper, initial_capital, reset_count,
           margin_reserved, withdrawable_amount, trade_deriv_user_id, wallet_synced_at, funding_source,
           is_active, is_selected
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31)`,
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35)`,
         [
           account.id,
           account.userId,
@@ -1832,6 +1854,10 @@ class UnifiedStore {
           account.marginLevel,
           account.connectionStatus,
           account.externalAccountRef ?? null,
+          account.metat5AccountRef ?? null,
+          account.cfdAccountId ?? null,
+          account.serverRegion ?? null,
+          account.marginMode ?? 'Hedge',
           account.encryptedCredentials ?? null,
           Boolean(account.isVirtualPaper),
           account.initialCapital ?? null,
@@ -1875,12 +1901,13 @@ class UnifiedStore {
           execution_engine = $5, currency = $6, leverage = $7,
           balance = $8, credit = $9, equity = $10, margin = $11, free_margin = $12,
           margin_level = $13, connection_status = $14, external_account_ref = $15,
-          encrypted_credentials = $16, is_virtual_paper = $17, initial_capital = $18,
-          reset_count = $19, margin_reserved = $20, withdrawable_amount = $21,
-          trade_deriv_user_id = $22, wallet_synced_at = $23, funding_source = $24,
-          is_active = $25, is_selected = $26,
+          metat5_account_ref = $16, cfd_account_id = $17, server_region = $18, margin_mode = $19,
+          encrypted_credentials = $20, is_virtual_paper = $21, initial_capital = $22,
+          reset_count = $23, margin_reserved = $24, withdrawable_amount = $25,
+          trade_deriv_user_id = $26, wallet_synced_at = $27, funding_source = $28,
+          is_active = $29, is_selected = $30,
           last_synced_at = NOW(), updated_at = NOW()
-         WHERE id = $27`,
+         WHERE id = $31`,
         [
           merged.accountName,
           merged.actualAccountType,
@@ -1897,6 +1924,10 @@ class UnifiedStore {
           merged.marginLevel,
           merged.connectionStatus,
           merged.externalAccountRef ?? null,
+          merged.metat5AccountRef ?? null,
+          merged.cfdAccountId ?? null,
+          merged.serverRegion ?? null,
+          merged.marginMode ?? 'Hedge',
           merged.encryptedCredentials ?? null,
           Boolean(merged.isVirtualPaper),
           merged.initialCapital ?? null,
@@ -2648,7 +2679,7 @@ class UnifiedStore {
           [params.idempotencyKey]
         );
         const accLock = await client.query(
-          `SELECT ta.*, bp.name AS broker_name, bp.adapter_type, bs.server_name
+          `SELECT ta.*, bp.name AS broker_name, bp.company AS broker_company, bp.adapter_type, bs.server_name, bs.region AS bs_server_region
            FROM trading_accounts ta
            JOIN broker_providers bp ON ta.broker_id = bp.id
            JOIN broker_servers bs ON ta.server_id = bs.id
@@ -2786,7 +2817,7 @@ class UnifiedStore {
       try {
         await client.query('BEGIN');
         const accRes = await client.query(
-          `SELECT ta.*, bp.name AS broker_name, bp.adapter_type, bs.server_name
+          `SELECT ta.*, bp.name AS broker_name, bp.company AS broker_company, bp.adapter_type, bs.server_name, bs.region AS bs_server_region
            FROM trading_accounts ta
            JOIN broker_providers bp ON ta.broker_id = bp.id
            JOIN broker_servers bs ON ta.server_id = bs.id
@@ -3297,6 +3328,11 @@ class UnifiedStore {
       userId: r.user_id,
       accountId: r.account_id,
       accountNumber: r.account_number,
+      metat5AccountRef: r.metat5_account_ref ?? null,
+      cfdAccountId: r.cfd_account_id ?? null,
+      accountEnv: r.account_env === 'demo' ? 'demo' : 'real',
+      serverName: r.server_name ?? null,
+      serverRegion: r.server_region ?? null,
       currency: r.currency,
       authoritativeBalance: Number(r.authoritative_balance ?? 0),
       reservedMargin: Number(r.reserved_margin ?? 0),
@@ -3318,6 +3354,10 @@ class UnifiedStore {
       externalUserId: r.external_user_id,
       userId: r.user_id,
       accountId: r.account_id,
+      metat5AccountRef: r.metat5_account_ref ?? null,
+      sourceAccountRef: r.source_account_ref ?? null,
+      destinationAccountRef: r.destination_account_ref ?? null,
+      accountEnv: r.account_env === 'demo' ? 'demo' : r.account_env === 'real' ? 'real' : undefined,
       direction: r.direction as 'allocation_in' | 'withdrawal_out',
       amount: Number(r.amount),
       currency: r.currency,
@@ -3333,28 +3373,48 @@ class UnifiedStore {
     });
   }
 
-  async ensureTradeDerivCfdBrokerServer(): Promise<{ broker: BrokerProviderRecord; server: BrokerServerRecord }> {
+  async ensureTradeDerivCfdBrokerServer(params?: {
+    serverName?: string | null;
+    serverRegion?: string | null;
+    accountEnv?: 'real' | 'demo';
+  }): Promise<{ broker: BrokerProviderRecord; server: BrokerServerRecord }> {
     let broker = await this.getBrokerByCode('trade_deriv');
     if (!broker) {
       broker = await this.createBroker({
         code: 'trade_deriv',
-        name: 'TRADE DERIV CFDs',
-        company: 'TRADE DERIV Platform',
+        name: 'DERIV SVG LLC',
+        company: 'DERIV SVG LLC',
         adapterType: 'trade_deriv_cfd',
-        website: 'https://metat5.onrender.com',
+        website: 'https://app.dqianalyser.site',
         requiresApiCredentials: false,
         isActive: true,
       });
+    } else if (broker.company !== 'DERIV SVG LLC' || broker.name !== 'DERIV SVG LLC') {
+      if (this.pool) {
+        await this.pool.query(
+          `UPDATE broker_providers SET name = 'DERIV SVG LLC', company = 'DERIV SVG LLC', updated_at = NOW() WHERE id = $1`,
+          [broker.id]
+        );
+      }
+      broker = { ...broker, name: 'DERIV SVG LLC', company: 'DERIV SVG LLC' };
+      const mem = this.state.brokers.find((b) => b.id === broker!.id);
+      if (mem) {
+        mem.name = 'DERIV SVG LLC';
+        mem.company = 'DERIV SVG LLC';
+      }
     }
-    let server = await this.getServerByName('TRADE-DERIV-CFD');
+    const desiredServerName = (params?.serverName || '').trim() || 'TRADE-DERIV-CFD';
+    const desiredRegion = (params?.serverRegion || '').trim() || '';
+    const classification = params?.accountEnv === 'demo' ? 'demo' : 'real';
+    let server = await this.getServerByName(desiredServerName);
     if (!server) {
       server = await this.createServer({
         brokerId: broker.id,
-        serverName: 'TRADE-DERIV-CFD',
-        displayName: 'TRADE-DERIV-CFD (Platform Allocation)',
-        classification: 'real',
+        serverName: desiredServerName,
+        displayName: desiredServerName,
+        classification,
         platform: 'mt5',
-        region: 'Platform Core',
+        region: desiredRegion || 'Saint Vincent',
         endpointUrl: null,
         latencyMs: 5,
         isActive: true,
@@ -3387,8 +3447,8 @@ class UnifiedStore {
 
   /**
    * Provisions or retrieves the user's authoritative TRADE DERIV CFD trading account.
-   * CRITICAL: Starts strictly at 0.00 (NEVER grants fabricated $10,000 demo capital).
-   * Funds only enter via verified CFD allocations or S2S sync from TRADE DERIV.
+   * Persists real broker-supplied account references (metat5AccountRef, cfdAccountId, accountNumber, serverName, serverRegion).
+   * CRITICAL: Starts strictly at the broker-provided authoritative balance (default 0.00, NEVER fabricated capital).
    */
   async ensureTradeDerivCfdAccountForUser(params: {
     userId: string;
@@ -3396,70 +3456,202 @@ class UnifiedStore {
     displayName: string;
     currency?: string;
     leverage?: number;
+    accountRef?: string | null;
+    metat5AccountRef?: string | null;
+    cfdAccountId?: string | null;
+    accountNumber?: string | null;
+    serverName?: string | null;
+    serverRegion?: string | null;
+    marginMode?: string | null;
+    isVirtual?: boolean;
+    initialBalance?: number | null;
+    withdrawableAmount?: number | null;
+    marginReserved?: number | null;
   }): Promise<{ account: TradingAccountRecord; link: TradeDerivCfdLinkRecord; created: boolean }> {
+    const cleanRef = (params.metat5AccountRef || params.accountRef || '').trim() || null;
+    const cleanCfdId = (params.cfdAccountId || '').trim() || null;
+    const cleanAccountNumber = (params.accountNumber || '').trim() || null;
+    const cleanServerName = (params.serverName || '').trim() || null;
+    const cleanServerRegion = (params.serverRegion || '').trim() || null;
+    const cleanMarginMode = (params.marginMode || 'Hedge').trim() || 'Hedge';
+    const accountEnv: 'real' | 'demo' = params.isVirtual ? 'demo' : 'real';
+
     const existingLink = await this.getTradeDerivCfdLinkByExternalUserId(params.externalUserId);
     if (existingLink) {
       const existingAcc = await this.getAccountById(existingLink.accountId);
       if (existingAcc) {
-        return { account: existingAcc, link: existingLink, created: false };
+        // Hydrate any missing persistent references without overwriting existing valid non-empty refs
+        const nextMetat5Ref = cleanRef || existingAcc.metat5AccountRef || existingLink.metat5AccountRef || null;
+        const nextCfdId = cleanCfdId || existingAcc.cfdAccountId || existingLink.cfdAccountId || null;
+        const nextAccountNumber = cleanAccountNumber || existingAcc.accountNumber;
+        const nextExternalRef = cleanRef || existingAcc.externalAccountRef || nextMetat5Ref || params.externalUserId;
+        const nextRegion = cleanServerRegion || existingAcc.serverRegion || existingLink.serverRegion || null;
+        const nextServerName = cleanServerName || existingAcc.serverName;
+        const nextDisplayName = params.displayName?.trim() || existingAcc.accountName;
+
+        const needsAccUpdate =
+          (nextMetat5Ref && nextMetat5Ref !== existingAcc.metat5AccountRef) ||
+          (nextCfdId && nextCfdId !== existingAcc.cfdAccountId) ||
+          (cleanAccountNumber && cleanAccountNumber !== existingAcc.accountNumber) ||
+          (cleanRef && cleanRef !== existingAcc.externalAccountRef) ||
+          (nextRegion && nextRegion !== existingAcc.serverRegion) ||
+          (nextDisplayName && nextDisplayName !== existingAcc.accountName) ||
+          existingAcc.brokerName !== 'DERIV SVG LLC';
+
+        let hydratedAcc = existingAcc;
+        let hydratedLink = existingLink;
+        if (needsAccUpdate) {
+          let serverId = existingAcc.serverId;
+          let resolvedServerName = nextServerName;
+          if (cleanServerName && cleanServerName !== existingAcc.serverName) {
+            const { server } = await this.ensureTradeDerivCfdBrokerServer({
+              serverName: cleanServerName,
+              serverRegion: nextRegion,
+              accountEnv,
+            });
+            serverId = server.id;
+            resolvedServerName = server.serverName;
+          }
+          const updated = await this.updateAccount(existingAcc.id, {
+            metat5AccountRef: nextMetat5Ref,
+            cfdAccountId: nextCfdId,
+            externalAccountRef: nextExternalRef,
+            accountNumber: nextAccountNumber,
+            accountName: nextDisplayName,
+            serverId,
+            serverName: resolvedServerName,
+            serverRegion: nextRegion,
+            marginMode: cleanMarginMode,
+            brokerName: 'DERIV SVG LLC',
+            brokerCompany: 'DERIV SVG LLC',
+          });
+          if (updated) hydratedAcc = updated;
+        }
+
+        const needsLinkUpdate =
+          (nextMetat5Ref && nextMetat5Ref !== existingLink.metat5AccountRef) ||
+          (nextCfdId && nextCfdId !== existingLink.cfdAccountId) ||
+          (cleanAccountNumber && cleanAccountNumber !== existingLink.accountNumber) ||
+          (nextServerName && nextServerName !== existingLink.serverName) ||
+          (nextRegion && nextRegion !== existingLink.serverRegion) ||
+          existingLink.accountEnv !== accountEnv;
+
+        if (needsLinkUpdate) {
+          if (this.pool) {
+            const upd = await this.pool.query(
+              `UPDATE trade_deriv_cfd_links
+               SET metat5_account_ref = COALESCE($1, metat5_account_ref),
+                   cfd_account_id = COALESCE($2, cfd_account_id),
+                   account_number = $3,
+                   account_env = $4,
+                   server_name = COALESCE($5, server_name),
+                   server_region = COALESCE($6, server_region),
+                   updated_at = NOW()
+               WHERE id = $7
+               RETURNING *`,
+              [nextMetat5Ref, nextCfdId, nextAccountNumber, accountEnv, nextServerName, nextRegion, existingLink.id]
+            );
+            if (upd.rows[0]) hydratedLink = this.mapPgTradeDerivLink(upd.rows[0]);
+          } else {
+            const mem = this.state.tradeDerivCfdLinks.find((l) => l.id === existingLink.id);
+            if (mem) {
+              mem.metat5AccountRef = nextMetat5Ref;
+              mem.cfdAccountId = nextCfdId;
+              mem.accountNumber = nextAccountNumber;
+              mem.accountEnv = accountEnv;
+              mem.serverName = nextServerName;
+              mem.serverRegion = nextRegion;
+              mem.updatedAt = new Date().toISOString();
+              hydratedLink = { ...mem };
+              this.persistFallback();
+            }
+          }
+        }
+        return { account: hydratedAcc, link: hydratedLink, created: false };
       }
     }
 
     const currency = (params.currency || 'USD').trim().toUpperCase().slice(0, 8);
     const leverage = Math.max(1, Math.min(2000, params.leverage ?? 100));
-    const { broker, server } = await this.ensureTradeDerivCfdBrokerServer();
-    const existingAccounts = await this.listAccountsByUser(params.userId);
-    const accountNumber = `TD${String(Math.floor(1000000 + Math.random() * 8999999))}`;
+    const { broker, server } = await this.ensureTradeDerivCfdBrokerServer({
+      serverName: cleanServerName,
+      serverRegion: cleanServerRegion,
+      accountEnv,
+    });
+    const resolvedAccountNumber =
+      cleanAccountNumber || `TD${String(Math.floor(1000000 + Math.random() * 8999999))}`;
+    const initialBalance =
+      typeof params.initialBalance === 'number' && Number.isFinite(params.initialBalance) && params.initialBalance >= 0
+        ? Number(params.initialBalance.toFixed(2))
+        : 0;
+    const withdrawable =
+      typeof params.withdrawableAmount === 'number' && Number.isFinite(params.withdrawableAmount) && params.withdrawableAmount >= 0
+        ? Number(params.withdrawableAmount.toFixed(2))
+        : initialBalance;
+    const reserved =
+      typeof params.marginReserved === 'number' && Number.isFinite(params.marginReserved) && params.marginReserved >= 0
+        ? Number(params.marginReserved.toFixed(2))
+        : 0;
+    const now = new Date().toISOString();
 
     const account = await this.createAccount({
       userId: params.userId,
       brokerId: broker.id,
-      brokerName: broker.name,
+      brokerName: 'DERIV SVG LLC',
+      brokerCompany: 'DERIV SVG LLC',
       serverId: server.id,
       serverName: server.serverName,
+      serverRegion: cleanServerRegion || server.region || null,
+      marginMode: cleanMarginMode,
       adapterType: 'trade_deriv_cfd',
       platform: 'mt5',
       metaapiCloudType: null,
       executionEngine: 'NONE',
-      accountNumber,
-      accountName: `${params.displayName || 'Trader'} CFD`,
-      actualAccountType: 'real',
+      accountNumber: resolvedAccountNumber,
+      accountName: (params.displayName || 'Trader').trim(),
+      actualAccountType: accountEnv,
       currency,
       leverage,
-      balance: 0,
+      balance: initialBalance,
       credit: 0,
-      equity: 0,
-      margin: 0,
-      freeMargin: 0,
+      equity: initialBalance,
+      margin: reserved,
+      freeMargin: Math.max(0, Number((initialBalance - reserved).toFixed(2))),
       marginLevel: 0,
       connectionStatus: 'connected',
-      externalAccountRef: params.externalUserId,
+      externalAccountRef: cleanRef || params.externalUserId,
+      metat5AccountRef: cleanRef,
+      cfdAccountId: cleanCfdId,
       encryptedCredentials: null,
-      isVirtualPaper: false,
-      initialCapital: 0,
+      isVirtualPaper: accountEnv === 'demo',
+      initialCapital: initialBalance,
       resetCount: 0,
-      marginReserved: 0,
-      withdrawableAmount: 0,
+      marginReserved: reserved,
+      withdrawableAmount: withdrawable,
       tradeDerivUserId: params.externalUserId,
-      walletSyncedAt: null,
+      walletSyncedAt: initialBalance > 0 || cleanRef ? now : null,
       fundingSource: 'trade_deriv_cfd',
       isActive: true,
       isSelected: true,
     });
 
-    const now = new Date().toISOString();
     const link: TradeDerivCfdLinkRecord = {
       id: generateId(),
       externalUserId: params.externalUserId,
       userId: params.userId,
       accountId: account.id,
       accountNumber: account.accountNumber,
+      metat5AccountRef: cleanRef,
+      cfdAccountId: cleanCfdId,
+      accountEnv,
+      serverName: server.serverName,
+      serverRegion: cleanServerRegion || server.region || null,
       currency,
-      authoritativeBalance: 0,
-      reservedMargin: 0,
-      withdrawableAmount: 0,
-      lastReconciledAt: null,
-      reconciliationStatus: 'pending',
+      authoritativeBalance: initialBalance,
+      reservedMargin: reserved,
+      withdrawableAmount: withdrawable,
+      lastReconciledAt: cleanRef ? now : null,
+      reconciliationStatus: cleanRef ? 'reconciled' : 'pending',
       metadata: { source: 'trade_deriv_sso' },
       createdAt: now,
       updatedAt: now,
@@ -3468,11 +3660,30 @@ class UnifiedStore {
     if (this.pool) {
       await this.pool.query(
         `INSERT INTO trade_deriv_cfd_links (
-          id, external_user_id, user_id, account_id, account_number, currency,
-          authoritative_balance, reserved_margin, withdrawable_amount, reconciliation_status, metadata
-        ) VALUES ($1,$2,$3,$4,$5,$6,0,0,0,'pending',$7::jsonb)
+          id, external_user_id, user_id, account_id, account_number,
+          metat5_account_ref, cfd_account_id, account_env, server_name, server_region,
+          currency, authoritative_balance, reserved_margin, withdrawable_amount,
+          reconciliation_status, metadata
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb)
         ON CONFLICT (external_user_id) DO NOTHING`,
-        [link.id, link.externalUserId, link.userId, link.accountId, link.accountNumber, link.currency, JSON.stringify(link.metadata)]
+        [
+          link.id,
+          link.externalUserId,
+          link.userId,
+          link.accountId,
+          link.accountNumber,
+          link.metat5AccountRef,
+          link.cfdAccountId,
+          link.accountEnv,
+          link.serverName,
+          link.serverRegion,
+          link.currency,
+          link.authoritativeBalance,
+          link.reservedMargin,
+          link.withdrawableAmount,
+          link.reconciliationStatus,
+          JSON.stringify(link.metadata),
+        ]
       );
       const saved = await this.getTradeDerivCfdLinkByExternalUserId(params.externalUserId);
       return { account, link: saved ?? link, created: true };
@@ -3481,6 +3692,154 @@ class UnifiedStore {
     this.state.tradeDerivCfdLinks.push(link);
     this.persistFallback();
     return { account, link, created: true };
+  }
+
+  /**
+   * Synchronizes authoritative TradeDeriv snapshot metadata & references into both
+   * trading_accounts and trade_deriv_cfd_links without fabricating placeholders.
+   */
+  async syncTradeDerivAccountSnapshot(params: {
+    accountId: string;
+    externalUserId: string;
+    metat5AccountRef?: string | null;
+    cfdAccountId?: string | null;
+    accountNumber?: string | null;
+    fullName?: string | null;
+    serverName?: string | null;
+    serverRegion?: string | null;
+    marginMode?: string | null;
+    accountEnv?: 'real' | 'demo';
+    currency?: string | null;
+    balance?: number | null;
+    withdrawableAmount?: number | null;
+    marginReserved?: number | null;
+    reconciliationStatus?: 'pending' | 'reconciled' | 'drift_detected' | 'halted';
+  }): Promise<{ account: TradingAccountRecord | undefined; link: TradeDerivCfdLinkRecord | undefined }> {
+    const existingAcc = await this.getAccountById(params.accountId);
+    if (!existingAcc) return { account: undefined, link: undefined };
+    const existingLink =
+      (await this.getTradeDerivCfdLinkByAccountId(params.accountId)) ||
+      (await this.getTradeDerivCfdLinkByExternalUserId(params.externalUserId));
+
+    const nextMetat5Ref = params.metat5AccountRef?.trim() || existingAcc.metat5AccountRef || existingLink?.metat5AccountRef || null;
+    const nextCfdId = params.cfdAccountId?.trim() || existingAcc.cfdAccountId || existingLink?.cfdAccountId || null;
+    const nextAccountNumber = params.accountNumber?.trim() || existingAcc.accountNumber;
+    const nextExternalRef = nextMetat5Ref || existingAcc.externalAccountRef || params.externalUserId;
+    const nextName = params.fullName?.trim() || existingAcc.accountName;
+    const nextCurrency = params.currency?.trim().toUpperCase().slice(0, 8) || existingAcc.currency;
+    const nextRegion = params.serverRegion?.trim() || existingAcc.serverRegion || existingLink?.serverRegion || null;
+    const nextMarginMode = params.marginMode?.trim() || existingAcc.marginMode || 'Hedge';
+    const nextEnv = params.accountEnv ?? existingLink?.accountEnv ?? (existingAcc.actualAccountType === 'demo' ? 'demo' : 'real');
+    const now = new Date().toISOString();
+
+    let serverId = existingAcc.serverId;
+    let resolvedServerName = existingAcc.serverName;
+    if (params.serverName?.trim() && params.serverName.trim() !== existingAcc.serverName) {
+      const { server } = await this.ensureTradeDerivCfdBrokerServer({
+        serverName: params.serverName.trim(),
+        serverRegion: nextRegion,
+        accountEnv: nextEnv,
+      });
+      serverId = server.id;
+      resolvedServerName = server.serverName;
+    }
+
+    const patch: Partial<TradingAccountRecord> = {
+      metat5AccountRef: nextMetat5Ref,
+      cfdAccountId: nextCfdId,
+      externalAccountRef: nextExternalRef,
+      accountNumber: nextAccountNumber,
+      accountName: nextName,
+      currency: nextCurrency,
+      serverId,
+      serverName: resolvedServerName,
+      serverRegion: nextRegion,
+      marginMode: nextMarginMode,
+      brokerName: 'DERIV SVG LLC',
+      brokerCompany: 'DERIV SVG LLC',
+      walletSyncedAt: now,
+      lastSyncedAt: now,
+    };
+
+    if (typeof params.balance === 'number' && Number.isFinite(params.balance)) {
+      const bal = Number(params.balance.toFixed(2));
+      const reserved =
+        typeof params.marginReserved === 'number' && Number.isFinite(params.marginReserved)
+          ? Number(params.marginReserved.toFixed(2))
+          : existingAcc.marginReserved ?? existingAcc.margin;
+      const withdrawable =
+        typeof params.withdrawableAmount === 'number' && Number.isFinite(params.withdrawableAmount)
+          ? Number(params.withdrawableAmount.toFixed(2))
+          : Math.max(0, Number((bal - reserved).toFixed(2)));
+      patch.balance = bal;
+      patch.equity = bal;
+      patch.marginReserved = reserved;
+      patch.freeMargin = Math.max(0, Number((bal - existingAcc.margin).toFixed(2)));
+      patch.withdrawableAmount = withdrawable;
+    }
+
+    const updatedAcc = await this.updateAccount(existingAcc.id, patch);
+
+    let updatedLink = existingLink;
+    if (existingLink) {
+      const authBal =
+        typeof params.balance === 'number' && Number.isFinite(params.balance)
+          ? Number(params.balance.toFixed(2))
+          : existingLink.authoritativeBalance;
+      const resMargin =
+        typeof params.marginReserved === 'number' && Number.isFinite(params.marginReserved)
+          ? Number(params.marginReserved.toFixed(2))
+          : existingLink.reservedMargin;
+      const wd =
+        typeof params.withdrawableAmount === 'number' && Number.isFinite(params.withdrawableAmount)
+          ? Number(params.withdrawableAmount.toFixed(2))
+          : existingLink.withdrawableAmount;
+      const status = params.reconciliationStatus ?? (nextMetat5Ref ? 'reconciled' : existingLink.reconciliationStatus);
+
+      if (this.pool) {
+        const res = await this.pool.query(
+          `UPDATE trade_deriv_cfd_links
+           SET metat5_account_ref = COALESCE($1, metat5_account_ref),
+               cfd_account_id = COALESCE($2, cfd_account_id),
+               account_number = $3,
+               account_env = $4,
+               server_name = $5,
+               server_region = COALESCE($6, server_region),
+               currency = $7,
+               authoritative_balance = $8,
+               reserved_margin = $9,
+               withdrawable_amount = $10,
+               reconciliation_status = $11,
+               last_reconciled_at = NOW(),
+               updated_at = NOW()
+           WHERE id = $12
+           RETURNING *`,
+          [nextMetat5Ref, nextCfdId, nextAccountNumber, nextEnv, resolvedServerName, nextRegion, nextCurrency, authBal, resMargin, wd, status, existingLink.id]
+        );
+        updatedLink = res.rows[0] ? this.mapPgTradeDerivLink(res.rows[0]) : existingLink;
+      } else {
+        const mem = this.state.tradeDerivCfdLinks.find((l) => l.id === existingLink.id);
+        if (mem) {
+          mem.metat5AccountRef = nextMetat5Ref;
+          mem.cfdAccountId = nextCfdId;
+          mem.accountNumber = nextAccountNumber;
+          mem.accountEnv = nextEnv;
+          mem.serverName = resolvedServerName;
+          mem.serverRegion = nextRegion;
+          mem.currency = nextCurrency;
+          mem.authoritativeBalance = authBal;
+          mem.reservedMargin = resMargin;
+          mem.withdrawableAmount = wd;
+          mem.reconciliationStatus = status;
+          mem.lastReconciledAt = now;
+          mem.updatedAt = now;
+          updatedLink = { ...mem };
+          this.persistFallback();
+        }
+      }
+    }
+
+    return { account: updatedAcc, link: updatedLink };
   }
 
   async listWalletTransfersByAccount(accountId: string): Promise<WalletTransferRecord[]> {
@@ -3497,6 +3856,22 @@ class UnifiedStore {
       .map((t) => Object.freeze({ ...t, metadata: Object.freeze({ ...t.metadata }) }));
   }
 
+  async listWalletTransfersByUser(userId: string, limit = 50): Promise<WalletTransferRecord[]> {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    if (this.pool) {
+      const res = await this.pool.query(
+        'SELECT * FROM wallet_transfers WHERE user_id = $1 ORDER BY seq_no DESC LIMIT $2',
+        [userId, safeLimit]
+      );
+      return res.rows.map((r) => this.mapPgWalletTransfer(r));
+    }
+    return this.state.walletTransfers
+      .filter((t) => t.userId === userId)
+      .sort((a, b) => b.seqNo - a.seqNo)
+      .slice(0, safeLimit)
+      .map((t) => Object.freeze({ ...t, metadata: Object.freeze({ ...t.metadata }) }));
+  }
+
   /**
    * Atomically credits a real TRADE DERIV CFD allocation into the user's METAT5 CFD account.
    * Strictly idempotent: re-sending the same idempotencyKey NEVER double-credits funds.
@@ -3505,6 +3880,9 @@ class UnifiedStore {
     externalUserId: string;
     idempotencyKey: string;
     externalTransferId?: string | null;
+    metat5AccountRef?: string | null;
+    sourceAccountRef?: string | null;
+    destinationAccountRef?: string | null;
     amount: number;
     currency: string;
     notes?: string;
@@ -3531,7 +3909,7 @@ class UnifiedStore {
       try {
         await client.query('BEGIN');
         const accRes = await client.query(
-          `SELECT ta.*, bp.name AS broker_name, bp.adapter_type, bs.server_name
+          `SELECT ta.*, bp.name AS broker_name, bp.company AS broker_company, bp.adapter_type, bs.server_name, bs.region AS bs_server_region
            FROM trading_accounts ta
            JOIN broker_providers bp ON ta.broker_id = bp.id
            JOIN broker_servers bs ON ta.server_id = bs.id
@@ -3548,6 +3926,17 @@ class UnifiedStore {
           await client.query('ROLLBACK');
           throw new Error(`Currency mismatch: account is ${acc.currency}, allocation is ${cleanCurrency}.`);
         }
+
+        const resolvedMetat5Ref =
+          params.metat5AccountRef?.trim() || acc.metat5AccountRef || link.metat5AccountRef || null;
+        if (!resolvedMetat5Ref) {
+          await client.query('ROLLBACK');
+          throw new Error('Missing required metat5_account_ref for CFD allocation.');
+        }
+        const resolvedSourceRef = params.sourceAccountRef?.trim() || null;
+        const resolvedDestRef = params.destinationAccountRef?.trim() || resolvedMetat5Ref;
+        const resolvedEnv: 'real' | 'demo' =
+          link.accountEnv || (acc.actualAccountType === 'demo' ? 'demo' : 'real');
 
         const existingTx = await client.query(
           'SELECT * FROM wallet_transfers WHERE idempotency_key = $1',
@@ -3583,9 +3972,10 @@ class UnifiedStore {
         const txRes = await client.query(
           `INSERT INTO wallet_transfers (
             id, idempotency_key, external_transfer_id, external_user_id, user_id, account_id,
+            metat5_account_ref, source_account_ref, destination_account_ref, account_env,
             direction, amount, currency, balance_before, balance_after,
             free_margin_before, free_margin_after, status, reason, metadata, reconciled_at, created_at
-          ) VALUES ($1,$2,$3,$4,$5,$6,'allocation_in',$7,$8,$9,$10,$11,$12,'completed',NULL,$13::jsonb,NOW(),NOW())
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'allocation_in',$11,$12,$13,$14,$15,$16,'completed',NULL,$17::jsonb,NOW(),NOW())
           RETURNING *`,
           [
             generateId(),
@@ -3594,6 +3984,10 @@ class UnifiedStore {
             params.externalUserId,
             acc.userId,
             acc.id,
+            resolvedMetat5Ref,
+            resolvedSourceRef,
+            resolvedDestRef,
+            resolvedEnv,
             cleanAmount,
             cleanCurrency,
             balanceBefore,
@@ -3624,32 +4018,35 @@ class UnifiedStore {
             cleanCurrency,
             params.externalTransferId ?? params.idempotencyKey,
             params.notes || `${isInitial ? 'Initial' : 'Additional'} TRADE DERIV CFD allocation (+${cleanAmount.toFixed(2)} ${cleanCurrency})`,
-            JSON.stringify({ externalUserId: params.externalUserId, externalTransferId: params.externalTransferId ?? null, ...(params.metadata ?? {}) }),
+            JSON.stringify({ externalUserId: params.externalUserId, externalTransferId: params.externalTransferId ?? null, metat5AccountRef: resolvedMetat5Ref, ...(params.metadata ?? {}) }),
           ]
         );
 
         await client.query(
           `UPDATE trading_accounts
            SET balance = $1, equity = $2, free_margin = $3, withdrawable_amount = $4,
-               initial_capital = CASE WHEN COALESCE(initial_capital, 0) = 0 THEN $5 ELSE initial_capital END,
+               metat5_account_ref = COALESCE(metat5_account_ref, $5),
+               initial_capital = CASE WHEN COALESCE(initial_capital, 0) = 0 THEN $6 ELSE initial_capital END,
                wallet_synced_at = NOW(), funding_source = 'trade_deriv_cfd',
                updated_at = NOW(), last_synced_at = NOW()
-           WHERE id = $6`,
-          [balanceAfter, equityAfter, freeMarginAfter, withdrawableAfter, cleanAmount, acc.id]
+           WHERE id = $7`,
+          [balanceAfter, equityAfter, freeMarginAfter, withdrawableAfter, resolvedMetat5Ref, cleanAmount, acc.id]
         );
 
         await client.query(
           `UPDATE trade_deriv_cfd_links
            SET authoritative_balance = $1, withdrawable_amount = $2,
+               metat5_account_ref = COALESCE(metat5_account_ref, $3),
                last_reconciled_at = NOW(), reconciliation_status = 'reconciled', updated_at = NOW()
-           WHERE account_id = $3`,
-          [balanceAfter, withdrawableAfter, acc.id]
+           WHERE account_id = $4`,
+          [balanceAfter, withdrawableAfter, resolvedMetat5Ref, acc.id]
         );
 
         await client.query('COMMIT');
         return {
           account: {
             ...acc,
+            metat5AccountRef: acc.metat5AccountRef || resolvedMetat5Ref,
             balance: balanceAfter,
             equity: equityAfter,
             freeMargin: freeMarginAfter,
@@ -3675,6 +4072,16 @@ class UnifiedStore {
     if (acc.currency.toUpperCase() !== cleanCurrency) {
       throw new Error(`Currency mismatch: account is ${acc.currency}, allocation is ${cleanCurrency}.`);
     }
+    const resolvedMetat5Ref =
+      params.metat5AccountRef?.trim() || acc.metat5AccountRef || link.metat5AccountRef || null;
+    if (!resolvedMetat5Ref) {
+      throw new Error('Missing required metat5_account_ref for CFD allocation.');
+    }
+    const resolvedSourceRef = params.sourceAccountRef?.trim() || null;
+    const resolvedDestRef = params.destinationAccountRef?.trim() || resolvedMetat5Ref;
+    const resolvedEnv: 'real' | 'demo' =
+      link.accountEnv || (acc.actualAccountType === 'demo' ? 'demo' : 'real');
+
     const existing = this.state.walletTransfers.find((t) => t.idempotencyKey === params.idempotencyKey);
     if (existing) {
       const led = this.state.paperLedger.find((e) => e.idempotencyKey === `alloc:${params.idempotencyKey}`) ?? null;
@@ -3703,6 +4110,10 @@ class UnifiedStore {
       externalUserId: params.externalUserId,
       userId: acc.userId,
       accountId: acc.id,
+      metat5AccountRef: resolvedMetat5Ref,
+      sourceAccountRef: resolvedSourceRef,
+      destinationAccountRef: resolvedDestRef,
+      accountEnv: resolvedEnv,
       direction: 'allocation_in',
       amount: cleanAmount,
       currency: cleanCurrency,
@@ -3730,13 +4141,14 @@ class UnifiedStore {
       currency: cleanCurrency,
       referenceId: params.externalTransferId ?? params.idempotencyKey,
       notes: params.notes || `${isInitial ? 'Initial' : 'Additional'} TRADE DERIV CFD allocation (+${cleanAmount.toFixed(2)} ${cleanCurrency})`,
-      metadata: { externalUserId: params.externalUserId, externalTransferId: params.externalTransferId ?? null, ...(params.metadata ?? {}) },
+      metadata: { externalUserId: params.externalUserId, externalTransferId: params.externalTransferId ?? null, metat5AccountRef: resolvedMetat5Ref, ...(params.metadata ?? {}) },
     });
 
     acc.balance = balanceAfter;
     acc.equity = equityAfter;
     acc.freeMargin = freeMarginAfter;
     acc.withdrawableAmount = withdrawableAfter;
+    acc.metat5AccountRef = acc.metat5AccountRef || resolvedMetat5Ref;
     if (!acc.initialCapital || acc.initialCapital === 0) acc.initialCapital = cleanAmount;
     acc.walletSyncedAt = now;
     acc.fundingSource = 'trade_deriv_cfd';
@@ -3746,6 +4158,7 @@ class UnifiedStore {
     if (memLink) {
       memLink.authoritativeBalance = balanceAfter;
       memLink.withdrawableAmount = withdrawableAfter;
+      memLink.metat5AccountRef = memLink.metat5AccountRef || resolvedMetat5Ref;
       memLink.lastReconciledAt = now;
       memLink.reconciliationStatus = 'reconciled';
       memLink.updatedAt = now;
@@ -3762,6 +4175,9 @@ class UnifiedStore {
     externalUserId: string;
     idempotencyKey: string;
     externalTransferId?: string | null;
+    metat5AccountRef?: string | null;
+    sourceAccountRef?: string | null;
+    destinationAccountRef?: string | null;
     amount: number;
     currency: string;
     safeMarginLevelPct?: number;
@@ -3800,7 +4216,7 @@ class UnifiedStore {
       try {
         await client.query('BEGIN');
         const accRes = await client.query(
-          `SELECT ta.*, bp.name AS broker_name, bp.adapter_type, bs.server_name
+          `SELECT ta.*, bp.name AS broker_name, bp.company AS broker_company, bp.adapter_type, bs.server_name, bs.region AS bs_server_region
            FROM trading_accounts ta
            JOIN broker_providers bp ON ta.broker_id = bp.id
            JOIN broker_servers bs ON ta.server_id = bs.id
@@ -3817,6 +4233,17 @@ class UnifiedStore {
           await client.query('ROLLBACK');
           throw new Error(`Currency mismatch: account is ${acc.currency}, withdrawal is ${cleanCurrency}.`);
         }
+
+        const resolvedMetat5Ref =
+          params.metat5AccountRef?.trim() || acc.metat5AccountRef || link.metat5AccountRef || null;
+        if (!resolvedMetat5Ref) {
+          await client.query('ROLLBACK');
+          throw new Error('Missing required metat5_account_ref for CFD withdrawal.');
+        }
+        const resolvedSourceRef = params.sourceAccountRef?.trim() || resolvedMetat5Ref;
+        const resolvedDestRef = params.destinationAccountRef?.trim() || null;
+        const resolvedEnv: 'real' | 'demo' =
+          link.accountEnv || (acc.actualAccountType === 'demo' ? 'demo' : 'real');
 
         const existingTx = await client.query(
           'SELECT * FROM wallet_transfers WHERE idempotency_key = $1',
@@ -3849,9 +4276,10 @@ class UnifiedStore {
           const rejRes = await client.query(
             `INSERT INTO wallet_transfers (
               id, idempotency_key, external_transfer_id, external_user_id, user_id, account_id,
+              metat5_account_ref, source_account_ref, destination_account_ref, account_env,
               direction, amount, currency, balance_before, balance_after,
               free_margin_before, free_margin_after, status, reason, metadata, reconciled_at, created_at
-            ) VALUES ($1,$2,$3,$4,$5,$6,'withdrawal_out',$7,$8,$9,$9,$10,$10,'rejected',$11,$12::jsonb,NOW(),NOW())
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'withdrawal_out',$11,$12,$13,$13,$14,$14,'rejected',$15,$16::jsonb,NOW(),NOW())
             RETURNING *`,
             [
               generateId(),
@@ -3860,6 +4288,10 @@ class UnifiedStore {
               params.externalUserId,
               acc.userId,
               acc.id,
+              resolvedMetat5Ref,
+              resolvedSourceRef,
+              resolvedDestRef,
+              resolvedEnv,
               cleanAmount,
               cleanCurrency,
               balanceBefore,
@@ -3892,9 +4324,10 @@ class UnifiedStore {
         const txRes = await client.query(
           `INSERT INTO wallet_transfers (
             id, idempotency_key, external_transfer_id, external_user_id, user_id, account_id,
+            metat5_account_ref, source_account_ref, destination_account_ref, account_env,
             direction, amount, currency, balance_before, balance_after,
             free_margin_before, free_margin_after, status, reason, metadata, reconciled_at, created_at
-          ) VALUES ($1,$2,$3,$4,$5,$6,'withdrawal_out',$7,$8,$9,$10,$11,$12,'completed',NULL,$13::jsonb,NOW(),NOW())
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'withdrawal_out',$11,$12,$13,$14,$15,$16,'completed',NULL,$17::jsonb,NOW(),NOW())
           RETURNING *`,
           [
             generateId(),
@@ -3903,6 +4336,10 @@ class UnifiedStore {
             params.externalUserId,
             acc.userId,
             acc.id,
+            resolvedMetat5Ref,
+            resolvedSourceRef,
+            resolvedDestRef,
+            resolvedEnv,
             cleanAmount,
             cleanCurrency,
             balanceBefore,
@@ -3932,23 +4369,25 @@ class UnifiedStore {
             cleanCurrency,
             params.externalTransferId ?? params.idempotencyKey,
             params.notes || `TRADE DERIV CFD withdrawal (-${cleanAmount.toFixed(2)} ${cleanCurrency})`,
-            JSON.stringify({ externalUserId: params.externalUserId, externalTransferId: params.externalTransferId ?? null, usedMargin: acc.margin, ...(params.metadata ?? {}) }),
+            JSON.stringify({ externalUserId: params.externalUserId, externalTransferId: params.externalTransferId ?? null, metat5AccountRef: resolvedMetat5Ref, usedMargin: acc.margin, ...(params.metadata ?? {}) }),
           ]
         );
 
         await client.query(
           `UPDATE trading_accounts
            SET balance = $1, equity = $2, free_margin = $3, margin_level = $4,
-               withdrawable_amount = $5, wallet_synced_at = NOW(), updated_at = NOW(), last_synced_at = NOW()
-           WHERE id = $6`,
-          [balanceAfter, equityAfter, freeMarginAfter, marginLevelAfter, withdrawableAfter, acc.id]
+               withdrawable_amount = $5, metat5_account_ref = COALESCE(metat5_account_ref, $6),
+               wallet_synced_at = NOW(), updated_at = NOW(), last_synced_at = NOW()
+           WHERE id = $7`,
+          [balanceAfter, equityAfter, freeMarginAfter, marginLevelAfter, withdrawableAfter, resolvedMetat5Ref, acc.id]
         );
         await client.query(
           `UPDATE trade_deriv_cfd_links
            SET authoritative_balance = $1, withdrawable_amount = $2,
+               metat5_account_ref = COALESCE(metat5_account_ref, $3),
                last_reconciled_at = NOW(), reconciliation_status = 'reconciled', updated_at = NOW()
-           WHERE account_id = $3`,
-          [balanceAfter, withdrawableAfter, acc.id]
+           WHERE account_id = $4`,
+          [balanceAfter, withdrawableAfter, resolvedMetat5Ref, acc.id]
         );
 
         await client.query('COMMIT');
@@ -3956,6 +4395,7 @@ class UnifiedStore {
           allowed: true,
           account: {
             ...acc,
+            metat5AccountRef: acc.metat5AccountRef || resolvedMetat5Ref,
             balance: balanceAfter,
             equity: equityAfter,
             freeMargin: freeMarginAfter,
@@ -3982,6 +4422,16 @@ class UnifiedStore {
     if (acc.currency.toUpperCase() !== cleanCurrency) {
       throw new Error(`Currency mismatch: account is ${acc.currency}, withdrawal is ${cleanCurrency}.`);
     }
+    const resolvedMetat5Ref =
+      params.metat5AccountRef?.trim() || acc.metat5AccountRef || link.metat5AccountRef || null;
+    if (!resolvedMetat5Ref) {
+      throw new Error('Missing required metat5_account_ref for CFD withdrawal.');
+    }
+    const resolvedSourceRef = params.sourceAccountRef?.trim() || resolvedMetat5Ref;
+    const resolvedDestRef = params.destinationAccountRef?.trim() || null;
+    const resolvedEnv: 'real' | 'demo' =
+      link.accountEnv || (acc.actualAccountType === 'demo' ? 'demo' : 'real');
+
     const existing = this.state.walletTransfers.find((t) => t.idempotencyKey === params.idempotencyKey);
     if (existing) {
       const led = this.state.paperLedger.find((e) => e.idempotencyKey === `wdr:${params.idempotencyKey}`) ?? null;
@@ -4014,6 +4464,10 @@ class UnifiedStore {
         externalUserId: params.externalUserId,
         userId: acc.userId,
         accountId: acc.id,
+        metat5AccountRef: resolvedMetat5Ref,
+        sourceAccountRef: resolvedSourceRef,
+        destinationAccountRef: resolvedDestRef,
+        accountEnv: resolvedEnv,
         direction: 'withdrawal_out',
         amount: cleanAmount,
         currency: cleanCurrency,
@@ -4057,6 +4511,10 @@ class UnifiedStore {
       externalUserId: params.externalUserId,
       userId: acc.userId,
       accountId: acc.id,
+      metat5AccountRef: resolvedMetat5Ref,
+      sourceAccountRef: resolvedSourceRef,
+      destinationAccountRef: resolvedDestRef,
+      accountEnv: resolvedEnv,
       direction: 'withdrawal_out',
       amount: cleanAmount,
       currency: cleanCurrency,
@@ -4084,7 +4542,7 @@ class UnifiedStore {
       currency: cleanCurrency,
       referenceId: params.externalTransferId ?? params.idempotencyKey,
       notes: params.notes || `TRADE DERIV CFD withdrawal (-${cleanAmount.toFixed(2)} ${cleanCurrency})`,
-      metadata: { externalUserId: params.externalUserId, externalTransferId: params.externalTransferId ?? null, usedMargin: acc.margin, ...(params.metadata ?? {}) },
+      metadata: { externalUserId: params.externalUserId, externalTransferId: params.externalTransferId ?? null, metat5AccountRef: resolvedMetat5Ref, usedMargin: acc.margin, ...(params.metadata ?? {}) },
     });
 
     acc.balance = balanceAfter;
@@ -4092,6 +4550,7 @@ class UnifiedStore {
     acc.freeMargin = freeMarginAfter;
     acc.marginLevel = marginLevelAfter;
     acc.withdrawableAmount = withdrawableAfter;
+    acc.metat5AccountRef = acc.metat5AccountRef || resolvedMetat5Ref;
     acc.walletSyncedAt = now;
     acc.updatedAt = now;
 
@@ -4099,6 +4558,7 @@ class UnifiedStore {
     if (memLink) {
       memLink.authoritativeBalance = balanceAfter;
       memLink.withdrawableAmount = withdrawableAfter;
+      memLink.metat5AccountRef = memLink.metat5AccountRef || resolvedMetat5Ref;
       memLink.lastReconciledAt = now;
       memLink.reconciliationStatus = 'reconciled';
       memLink.updatedAt = now;

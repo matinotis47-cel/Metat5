@@ -430,7 +430,10 @@ brokersRouter.post('/accounts/:id/sync', requireAuth, async (req: AuthenticatedR
           return;
         }
       } else {
-        const remote = await tradeDerivClient.fetchAuthoritativeCfdAccount(account.tradeDerivUserId);
+        const remote = await tradeDerivClient.fetchAuthoritativeCfdAccount(
+          account.tradeDerivUserId,
+          account.metat5AccountRef ?? undefined
+        );
         if (!remote.ok) {
           const status = remote.status >= 400 && remote.status < 600 ? remote.status : 502;
           res.status(status).json({
@@ -439,10 +442,23 @@ brokersRouter.post('/accounts/:id/sync', requireAuth, async (req: AuthenticatedR
           return;
         }
         const snap = remote.snapshot;
-        const patch: Record<string, unknown> = {
-          balance: snap.allocatedBalance,
+        await store.syncTradeDerivAccountSnapshot({
+          accountId: account.id,
+          externalUserId: account.tradeDerivUserId,
+          metat5AccountRef: snap.metat5AccountRef ?? snap.accountRef,
+          cfdAccountId: snap.cfdAccountId,
+          accountNumber: snap.accountNumber,
+          fullName: snap.fullName,
+          serverName: snap.serverName,
+          serverRegion: snap.serverRegion,
+          marginMode: snap.marginMode,
+          accountEnv: snap.accountEnv,
           currency: snap.currency,
-        };
+          balance: snap.allocatedBalance,
+          withdrawableAmount: snap.availableBalance ?? snap.freeMargin,
+          marginReserved: snap.reservedMargin ?? snap.usedMargin,
+        });
+        const patch: Record<string, unknown> = {};
         if (Number.isFinite(snap.leverage)) patch.leverage = snap.leverage;
         if (Number.isFinite(snap.equity)) patch.equity = snap.equity;
         if (Number.isFinite(snap.usedMargin ?? snap.reservedMargin)) {
@@ -452,7 +468,9 @@ brokersRouter.post('/accounts/:id/sync', requireAuth, async (req: AuthenticatedR
         if (Number.isFinite(snap.freeMargin ?? snap.availableBalance)) {
           patch.freeMargin = snap.freeMargin ?? snap.availableBalance;
         }
-        await store.updateAccount(account.id, patch);
+        if (Object.keys(patch).length > 0) {
+          await store.updateAccount(account.id, patch);
+        }
         await store.computeAccountReconciliation({
           externalUserId: account.tradeDerivUserId,
           authoritativeBalance: snap.allocatedBalance,

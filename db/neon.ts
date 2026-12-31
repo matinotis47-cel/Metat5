@@ -11,6 +11,18 @@ function sanitizeDbUrl(raw: string | undefined): string | undefined {
   if (!trimmed || trimmed.includes('MY_DATABASE')) {
     return undefined;
   }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+      return undefined;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host === 'base' || host === 'host' || host === 'localhost.localdomain') {
+      return undefined;
+    }
+  } catch {
+    return undefined;
+  }
   return trimmed;
 }
 

@@ -10,9 +10,32 @@ import {
   Info,
   X,
   Server,
+  ArrowLeftRight,
 } from 'lucide-react';
 import { useTerminal } from '../../context/TerminalContext';
 import { getBrokerBadge } from '../mt5/NavigationDrawer';
+import { TransferModal } from './TransferModal';
+
+function resolveProfileBrokerName(brokerName?: string, adapterType?: string): string {
+  const n = (brokerName || '').toLowerCase();
+  if (adapterType === 'trade_deriv_cfd' || n.includes('deriv')) {
+    return 'DERIV SVG LLC';
+  }
+  return brokerName || '';
+}
+
+function resolveAccessServerLine(params: {
+  serverRegion?: string | null;
+  serverName?: string | null;
+  marginMode?: string | null;
+}): string {
+  const mode = (params.marginMode || 'Hedge').trim() || 'Hedge';
+  const region = (params.serverRegion || '').trim();
+  if (region && region.toLowerCase() !== (params.serverName || '').trim().toLowerCase()) {
+    return `Access Server - ${region}, ${mode}`;
+  }
+  return `Access Server - ${mode}`;
+}
 
 export const AccountManagementScreen: React.FC = () => {
   const {
@@ -34,6 +57,7 @@ export const AccountManagementScreen: React.FC = () => {
   const [notifDialogOpen, setNotifDialogOpen] = useState(false);
   const [notifEnabled, setNotifEnabled] = useState(false);
   const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [transferOpen, setTransferOpen] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
 
   const handleSelect = async (id: string) => {
@@ -217,19 +241,33 @@ export const AccountManagementScreen: React.FC = () => {
             </button>
           </div>
         )}
-        {/* Active Account Card (Exact Screenshot 221942 / 222656) */}
+        {/* Active Account Card (Exact Deriv Reference Screenshot) */}
         {activeAccount ? (
-          <div className="bg-slate-100 dark:bg-[#1C1F26] rounded-2xl p-4 text-center space-y-1.5 relative">
-            <div className="flex justify-center pb-1">
-              <div
-                className={`w-11 h-11 rounded-full flex items-center justify-center text-xl ${activeBadge.bg} ${activeBadge.text}`}
-              >
-                {activeBadge.label}
-              </div>
+          <>
+          <div className="bg-slate-100 dark:bg-[#202328] rounded-[22px] px-5 pt-5 pb-4 text-center space-y-1 relative">
+            <div className="flex justify-center pb-1.5">
+              {activeAccount.adapterType === 'trade_deriv_cfd' ||
+              activeAccount.brokerName.toLowerCase().includes('deriv') ? (
+                <div className="w-11 h-11 rounded-full bg-[#FF444F] flex items-center justify-center shrink-0">
+                  <svg
+                    viewBox="0 0 32 32"
+                    className="w-6 h-6 text-white fill-current"
+                    aria-hidden="true"
+                  >
+                    <path d="M21.4 6h3.4L21.5 26h-3.4l.4-2.1c-1.2 1.5-2.8 2.4-4.8 2.4-3.6 0-5.8-2.6-5.8-6.4 0-5 3.2-9 7.8-9 1.9 0 3.4.8 4.3 2.1L21.4 6zm-5 7.9c-2.6 0-4.7 2.4-4.7 5.7 0 2.3 1.2 3.8 3.2 3.8 2.7 0 4.6-2.4 4.6-5.6 0-2.4-1.2-3.9-3.1-3.9z" />
+                  </svg>
+                </div>
+              ) : (
+                <div
+                  className={`w-11 h-11 rounded-full flex items-center justify-center text-xl ${activeBadge.bg} ${activeBadge.text}`}
+                >
+                  {activeBadge.label}
+                </div>
+              )}
             </div>
 
-            <div className="flex items-center justify-center gap-2">
-              <span className="text-[15px] font-bold uppercase tracking-wide text-slate-900 dark:text-white">
+            <div className="flex items-center justify-center gap-2 pt-0.5">
+              <span className="text-[16px] font-bold uppercase tracking-[0.02em] text-slate-900 dark:text-white leading-tight">
                 {activeAccount.accountName}
               </span>
               {activeAccount.displayAccountType && (
@@ -239,26 +277,32 @@ export const AccountManagementScreen: React.FC = () => {
               )}
             </div>
 
-            <div className="text-[13px] font-medium text-[#2196F3]">
-              {activeAccount.brokerName}
+            <div className="text-[13.5px] font-medium text-[#2196F3] leading-snug pt-0.5">
+              {resolveProfileBrokerName(activeAccount.brokerName, activeAccount.adapterType)}
             </div>
 
-            <div className="flex items-center justify-center gap-1.5 text-[12px] text-[#8E9299] font-mono-num">
+            <div className="flex items-center justify-center gap-1.5 text-[13px] text-[#8E9299] font-mono-num pt-1 leading-snug">
               <span>
                 {activeAccount.accountNumber} — {activeAccount.serverName}
               </span>
               <button
                 type="button"
                 onClick={() => setPwdDialogAccount(activeAccount.accountNumber)}
-                className="text-[#8E9299] hover:text-white"
+                className="text-[#8E9299] hover:text-white inline-flex items-center"
                 aria-label="Account Server Info"
               >
                 <Info className="w-3.5 h-3.5" />
               </button>
             </div>
 
-            <div className="text-[12px] text-[#8E9299] flex items-center justify-center gap-2">
-              <span>Access Server - {activeAccount.serverName}, Hedge</span>
+            <div className="text-[13px] text-[#8E9299] flex items-center justify-center gap-2 leading-snug">
+              <span>
+                {resolveAccessServerLine({
+                  serverRegion: activeAccount.serverRegion,
+                  serverName: activeAccount.serverName,
+                  marginMode: activeAccount.marginMode,
+                })}
+              </span>
               {activeAccount.connectionStatus === 'connecting' && (
                 <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400">
                   Connecting...
@@ -272,36 +316,48 @@ export const AccountManagementScreen: React.FC = () => {
               )}
             </div>
 
-            <div className="pt-2 flex items-center justify-between">
+            <div className="pt-3 flex items-center justify-between">
               <button
                 type="button"
                 onClick={() => setQrModalOpen(true)}
-                className="p-1.5 text-[#8E9299] hover:text-white"
+                className="p-1 text-slate-600 dark:text-[#E5E7EB] hover:text-white"
                 aria-label="Account QR"
               >
                 <QrCode className="w-5 h-5" />
               </button>
 
               <div className="font-mono-num">
-                <span className="text-[18px] font-medium text-slate-900 dark:text-[#E5E7EB]">
+                <span className="text-[19px] font-normal text-slate-900 dark:text-white">
                   {activeAccount.balance.toLocaleString(undefined, {
                     minimumFractionDigits: 2,
                     maximumFractionDigits: 2,
                   })}
                 </span>{' '}
-                <span className="text-[12px] text-[#8E9299]">{activeAccount.currency}</span>
+                <span className="text-[12.5px] text-[#8E9299]">{activeAccount.currency}</span>
               </div>
 
               <button
                 type="button"
                 onClick={() => setNotifDialogOpen(true)}
-                className={`p-1.5 ${notifEnabled ? 'text-[#2196F3]' : 'text-[#8E9299] hover:text-white'}`}
+                className={`p-1 ${notifEnabled ? 'text-[#2196F3]' : 'text-slate-600 dark:text-[#E5E7EB] hover:text-white'}`}
                 aria-label="Trade Notifications"
               >
                 <Bell className="w-5 h-5" />
               </button>
             </div>
           </div>
+
+          {activeAccount.adapterType === 'trade_deriv_cfd' && (
+            <button
+              type="button"
+              onClick={() => setTransferOpen(true)}
+              className="w-full py-2.5 px-4 rounded-xl bg-[#202328] hover:bg-[#2A2E35] text-white text-[13.5px] font-medium flex items-center justify-center gap-2 border border-white/10"
+            >
+              <ArrowLeftRight className="w-4 h-4 text-[#2196F3]" />
+              <span>Transfer</span>
+            </button>
+          )}
+          </>
         ) : (
           <div className="bg-slate-100 dark:bg-[#1C1F26] rounded-2xl p-8 text-center space-y-3">
             <Server className="w-10 h-10 text-[#6B7280] mx-auto" />
@@ -476,6 +532,13 @@ export const AccountManagementScreen: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+      {/* Transfer Modal */}
+      {transferOpen && activeAccount && (
+        <TransferModal
+          accountId={activeAccount.id}
+          onClose={() => setTransferOpen(false)}
+        />
       )}
     </div>
   );
