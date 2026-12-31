@@ -2,6 +2,7 @@ import type { AdapterType, TradingAccountRecord } from '../../db/schema.ts';
 import { generateTicketNumber } from '../services/crypto.ts';
 import { marketData, type LiveQuote } from '../services/marketData.ts';
 import { store } from '../services/store.ts';
+import { getTradeDerivS2SConfig } from '../services/tradeDerivClient.ts';
 import {
   calculatePositionProfitUsd,
   calculateRequiredMarginUsd,
@@ -18,7 +19,14 @@ const oandaAdapter = new OandaBrokerAdapter();
 const alpacaAdapter = new AlpacaBrokerAdapter();
 
 function isInternalExecutionAdapter(type: AdapterType): boolean {
-  return type === 'trade_deriv_cfd' || type === 'paper_clearing';
+  if (type === 'paper_clearing') return true;
+  if (type === 'trade_deriv_cfd') {
+    return (
+      process.env.NODE_ENV !== 'production' &&
+      getTradeDerivS2SConfig().executionMode === 'local_internal'
+    );
+  }
+  return false;
 }
 
 function getInternalAdapter(type: AdapterType) {

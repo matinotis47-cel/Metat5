@@ -1441,17 +1441,21 @@ class MarketDataService extends EventEmitter {
   }
 
   public getDerivStatus() {
+    const endpointUrl = getDerivWsEndpoint();
+    const usesLegacyV3 = /\/websockets\/v3/i.test(endpointUrl);
     let endpointHost = 'api.derivws.com';
     try {
-      endpointHost = new URL(getDerivWsEndpoint()).host;
+      endpointHost = new URL(endpointUrl).host;
     } catch {
       // ignore
     }
     return {
       connected: this.derivConnected,
-      appId: getDerivAppId(),
+      appId: usesLegacyV3 ? getDerivAppId() : null,
+      requiresAppId: usesLegacyV3,
+      endpointVersion: usesLegacyV3 ? 'v3_legacy' : 'v1_public',
       endpointHost,
-      endpointUrl: getDerivWsEndpoint(),
+      endpointUrl,
       legacyOverrideApplied: isLegacyDerivUrlOverridden(),
       idleAware: this.idleAware,
       activeConsumers: this.consumers.size,

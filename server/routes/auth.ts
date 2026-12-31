@@ -6,6 +6,7 @@ import { generateId, hashPassword, signToken, verifyPassword } from '../services
 import {
   OAUTH_SESSION_COOKIE,
   appendSetCookie,
+  clearCookie,
   isSecureRequest,
   serializeCookie,
 } from '../services/oauthHelpers.ts';
@@ -79,6 +80,12 @@ authRouter.post('/register', validateBody(registerSchema), async (req, res) => {
     const { email, fullName, password } = req.body as z.infer<typeof registerSchema>;
     const existing = await store.getUserByEmail(email);
     if (existing) {
+      if (existing.authProvider === 'trade_deriv_oidc' || existing.externalUserId) {
+        res.status(409).json({
+          error: 'This email is managed by TRADE DERIV. Sign in via TRADE DERIV SSO instead of creating a separate password.',
+        });
+        return;
+      }
       res.status(409).json({ error: 'An account with this email already exists.' });
       return;
     }
@@ -139,6 +146,17 @@ authRouter.post('/register', validateBody(registerSchema), async (req, res) => {
     const token = signToken(
       { sub: user.id, email: user.email, role: user.roleName, jti, isAdmin: false },
       60 * 60 * 24
+    );
+    const secure = isSecureRequest(req);
+    appendSetCookie(
+      res,
+      serializeCookie(OAUTH_SESSION_COOKIE, token, {
+        maxAgeSeconds: 60 * 60 * 24,
+        path: '/',
+        httpOnly: true,
+        secure,
+        sameSite: secure ? 'None' : 'Lax',
+      })
     );
     res.status(201).json({ token, user: sanitizeUser(user) });
   } catch (err: any) {
@@ -221,6 +239,22 @@ authRouter.post('/login', validateBody(loginSchema), async (req, res) => {
     }
 
     const user = await store.getUserByEmail(email);
+    if (user && (user.authProvider === 'trade_deriv_oidc' || user.externalUserId)) {
+      await store.recordLoginActivity({
+        userId: user.id,
+        email,
+        eventType: 'login',
+        success: false,
+        ipAddress: req.ip ?? null,
+        userAgent: req.headers['user-agent'] ?? null,
+        failureReason: 'Direct login disabled for TRADE DERIV identity',
+      });
+      res.status(503).json({
+        error:
+          'Direct credential login federation to TRADE DERIV is not configured (TRADE_DERIV_AUTH_LOGIN_PATH is unset). Please sign in via TRADE DERIV SSO.',
+      });
+      return;
+    }
     if (!user || !verifyPassword(password, user.passwordHash)) {
       await store.recordLoginActivity({
         userId: user?.id ?? null,
@@ -282,6 +316,17 @@ authRouter.post('/login', validateBody(loginSchema), async (req, res) => {
       { sub: user.id, email: user.email, role: user.roleName, jti, isAdmin: false },
       60 * 60 * 24
     );
+    const secure = isSecureRequest(req);
+    appendSetCookie(
+      res,
+      serializeCookie(OAUTH_SESSION_COOKIE, token, {
+        maxAgeSeconds: 60 * 60 * 24,
+        path: '/',
+        httpOnly: true,
+        secure,
+        sameSite: secure ? 'None' : 'Lax',
+      })
+    );
     res.json({ token, user: sanitizeUser(user) });
   } catch (err) {
     console.error('[Auth] Login error:', err);
@@ -293,6 +338,7 @@ authRouter.post('/logout', requireAuth, async (req: AuthenticatedRequest, res) =
   if (req.auth?.jti) {
     await store.revokeSession(req.auth.jti);
   }
+  clearCookie(res, OAUTH_SESSION_COOKIE, '/', isSecureRequest(req));
   res.json({ ok: true });
 });
 
@@ -346,6 +392,12 @@ authRouter.post(
     const user = await store.getUserById(req.auth!.sub);
     if (!user) {
       res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    if (user.authProvider === 'trade_deriv_oidc' || user.externalUserId) {
+      res.status(403).json({
+        error: 'Passwords for TRADE DERIV accounts are managed in TRADE DERIV and cannot be changed in METAT5.',
+      });
       return;
     }
     const { currentPassword, newPassword } = req.body as z.infer<typeof changePasswordSchema>;

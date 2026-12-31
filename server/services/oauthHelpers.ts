@@ -44,12 +44,15 @@ export function isHttpsOrigin(url: string | null): boolean {
 }
 
 export function isSecureRequest(req: Request): boolean {
-  const canonical = getCanonicalAppUrl();
-  if (canonical) return canonical.startsWith('https://');
   if (req.secure) return true;
   const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
   if (proto === 'https') return true;
-  return process.env.NODE_ENV === 'production';
+  if (process.env.NODE_ENV === 'production') {
+    const canonical = getCanonicalAppUrl();
+    if (canonical) return canonical.startsWith('https://');
+    return true;
+  }
+  return false;
 }
 
 export function serializeCookie(
@@ -69,8 +72,11 @@ export function serializeCookie(
   if (options.httpOnly !== false) parts.push('HttpOnly');
   if (options.secure) {
     parts.push('Secure');
-    // Unpartitioned SameSite=None required for cross-site iframe OAuth callback cookies
-    parts.push(`SameSite=${options.sameSite ?? 'None'}`);
+    const sameSite = options.sameSite ?? 'None';
+    parts.push(`SameSite=${sameSite}`);
+    if (sameSite === 'None') {
+      parts.push('Partitioned');
+    }
   } else {
     parts.push(`SameSite=${options.sameSite === 'None' ? 'Lax' : options.sameSite ?? 'Lax'}`);
   }
@@ -263,7 +269,7 @@ export function renderOAuthCallbackHtml(params: {
 <body>
   <div class="card">
     <h1>${params.ok ? 'Sign-in Complete' : 'Sign-in Failed'}</h1>
-    <p>${params.ok ? 'Your TRADE DERIV identity has been verified for paper trading in METAT5. Returning to terminal...' : safeError || 'Unable to verify SSO session.'}</p>
+    <p>${params.ok ? 'Your TRADE DERIV identity has been verified for CFD trading in METAT5. Returning to terminal...' : safeError || 'Unable to verify SSO session.'}</p>
     <a href="/">Return to Terminal</a>
   </div>
   <script>

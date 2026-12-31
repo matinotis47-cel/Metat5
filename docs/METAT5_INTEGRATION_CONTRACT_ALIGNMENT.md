@@ -39,11 +39,11 @@ Non-negotiable invariants enforced in METAT5:
 
 | Route | Auth | Purpose |
 |---|---|---|
-| `POST /api/auth/sso/redeem` | Single-use `sso_code` + `state` | Redeems via `POST /api/metat5/sso/redeem`, sets `HttpOnly` cookie, maps user & `trade_deriv_cfd` account |
-| `GET /api/auth/sso/handoff` | `?sso_code=&state=` or `?ticket=` | Browser redirect handoff; sets `HttpOnly` cookie, `Referrer-Policy: no-referrer`, strips query params |
+| `POST /api/auth/sso/redeem` | Single-use `sso_code` + `state` | Redeems via `POST /api/metat5/sso/redeem`, sets `HttpOnly; Secure; SameSite=None; Partitioned` cookie (HTTPS), maps user & `trade_deriv_cfd` account; releases local code reservation strictly on `502`/`503`/`504` upstream outage |
+| `GET /api/auth/sso/handoff` | `?sso_code=&state=` or `?ticket=` | Browser redirect handoff; sets `HttpOnly; Secure; SameSite=None; Partitioned` cookie (HTTPS), `Referrer-Policy: no-referrer`, strips query params |
 | `POST /api/auth/sso/exchange` | Signed HS256 JWT assertion | Backward-compatible single-use ticket exchange (`iss`, `aud`, `jti`, `iat`, `<=120s`) |
-| `GET /api/auth/sso/session` | `HttpOnly` `oauth_session` cookie | Silent session hydration |
-| `POST /api/auth/sso/logout` | Cookie + Origin CSRF check | Revokes session and clears cookie |
+| `GET /api/auth/sso/session` | `HttpOnly` `oauth_session` cookie | Silent session hydration with sliding expiry renewal (<12h remaining); preserves cookie and returns `503` on transient DB outage |
+| `POST /api/auth/sso/logout` | Cookie + Origin CSRF check | Revokes session by `id` or `token_jti` and clears cookie |
 | `POST /api/trade-deriv/allocations` | HMAC-SHA256 S2S | Idempotent CFD credit (`initial_cfd_allocation` / `cfd_allocation`) |
 | `POST /api/trade-deriv/withdrawals` | HMAC-SHA256 S2S | Margin-buffer-protected withdrawal (`409` if margin rules violated) |
 | `GET /api/trade-deriv/accounts/:externalUserId` | HMAC-SHA256 S2S | Real-time balance, equity, margin & withdrawable snapshot |
@@ -92,8 +92,8 @@ Because `docs/METAT5_INTEGRATION_CONTRACT.md` is not present in this workspace, 
 3. Whether `GET /api/metat5/internal/account` accepts `?externalUserId=` or a path parameter, and exact field names for `allocatedBalance`, `reservedMargin`, `freeMargin`, `equity`, `floatingPnl`, and `realizedPnl`.
 4. Exact request/response schemas and HTTP status codes for `/api/metat5/internal/positions/*`, `/api/metat5/internal/orders`, `/api/metat5/internal/reconcile`, and `/api/metat5/internal/funds/transfer`.
 5. Exact coordinated logout webhook/endpoint (if any) when a user signs out on TRADE DERIV or METAT5.
-6. **Direct customer credential login endpoint** (`TRADE_DERIV_AUTH_LOGIN_PATH`): unset by default because no verified path is documented in this workspace. Supply the exact TRADE DERIV endpoint path, request body (`email`, `password`), and status codes (`401` invalid credentials, `403` disabled account) to activate direct broker-federated login in `POST /api/auth/login`.
-7. **Broker-authoritative execution & realtime feed contract**: when `TRADE_DERIV_API_BASE_URL` and `TRADE_DERIV_S2S_SECRET` are set in `broker_authoritative` mode, METAT5 forwards `placeOrder`, `modifyPosition`, `closePosition`, and `cancelPendingOrder` directly to `/api/metat5/internal/*` with `X-Idempotency-Key` and never falls back to local execution on rejection/failure. Confirm exact response keys (`status`, `positionUid`, `filledPrice`, `closePrice`, `realizedPnl`, `commission`, `swap`, `balanceAfter`) and any TRADE DERIV server-push WebSocket event URL or incremental `TRADE_DERIV_EVENTS_PATH` for sub-second broker-side updates.
+6. **Direct customer credential login endpoint** (`TRADE_DERIV_AUTH_LOGIN_PATH`): unset by default because no verified path is documented in this workspace. Supply the exact TRADE DERIV endpoint path, request body (`email`, `password`), and status codes (`401` invalid credentials, `403` disabled account) to activate direct broker-federated login in `POST /api/auth/login`. While unset, federated TRADE DERIV accounts receive HTTP `503` on `POST /api/auth/login`, `409` on `POST /api/auth/register`, and `403` on `POST /api/auth/change-password`.
+7. **Broker-authoritative execution & realtime feed contract**: `broker_authoritative` is the default mode and is strictly enforced when `NODE_ENV=production` (even if `TRADE_DERIV_EXECUTION_MODE=local_internal` is mistakenly set). All `trade_deriv_cfd` order placements, modifications, closes, cancellations, and account syncs **fail closed with HTTP `503`** when `TRADE_DERIV_API_BASE_URL` or `TRADE_DERIV_S2S_SECRET` is unset, forward `X-Idempotency-Key` (including `DELETE /api/trading/orders/:id`), preserve upstream HTTP status codes (`409`, `422`, `502`, `503`, `504`), and never fall back to local execution or local tick SL/TP/stop-out mutation. Official Deriv public WS `wss://api.derivws.com/trading/v1/options/ws/public` requires no `app_id` (`appId: null`, `requiresAppId: false`, `endpointVersion: "v1_public"`). Confirm exact response keys (`status`, `positionUid`, `filledPrice`, `closePrice`, `realizedPnl`, `commission`, `swap`, `balanceAfter`) and any TRADE DERIV server-push WebSocket event URL or incremental `TRADE_DERIV_EVENTS_PATH` for sub-second broker-side updates.
 
 ## 6. Live Production Probe Findings (2026-12-30)
 

@@ -166,7 +166,32 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (typeof init.body === 'string' && !headers.has('Content-Type')) {
         headers.set('Content-Type', 'application/json');
       }
-      return fetch(url, { ...init, headers });
+      const res = await fetch(url, { ...init, credentials: 'include', headers });
+      if (res.status === 401 && !useAdminToken && url !== '/api/auth/logout' && url !== '/api/auth/sso/logout') {
+        try {
+          const ssoRes = await fetch('/api/auth/sso/session', { credentials: 'include' });
+          if (ssoRes.ok) {
+            const ssoData = (await ssoRes.json()) as {
+              authenticated?: boolean;
+              token?: string;
+              user?: UserProfile;
+            };
+            if (ssoData.authenticated && ssoData.token && ssoData.user) {
+              setToken(ssoData.token);
+              setUser(ssoData.user);
+              const retryHeaders = new Headers(init.headers);
+              retryHeaders.set('Authorization', `Bearer ${ssoData.token}`);
+              if (typeof init.body === 'string' && !retryHeaders.has('Content-Type')) {
+                retryHeaders.set('Content-Type', 'application/json');
+              }
+              return fetch(url, { ...init, credentials: 'include', headers: retryHeaders });
+            }
+          }
+        } catch {
+          // Keep original 401 response if transient cookie refresh fails
+        }
+      }
+      return res;
     },
     [token, adminToken]
   );
@@ -202,6 +227,7 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const tok = overrideToken ?? token;
       if (!tok) return;
       const res = await fetch('/api/brokers/accounts', {
+        credentials: 'include',
         headers: { Authorization: `Bearer ${tok}` },
       });
       if (res.ok) {
@@ -223,6 +249,7 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const tok = overrideToken ?? token;
       if (!tok) return;
       const res = await fetch('/api/brokers', {
+        credentials: 'include',
         headers: { Authorization: `Bearer ${tok}` },
       });
       if (res.ok) {
@@ -238,6 +265,7 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const tok = overrideToken ?? token;
       if (!tok) return;
       const res = await fetch('/api/trading/overview', {
+        credentials: 'include',
         headers: { Authorization: `Bearer ${tok}` },
       });
       if (res.ok) {
@@ -270,7 +298,10 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const quotesUrl = accId
         ? `/api/market/quotes?accountId=${encodeURIComponent(accId)}`
         : '/api/market/quotes';
-      const quotesRes = await fetch(quotesUrl, { headers: { Authorization: `Bearer ${tok}` } });
+      const quotesRes = await fetch(quotesUrl, {
+        credentials: 'include',
+        headers: { Authorization: `Bearer ${tok}` },
+      });
       if (quotesRes.ok) {
         const data = (await quotesRes.json()) as { quotes: LiveQuoteClient[] };
         const map: Record<string, LiveQuoteClient> = {};
@@ -290,8 +321,8 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         ? `/api/market/quotes?accountId=${encodeURIComponent(accId)}`
         : '/api/market/quotes';
       const [specsRes, quotesRes] = await Promise.all([
-        fetch('/api/market/specs', { headers: { Authorization: `Bearer ${tok}` } }),
-        fetch(quotesUrl, { headers: { Authorization: `Bearer ${tok}` } }),
+        fetch('/api/market/specs', { credentials: 'include', headers: { Authorization: `Bearer ${tok}` } }),
+        fetch(quotesUrl, { credentials: 'include', headers: { Authorization: `Bearer ${tok}` } }),
       ]);
       if (specsRes.ok) {
         const data = (await specsRes.json()) as { specs: SymbolSpecClient[] };
@@ -364,10 +395,21 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const ssoHydratedRef = useRef(false);
   useEffect(() => {
     let cancelled = false;
-    const hydrateFromSsoCookie = async () => {
+    const hydrateFromSsoCookie = async (attempt = 0): Promise<void> => {
       try {
         const res = await fetch('/api/auth/sso/session', { credentials: 'include' });
-        if (!res.ok || cancelled) return;
+        if (cancelled) return;
+        if (res.status >= 500) {
+          if (attempt < 1) {
+            await new Promise((r) => setTimeout(r, 1200));
+            if (!cancelled) await hydrateFromSsoCookie(attempt + 1);
+            return;
+          }
+          // Transient outage: allow retry on next focus/mount rather than locking signed out
+          return;
+        }
+        ssoHydratedRef.current = true;
+        if (!res.ok) return;
         const data = (await res.json()) as {
           authenticated?: boolean;
           token?: string;
@@ -377,7 +419,10 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           await loginWithToken(data.token, data.user);
         }
       } catch {
-        // Ignore transient session check failures
+        if (attempt < 1 && !cancelled) {
+          await new Promise((r) => setTimeout(r, 1200));
+          if (!cancelled) await hydrateFromSsoCookie(attempt + 1);
+        }
       }
     };
 
@@ -393,6 +438,7 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           return;
         }
 
+        ssoHydratedRef.current = true;
         // Remove sensitive SSO parameters from browser URL immediately
         url.searchParams.delete('sso_code');
         url.searchParams.delete('state');
@@ -427,7 +473,6 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
 
     if (!token && !ssoHydratedRef.current) {
-      ssoHydratedRef.current = true;
       void hydrateFromIncomingSsoParams();
     }
 

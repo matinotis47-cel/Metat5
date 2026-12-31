@@ -29,9 +29,40 @@ async function startServer() {
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
+    const enableHmr = process.env.ENABLE_VITE_HMR === 'true' && process.env.DISABLE_HMR !== 'true';
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      plugins: enableHmr
+        ? []
+        : [
+            {
+              name: 'disable-vite-hmr-client-ws',
+              enforce: 'post',
+              transform(code, id) {
+                // Vite 8 still serves /@vite/client in middlewareMode with hmrPort=24678
+                // even when server.hmr=false and server.ws=false, which triggers an
+                // unhandled WebSocket rejection in createWebSocketModuleRunnerTransport.
+                if (
+                  /[\\/]vite[\\/]dist[\\/]client[\\/]client\.mjs(?:\?|$)/.test(id) &&
+                  code.includes('transport.connect(createHMRHandler(handleMessage));')
+                ) {
+                  return {
+                    code: code.replace(
+                      'transport.connect(createHMRHandler(handleMessage));',
+                      '/* Vite HMR WebSocket transport disabled by server.ts */',
+                    ),
+                    map: null,
+                  };
+                }
+                return null;
+              },
+            },
+          ],
+      server: {
+        middlewareMode: true,
+        hmr: enableHmr ? { server } : false,
+        ws: enableHmr ? undefined : false,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);

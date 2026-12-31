@@ -1,11 +1,25 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { BrokerExecutionError } from '../brokers/adapter.ts';
 import { getBrokerAdapter, recalculateAccountSnapshot } from '../brokers/registry.ts';
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.ts';
 import { validateBody } from '../middleware/validate.ts';
 import { marketData } from '../services/marketData.ts';
 import { store } from '../services/store.ts';
+import { tradeDerivClient } from '../services/tradeDerivClient.ts';
 import { wsHub } from '../ws/socketServer.ts';
+
+const lastOverviewSyncByAccount = new Map<string, number>();
+
+function sendBrokerError(res: any, err: any, fallbackMessage: string) {
+  const status =
+    err instanceof BrokerExecutionError
+      ? err.statusCode
+      : typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600
+        ? err.statusCode
+        : 400;
+  res.status(status).json({ error: err?.message || fallbackMessage });
+}
 
 export const tradingRouter = Router();
 
@@ -62,6 +76,28 @@ tradingRouter.get('/overview', requireAuth, async (req: AuthenticatedRequest, re
       journalLogs,
     });
     return;
+  }
+
+  if (
+    active.adapterType === 'trade_deriv_cfd' &&
+    active.tradeDerivUserId &&
+    tradeDerivClient.isConfigured()
+  ) {
+    const now = Date.now();
+    const last = lastOverviewSyncByAccount.get(active.id) ?? 0;
+    if (now - last >= 10_000) {
+      lastOverviewSyncByAccount.set(active.id, now);
+      const remote = await tradeDerivClient.fetchAuthoritativeCfdAccount(active.tradeDerivUserId);
+      if (remote.ok) {
+        const snap = remote.snapshot;
+        const patch: Record<string, unknown> = {
+          balance: snap.allocatedBalance,
+          currency: snap.currency,
+        };
+        if (Number.isFinite(snap.leverage)) patch.leverage = snap.leverage;
+        active = (await store.updateAccount(active.id, patch)) ?? active;
+      }
+    }
   }
 
   active = await recalculateAccountSnapshot(active);
@@ -144,7 +180,7 @@ tradingRouter.post(
         ),
       });
     } catch (err: any) {
-      res.status(400).json({ error: err?.message || 'Order execution rejected.' });
+      sendBrokerError(res, err, 'Order execution rejected.');
     }
   }
 );
@@ -186,7 +222,7 @@ tradingRouter.patch(
       wsHub.sendToUser(req.auth!.sub, { type: 'trade:update', accountId: account.id });
       res.json({ position: updated });
     } catch (err: any) {
-      res.status(400).json({ error: err?.message || 'Failed to modify position.' });
+      sendBrokerError(res, err, 'Failed to modify position.');
     }
   }
 );
@@ -245,7 +281,7 @@ tradingRouter.post('/positions/:id/close', requireAuth, async (req: Authenticate
       ),
     });
   } catch (err: any) {
-    res.status(400).json({ error: err?.message || 'Failed to close position.' });
+    sendBrokerError(res, err, 'Failed to close position.');
   }
 });
 
@@ -265,8 +301,17 @@ tradingRouter.delete('/orders/:id', requireAuth, async (req: AuthenticatedReques
       res.status(404).json({ error: 'Account not found' });
       return;
     }
+    const headerIdem = String(req.headers['x-idempotency-key'] || '').trim();
+    const bodyIdem =
+      req.body && typeof req.body.idempotencyKey === 'string' && req.body.idempotencyKey.trim().length >= 8
+        ? req.body.idempotencyKey.trim()
+        : undefined;
     const adapter = getBrokerAdapter(account.adapterType);
-    const cancelled = await adapter.cancelPendingOrder(account, order);
+    const cancelled = await adapter.cancelPendingOrder(
+      account,
+      order,
+      bodyIdem || (headerIdem.length >= 8 ? headerIdem : undefined)
+    );
     await store.createJournalLog({
       userId: req.auth!.sub,
       accountId: account.id,
@@ -277,7 +322,7 @@ tradingRouter.delete('/orders/:id', requireAuth, async (req: AuthenticatedReques
     wsHub.sendToUser(req.auth!.sub, { type: 'trade:update', accountId: account.id });
     res.json({ order: cancelled });
   } catch (err: any) {
-    res.status(400).json({ error: err?.message || 'Failed to cancel order.' });
+    sendBrokerError(res, err, 'Failed to cancel order.');
   }
 });
 

@@ -11,6 +11,16 @@ import type {
 } from '../../db/schema.ts';
 import { marketData } from '../services/marketData.ts';
 
+export class BrokerExecutionError extends Error {
+  public readonly statusCode: number;
+
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.name = 'BrokerExecutionError';
+    this.statusCode = statusCode >= 400 && statusCode < 600 ? statusCode : 502;
+  }
+}
+
 export interface ConnectBrokerParams {
   userId: string;
   brokerId: string;
@@ -88,7 +98,11 @@ export interface IBrokerAdapter {
     history: TradingHistoryRecord;
     updatedAccount: TradingAccountRecord;
   }>;
-  cancelPendingOrder(account: TradingAccountRecord, order: OrderRecord): Promise<OrderRecord>;
+  cancelPendingOrder(
+    account: TradingAccountRecord,
+    order: OrderRecord,
+    idempotencyKey?: string
+  ): Promise<OrderRecord>;
 }
 
 /**

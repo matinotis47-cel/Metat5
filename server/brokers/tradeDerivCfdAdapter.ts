@@ -8,8 +8,9 @@ import type {
 import { generateTicketNumber } from '../services/crypto.ts';
 import { marketData } from '../services/marketData.ts';
 import { store } from '../services/store.ts';
-import { tradeDerivClient } from '../services/tradeDerivClient.ts';
+import { tradeDerivClient, getTradeDerivS2SConfig } from '../services/tradeDerivClient.ts';
 import {
+  BrokerExecutionError,
   calculatePositionProfitUsd,
   calculateRequiredMarginUsd,
   type ClosePositionParams,
@@ -18,6 +19,13 @@ import {
   type ModifyPositionParams,
   type PlaceOrderParams,
 } from './adapter.ts';
+
+function isExplicitLocalInternalMode(): boolean {
+  return (
+    process.env.NODE_ENV !== 'production' &&
+    getTradeDerivS2SConfig().executionMode === 'local_internal'
+  );
+}
 
 function isVolumeStepAligned(volume: number, step: number): boolean {
   if (!Number.isFinite(step) || step <= 0) return true;
@@ -149,15 +157,18 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
       account.leverage
     );
 
-    if (account.balance <= 0) {
-      throw new Error(
-        'Insufficient TRADE DERIV CFD allocation (balance is 0.00). Transfer funds to CFDs in TRADE DERIV first.'
-      );
-    }
-    if (requiredMargin > account.freeMargin) {
-      throw new Error(
-        `Insufficient free margin (required ${requiredMargin.toFixed(2)} ${account.currency}, free ${account.freeMargin.toFixed(2)} ${account.currency}).`
-      );
+    const isLocalInternal = isExplicitLocalInternalMode();
+    if (isLocalInternal) {
+      if (account.balance <= 0) {
+        throw new Error(
+          'Insufficient TRADE DERIV CFD allocation (balance is 0.00). Transfer funds to CFDs in TRADE DERIV first.'
+        );
+      }
+      if (requiredMargin > account.freeMargin) {
+        throw new Error(
+          `Insufficient free margin (required ${requiredMargin.toFixed(2)} ${account.currency}, free ${account.freeMargin.toFixed(2)} ${account.currency}).`
+        );
+      }
     }
 
     if (params.stopLoss !== null && params.stopLoss !== undefined) {
@@ -182,9 +193,21 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
     const ticket = generateTicketNumber();
     const idempotencyKey = params.idempotencyKey?.trim() || `ord-${crypto.randomUUID()}`;
 
-    // Authoritative broker execution: when TRADE DERIV S2S is configured in broker_authoritative mode,
-    // transmit customer instruction to TRADE DERIV FIRST and NEVER fall back to local execution on error.
-    if (tradeDerivClient.isBrokerAuthoritativeExecutionEnabled() && account.tradeDerivUserId) {
+    // Authoritative broker execution: NEVER silently fall back to local execution on error or missing config.
+    if (!isLocalInternal) {
+      if (!tradeDerivClient.isConfigured()) {
+        throw new BrokerExecutionError(
+          'TRADE DERIV broker integration is not configured (TRADE_DERIV_API_BASE_URL and TRADE_DERIV_S2S_SECRET are required). Order execution is disabled.',
+          503
+        );
+      }
+      if (!account.tradeDerivUserId) {
+        throw new BrokerExecutionError(
+          'This CFD account is not linked to a verified TRADE DERIV customer identity. Sign in via TRADE DERIV SSO to trade.',
+          403
+        );
+      }
+
       const payload: Record<string, unknown> = {
         externalUserId: account.tradeDerivUserId,
         accountNumber: account.accountNumber,
@@ -212,16 +235,20 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
           : await tradeDerivClient.createOrder(payload, idempotencyKey);
 
       if (!brokerRes.ok) {
-        throw new Error(`TRADE DERIV rejected order: ${brokerRes.error}`);
+        throw new BrokerExecutionError(
+          `TRADE DERIV rejected order: ${brokerRes.error}`,
+          brokerRes.status || 502
+        );
       }
 
       const d = brokerRes.data as Record<string, any>;
       const brokerOrderStatusRaw = String(d.status ?? (type === 'market' ? 'filled' : 'pending')).toLowerCase();
       if (brokerOrderStatusRaw === 'rejected') {
-        throw new Error(
+        throw new BrokerExecutionError(
           typeof d.reason === 'string'
             ? `TRADE DERIV rejected order: ${d.reason}`
-            : 'TRADE DERIV rejected order.'
+            : 'TRADE DERIV rejected order.',
+          422
         );
       }
 
@@ -443,7 +470,19 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
         throw new Error('Invalid T/P: Sell Take Profit must be below current market price.');
       }
     }
-    if (tradeDerivClient.isBrokerAuthoritativeExecutionEnabled() && params.account.tradeDerivUserId) {
+    if (!isExplicitLocalInternalMode()) {
+      if (!tradeDerivClient.isConfigured()) {
+        throw new BrokerExecutionError(
+          'TRADE DERIV broker integration is not configured. Position modification is disabled.',
+          503
+        );
+      }
+      if (!params.account.tradeDerivUserId) {
+        throw new BrokerExecutionError(
+          'This CFD account is not linked to a verified TRADE DERIV customer identity.',
+          403
+        );
+      }
       const positionUid = position.externalPositionId || String(position.ticketNumber);
       const idempotencyKey = params.idempotencyKey?.trim() || `mod-${crypto.randomUUID()}`;
       const brokerRes = await tradeDerivClient.modifyPosition(
@@ -456,7 +495,10 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
         idempotencyKey
       );
       if (!brokerRes.ok) {
-        throw new Error(`TRADE DERIV rejected position modify: ${brokerRes.error}`);
+        throw new BrokerExecutionError(
+          `TRADE DERIV rejected position modify: ${brokerRes.error}`,
+          brokerRes.status || 502
+        );
       }
     }
     const updated = await store.updatePosition(position.id, { stopLoss, takeProfit });
@@ -490,12 +532,25 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
     let realizedSwap = position.swap;
     let realizedCommission = position.commission;
 
-    // Broker-authoritative close: wait for TRADE DERIV confirmation before mutating local read model
+    // Broker-authoritative close: fail closed if unconfigured/unlinked, wait for TRADE DERIV confirmation
+    const isLocalInternal = isExplicitLocalInternalMode();
     let brokerConfirmedClosePrice: number | null = null;
     let brokerConfirmedProfit: number | null = null;
     let brokerConfirmedBalanceAfter: number | null = null;
     const closeIdemKey = params.idempotencyKey?.trim() || `cls-${crypto.randomUUID()}`;
-    if (tradeDerivClient.isBrokerAuthoritativeExecutionEnabled() && account.tradeDerivUserId) {
+    if (!isLocalInternal) {
+      if (!tradeDerivClient.isConfigured()) {
+        throw new BrokerExecutionError(
+          'TRADE DERIV broker integration is not configured. Position closing is disabled.',
+          503
+        );
+      }
+      if (!account.tradeDerivUserId) {
+        throw new BrokerExecutionError(
+          'This CFD account is not linked to a verified TRADE DERIV customer identity.',
+          403
+        );
+      }
       const positionUid = position.externalPositionId || String(position.ticketNumber);
       const brokerRes = await tradeDerivClient.closePosition(
         positionUid,
@@ -508,7 +563,10 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
         closeIdemKey
       );
       if (!brokerRes.ok) {
-        throw new Error(`TRADE DERIV rejected position close: ${brokerRes.error}`);
+        throw new BrokerExecutionError(
+          `TRADE DERIV rejected position close: ${brokerRes.error}`,
+          brokerRes.status || 502
+        );
       }
       const d = brokerRes.data as Record<string, any>;
       if (Number.isFinite(Number(d.closePrice ?? d.price))) {
@@ -525,6 +583,13 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
       }
       if (Number.isFinite(Number(d.swap))) {
         realizedSwap = Number(Number(d.swap).toFixed(2));
+      }
+      // If broker response omitted balanceAfter, pull authoritative balance from TRADE DERIV instead of computing locally
+      if (brokerConfirmedBalanceAfter === null) {
+        const syncedSnap = await tradeDerivClient.fetchAuthoritativeCfdAccount(account.tradeDerivUserId);
+        if (syncedSnap.ok) {
+          brokerConfirmedBalanceAfter = Number(syncedSnap.snapshot.allocatedBalance.toFixed(2));
+        }
       }
     }
 
@@ -610,39 +675,40 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
       params.ledgerEventType ?? (isPartialClose ? 'partial_close' : 'full_close');
     const netDelta = Number((realizedProfit + realizedSwap + realizedCommission).toFixed(2));
 
-    const txResult =
-      brokerConfirmedBalanceAfter !== null
-        ? {
-            account:
-              (await store.updateAccount(account.id, { balance: brokerConfirmedBalanceAfter })) ??
-              account,
-          }
-        : await store.applyPaperBalanceTransaction({
-            accountId: account.id,
-            userId: account.userId,
-            idempotencyKey: `close:${history.dealTicket}`,
-            eventType: ledgerEventType,
-            amount: netDelta,
-            symbol: position.symbol,
-            ticketNumber: position.ticketNumber,
-            referenceId: String(history.dealTicket),
-            notes: `${ledgerEventType === 'stop_out_close' ? 'Stop-out closed' : isPartialClose ? 'Partially closed' : 'Closed'} CFD #${position.ticketNumber} ${position.side.toUpperCase()} ${closeVolume} ${position.symbol} @ ${effectiveClosePrice} (net ${netDelta >= 0 ? '+' : ''}${netDelta.toFixed(2)} ${account.currency})`,
-            metadata: {
-              dealTicket: history.dealTicket,
-              side: position.side,
-              volume: closeVolume,
-              openPrice: position.openPrice,
-              closePrice: effectiveClosePrice,
-              realizedProfit,
-              swap: realizedSwap,
-              commission: realizedCommission,
-              releasedMargin,
-              partial: isPartialClose,
-              executionVenue: 'trade_deriv_cfd',
-            },
-          });
+    const txResult = !isLocalInternal
+      ? {
+          account:
+            brokerConfirmedBalanceAfter !== null
+              ? (await store.updateAccount(account.id, { balance: brokerConfirmedBalanceAfter })) ??
+                account
+              : account,
+        }
+      : await store.applyPaperBalanceTransaction({
+          accountId: account.id,
+          userId: account.userId,
+          idempotencyKey: `close:${history.dealTicket}`,
+          eventType: ledgerEventType,
+          amount: netDelta,
+          symbol: position.symbol,
+          ticketNumber: position.ticketNumber,
+          referenceId: String(history.dealTicket),
+          notes: `${ledgerEventType === 'stop_out_close' ? 'Stop-out closed' : isPartialClose ? 'Partially closed' : 'Closed'} CFD #${position.ticketNumber} ${position.side.toUpperCase()} ${closeVolume} ${position.symbol} @ ${effectiveClosePrice} (net ${netDelta >= 0 ? '+' : ''}${netDelta.toFixed(2)} ${account.currency})`,
+          metadata: {
+            dealTicket: history.dealTicket,
+            side: position.side,
+            volume: closeVolume,
+            openPrice: position.openPrice,
+            closePrice: effectiveClosePrice,
+            realizedProfit,
+            swap: realizedSwap,
+            commission: realizedCommission,
+            releasedMargin,
+            partial: isPartialClose,
+            executionVenue: 'trade_deriv_cfd',
+          },
+        });
 
-    if (brokerConfirmedBalanceAfter !== null) {
+    if (!isLocalInternal) {
       await store.appendPaperLedgerEntry({
         idempotencyKey: `close:${closeIdemKey}`,
         userId: account.userId,
@@ -651,7 +717,7 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
         eventType: ledgerEventType,
         amount: netDelta,
         balanceBefore: account.balance,
-        balanceAfter: brokerConfirmedBalanceAfter,
+        balanceAfter: txResult.account.balance,
         currency: account.currency,
         symbol: position.symbol,
         ticketNumber: position.ticketNumber,
@@ -687,8 +753,8 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
 
     const updatedAccount = await this.recalculateAccount(txResult.account);
 
-    // Optional push settlement notification to TRADE DERIV (non-blocking if remote S2S not configured)
-    if (account.tradeDerivUserId && tradeDerivClient.isConfigured()) {
+    // Notify TRADE DERIV only in explicit local_internal mode; in broker_authoritative mode TRADE DERIV already committed the close.
+    if (isLocalInternal && account.tradeDerivUserId && tradeDerivClient.isConfigured()) {
       void tradeDerivClient
         .notifyTradeSettlement({
           idempotencyKey: `settle:${history.dealTicket}`,
@@ -711,10 +777,26 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
     return { history, updatedAccount };
   }
 
-  async cancelPendingOrder(account: TradingAccountRecord, order: OrderRecord): Promise<OrderRecord> {
-    if (tradeDerivClient.isBrokerAuthoritativeExecutionEnabled() && account.tradeDerivUserId) {
+  async cancelPendingOrder(
+    account: TradingAccountRecord,
+    order: OrderRecord,
+    idempotencyKey?: string
+  ): Promise<OrderRecord> {
+    if (!isExplicitLocalInternalMode()) {
+      if (!tradeDerivClient.isConfigured()) {
+        throw new BrokerExecutionError(
+          'TRADE DERIV broker integration is not configured. Order cancellation is disabled.',
+          503
+        );
+      }
+      if (!account.tradeDerivUserId) {
+        throw new BrokerExecutionError(
+          'This CFD account is not linked to a verified TRADE DERIV customer identity.',
+          403
+        );
+      }
       const orderUid = order.externalOrderId || String(order.ticketNumber);
-      const idempotencyKey = `cnl-${crypto.randomUUID()}`;
+      const effectiveIdemKey = idempotencyKey?.trim() || `cnl-${crypto.randomUUID()}`;
       const brokerRes = await tradeDerivClient.cancelOrder(
         orderUid,
         {
@@ -722,10 +804,13 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
           orderTicket: order.ticketNumber,
           symbol: order.symbol,
         },
-        idempotencyKey
+        effectiveIdemKey
       );
       if (!brokerRes.ok) {
-        throw new Error(`TRADE DERIV rejected order cancellation: ${brokerRes.error}`);
+        throw new BrokerExecutionError(
+          `TRADE DERIV rejected order cancellation: ${brokerRes.error}`,
+          brokerRes.status || 502
+        );
       }
     }
     const claimed = await store.claimPendingOrderTransition(order.id, { status: 'cancelled' });

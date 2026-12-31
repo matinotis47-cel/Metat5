@@ -437,15 +437,23 @@ export async function provisionSsoUserAndSession(params: {
   let cfdAccount = baseCfdAccount;
   if (tradeDerivClient.isConfigured()) {
     const remote = await tradeDerivClient.fetchAuthoritativeCfdAccount(identity.externalUserId);
-    if (remote.ok && cfdAccount.balance === 0 && remote.snapshot.allocatedBalance > 0) {
-      const alloc = await store.applyCfdAllocation({
-        externalUserId: identity.externalUserId,
-        idempotencyKey: `sso_init_sync:${identity.externalUserId}:${remote.snapshot.allocatedBalance.toFixed(2)}`,
-        amount: remote.snapshot.allocatedBalance,
-        currency: remote.snapshot.currency,
-        notes: 'Initial CFD allocation synced from TRADE DERIV on SSO login',
-      });
-      cfdAccount = await tradeDerivCfdAdapter.recalculateAccount(alloc.account);
+    if (remote.ok) {
+      const snap = remote.snapshot;
+      const patch: Record<string, unknown> = {
+        balance: snap.allocatedBalance,
+        currency: snap.currency,
+      };
+      if (Number.isFinite(snap.leverage)) patch.leverage = snap.leverage;
+      if (Number.isFinite(snap.equity)) patch.equity = snap.equity;
+      if (Number.isFinite(snap.usedMargin ?? snap.reservedMargin)) {
+        patch.margin = snap.usedMargin ?? snap.reservedMargin;
+        patch.marginReserved = snap.reservedMargin ?? snap.usedMargin;
+      }
+      if (Number.isFinite(snap.freeMargin ?? snap.availableBalance)) {
+        patch.freeMargin = snap.freeMargin ?? snap.availableBalance;
+      }
+      const synced = (await store.updateAccount(cfdAccount.id, patch)) ?? cfdAccount;
+      cfdAccount = await tradeDerivCfdAdapter.recalculateAccount(synced);
     }
   }
 
@@ -604,7 +612,7 @@ ssoRouter.get('/login', (req: Request, res: Response) => {
   }
 });
 
-// Exchanges HttpOnly oauth_session cookie into in-memory METAT5 JWT session
+// Exchanges HttpOnly oauth_session cookie into in-memory METAT5 JWT session with sliding renewal
 ssoRouter.get('/session', async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   const cookies = parseCookies(req.headers.cookie);
@@ -621,26 +629,67 @@ ssoRouter.get('/session', async (req: Request, res: Response) => {
     return;
   }
 
-  const session = await store.getSessionByJti(payload.jti);
-  if (!session || session.revokedAt || new Date(session.expiresAt).getTime() <= Date.now()) {
-    clearCookie(res, OAUTH_SESSION_COOKIE, '/', isSecureRequest(req));
-    res.json({ authenticated: false, token: null, user: null });
-    return;
-  }
+  try {
+    const session = await store.getSessionByJti(payload.jti);
+    const nowMs = Date.now();
+    const expiresMs = session ? new Date(session.expiresAt).getTime() : 0;
+    if (!session || session.revokedAt || expiresMs <= nowMs) {
+      clearCookie(res, OAUTH_SESSION_COOKIE, '/', isSecureRequest(req));
+      res.json({ authenticated: false, token: null, user: null });
+      return;
+    }
 
-  const user = await store.getUserById(payload.sub);
-  if (!user || user.status !== 'active') {
-    clearCookie(res, OAUTH_SESSION_COOKIE, '/', isSecureRequest(req));
-    res.json({ authenticated: false, token: null, user: null });
-    return;
-  }
+    const user = await store.getUserById(payload.sub);
+    if (!user || user.status !== 'active') {
+      clearCookie(res, OAUTH_SESSION_COOKIE, '/', isSecureRequest(req));
+      res.json({ authenticated: false, token: null, user: null });
+      return;
+    }
 
-  res.json({
-    authenticated: true,
-    token: cookieToken,
-    user: sanitizeUser(user),
-    provider: user.authProvider ?? 'local',
-  });
+    // Sliding session renewal: when less than half the TTL remains, extend DB row & re-issue token/cookie
+    let activeToken = cookieToken;
+    const remainingMs = expiresMs - nowMs;
+    if (remainingMs < (SESSION_TTL_SECONDS * 1000) / 2) {
+      const nextExpiresAt = new Date(nowMs + SESSION_TTL_SECONDS * 1000).toISOString();
+      await store.extendSessionExpiry(session.id, nextExpiresAt);
+      activeToken = signToken(
+        {
+          sub: user.id,
+          email: user.email,
+          role: user.roleName,
+          jti: session.tokenJti,
+          isAdmin: session.isAdminSession,
+        },
+        SESSION_TTL_SECONDS
+      );
+      const secure = isSecureRequest(req);
+      appendSetCookie(
+        res,
+        serializeCookie(OAUTH_SESSION_COOKIE, activeToken, {
+          maxAgeSeconds: SESSION_TTL_SECONDS,
+          path: '/',
+          httpOnly: true,
+          secure,
+          sameSite: secure ? 'None' : 'Lax',
+        })
+      );
+    }
+
+    res.json({
+      authenticated: true,
+      token: activeToken,
+      user: sanitizeUser(user),
+      provider: user.authProvider ?? 'local',
+    });
+  } catch (err) {
+    console.error('[SSO] Transient session hydration error:', err);
+    // Preserve cookie on transient DB outage so users are not unexpectedly signed out
+    res.status(503).json({
+      authenticated: false,
+      transientError: true,
+      error: 'Session service temporarily unavailable. Please retry.',
+    });
+  }
 });
 
 // CSRF-protected cookie logout
@@ -749,6 +798,11 @@ async function redeemTradeDerivSsoCodeAtomic(params: {
     state: params.state ?? null,
   });
   if (!redeemed.ok) {
+    // Release local reservation strictly on transient upstream outage so a valid code isn't burned.
+    // Never release on 401/403/400/200 rejections.
+    if (redeemed.status === 502 || redeemed.status === 503 || redeemed.status === 504) {
+      await store.releaseSsoTicket(codeHash);
+    }
     return { ok: false, status: redeemed.status, error: redeemed.error };
   }
 

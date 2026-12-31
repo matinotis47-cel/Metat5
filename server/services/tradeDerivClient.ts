@@ -70,6 +70,7 @@ function normalizePath(raw: string | undefined, fallback: string): string {
 function normalizeOptionalPath(raw: string | undefined): string | null {
   const trimmed = raw?.trim();
   if (!trimmed) return null;
+  if (trimmed.includes('://') || trimmed.startsWith('//') || /\s/.test(trimmed)) return null;
   const val = trimmed.replace(/\/{2,}/g, '/');
   return val.startsWith('/') ? val : `/${val}`;
 }
@@ -105,7 +106,8 @@ export function getTradeDerivS2SConfig(): TradeDerivS2SConfig {
   const authLoginPath = normalizeOptionalPath(process.env.TRADE_DERIV_AUTH_LOGIN_PATH);
   const eventsPath = normalizeOptionalPath(process.env.TRADE_DERIV_EVENTS_PATH);
   const executionMode: TradeDerivExecutionMode =
-    process.env.TRADE_DERIV_EXECUTION_MODE?.trim().toLowerCase() === 'local_internal'
+    process.env.TRADE_DERIV_EXECUTION_MODE?.trim().toLowerCase() === 'local_internal' &&
+    process.env.NODE_ENV !== 'production'
       ? 'local_internal'
       : 'broker_authoritative';
 
@@ -732,7 +734,7 @@ class TradeDerivS2SClient {
    */
   public async fetchAuthoritativeCfdAccount(externalUserId: string): Promise<
     | { ok: true; configured: true; snapshot: AuthoritativeCfdAccountSnapshot }
-    | { ok: false; configured: boolean; error: string }
+    | { ok: false; configured: boolean; status: number; error: string }
   > {
     const cfg = getTradeDerivS2SConfig();
     const usesTemplate = cfg.balancePath.includes('{externalUserId}');
@@ -747,7 +749,7 @@ class TradeDerivS2SClient {
     });
 
     if (!result.ok) {
-      return { ok: false, configured: result.configured, error: result.error };
+      return { ok: false, configured: result.configured, status: result.status, error: result.error };
     }
 
     const data = result.data.account && typeof result.data.account === 'object' ? result.data.account : result.data;
@@ -764,6 +766,7 @@ class TradeDerivS2SClient {
       return {
         ok: false,
         configured: true,
+        status: 502,
         error: 'TRADE DERIV response missing valid numeric CFD balance.',
       };
     }

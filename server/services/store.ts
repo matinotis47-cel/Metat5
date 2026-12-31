@@ -1254,10 +1254,29 @@ class UnifiedStore {
     if (u) u.lastActivityAt = now;
   }
 
+  async extendSessionExpiry(sessionId: string, newExpiresAt: string): Promise<void> {
+    if (this.pool) {
+      await this.pool.query(
+        'UPDATE sessions SET expires_at = $2::timestamptz, last_seen_at = NOW() WHERE id = $1 AND revoked_at IS NULL',
+        [sessionId, newExpiresAt]
+      );
+      return;
+    }
+    const s = this.state.sessions.find((item) => item.id === sessionId && !item.revokedAt);
+    if (s) {
+      s.expiresAt = newExpiresAt;
+      s.lastSeenAt = new Date().toISOString();
+      this.persistFallback(false);
+    }
+  }
+
   async revokeSession(sessionId: string): Promise<void> {
     const now = new Date().toISOString();
     if (this.pool) {
-      await this.pool.query('UPDATE sessions SET revoked_at = NOW() WHERE id = $1', [sessionId]);
+      await this.pool.query(
+        'UPDATE sessions SET revoked_at = NOW() WHERE id = $1 OR token_jti = $1',
+        [sessionId]
+      );
       return;
     }
     const s = this.state.sessions.find((item) => item.id === sessionId || item.tokenJti === sessionId);
@@ -2432,6 +2451,20 @@ class UnifiedStore {
     });
     this.persistFallback();
     return true;
+  }
+
+  async releaseSsoTicket(ticketHash: string): Promise<void> {
+    if (this.pool) {
+      await this.pool.query('DELETE FROM sso_consumed_tickets WHERE ticket_hash = $1', [ticketHash]);
+      return;
+    }
+    const before = this.state.ssoConsumedTickets.length;
+    this.state.ssoConsumedTickets = this.state.ssoConsumedTickets.filter(
+      (t) => t.ticketHash !== ticketHash
+    );
+    if (this.state.ssoConsumedTickets.length !== before) {
+      this.persistFallback();
+    }
   }
 
   async purgeExpiredSsoTickets(): Promise<number> {

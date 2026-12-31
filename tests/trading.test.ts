@@ -3853,12 +3853,14 @@ test('TRADE DERIV CFD integration: zero Deriv OAuth, migration 0012, S2S HMAC au
   const prevSsoIss = process.env.TRADE_DERIV_SSO_ISSUER;
   const prevSsoAud = process.env.TRADE_DERIV_SSO_AUDIENCE;
   const prevS2sSecret = process.env.TRADE_DERIV_S2S_SECRET;
+  const prevExecMode = process.env.TRADE_DERIV_EXECUTION_MODE;
 
   const ssoSecret = 'cfd-integ-sso-secret-minimum-32-chars!!';
   const s2sSecret = 'cfd-integ-s2s-hmac-secret-32-chars-min!';
   process.env.TRADE_DERIV_SSO_JWT_SECRET = ssoSecret;
   process.env.TRADE_DERIV_SSO_ISSUER = 'https://auth.tradederiv.test';
   process.env.TRADE_DERIV_SSO_AUDIENCE = 'https://metat5.test';
+  process.env.TRADE_DERIV_EXECUTION_MODE = 'local_internal';
   delete process.env.TRADE_DERIV_S2S_SECRET;
 
   const app = createApp();
@@ -4205,6 +4207,8 @@ test('TRADE DERIV CFD integration: zero Deriv OAuth, migration 0012, S2S HMAC au
     else process.env.TRADE_DERIV_SSO_AUDIENCE = prevSsoAud;
     if (prevS2sSecret === undefined) delete process.env.TRADE_DERIV_S2S_SECRET;
     else process.env.TRADE_DERIV_S2S_SECRET = prevS2sSecret;
+    if (prevExecMode === undefined) delete process.env.TRADE_DERIV_EXECUTION_MODE;
+    else process.env.TRADE_DERIV_EXECUTION_MODE = prevExecMode;
   }
 });
 
@@ -5128,6 +5132,378 @@ test('Render Free & Neon Free optimizations: pool separation, dead red.derivws.c
     tradeDerivClient.resetCircuitBreaker();
     wsHub.close();
     marketData.stop();
+    globalThis.fetch = originalFetch;
+    server.close();
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test('Session persistence, sliding renewal, fail-closed TradeDeriv broker authority, error status forwarding & Deriv v1 appId cleanup', async () => {
+  const savedEnv = {
+    NODE_ENV: process.env.NODE_ENV,
+    TRADE_DERIV_API_BASE_URL: process.env.TRADE_DERIV_API_BASE_URL,
+    TRADE_DERIV_S2S_SECRET: process.env.TRADE_DERIV_S2S_SECRET,
+    TRADE_DERIV_AUTH_LOGIN_PATH: process.env.TRADE_DERIV_AUTH_LOGIN_PATH,
+    TRADE_DERIV_EXECUTION_MODE: process.env.TRADE_DERIV_EXECUTION_MODE,
+    DERIV_WS_URL: process.env.DERIV_WS_URL,
+    ALLOW_LEGACY_DERIV_WS: process.env.ALLOW_LEGACY_DERIV_WS,
+    METAT5_SSO_ISSUER: process.env.METAT5_SSO_ISSUER,
+    METAT5_SSO_AUDIENCE: process.env.METAT5_SSO_AUDIENCE,
+    METAT5_SSO_SHARED_SECRET: process.env.METAT5_SSO_SHARED_SECRET,
+  };
+
+  delete process.env.TRADE_DERIV_EXECUTION_MODE;
+  delete process.env.TRADE_DERIV_API_BASE_URL;
+  delete process.env.TRADE_DERIV_S2S_SECRET;
+  delete process.env.TRADE_DERIV_AUTH_LOGIN_PATH;
+  process.env.DERIV_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws/public';
+  delete process.env.ALLOW_LEGACY_DERIV_WS;
+
+  const originalFetch = globalThis.fetch;
+  const app = createApp();
+  const server = app.listen(0);
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. Deriv v1 public WS does not require or report a legacy appId
+    const derivStatus = marketData.getDerivStatus();
+    assert.equal(derivStatus.appId, null);
+    assert.equal(derivStatus.requiresAppId, false);
+    assert.equal(derivStatus.endpointVersion, 'v1_public');
+
+    // 2. Startup diagnostics report actionable errors & reject malformed path / local_internal in prod
+    process.env.NODE_ENV = 'production';
+    process.env.TRADE_DERIV_EXECUTION_MODE = 'local_internal';
+    process.env.TRADE_DERIV_AUTH_LOGIN_PATH = 'https://evil.example/login';
+    process.env.DERIV_WS_URL = 'wss://red.derivws.com/websockets/v3?app_id=1089';
+    const prodReport = validateIntegrationConfig();
+    assert.equal(prodReport.executionMode, 'broker_authoritative');
+    assert.ok(prodReport.missingRequired.includes('TRADE_DERIV_S2S_SECRET'));
+    assert.ok(prodReport.actionableDiagnostics.some((d) => d.key === 'TRADE_DERIV_S2S_SECRET'));
+    assert.ok(prodReport.warnings.some((w) => w.includes('TRADE_DERIV_AUTH_LOGIN_PATH')));
+    assert.ok(prodReport.warnings.some((w) => w.includes('red.derivws.com')));
+    assert.ok(prodReport.warnings.some((w) => w.includes('local_internal')));
+
+    // Restore non-prod env for HTTP tests
+    if (savedEnv.NODE_ENV === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = savedEnv.NODE_ENV;
+    delete process.env.TRADE_DERIV_EXECUTION_MODE;
+    delete process.env.TRADE_DERIV_AUTH_LOGIN_PATH;
+    process.env.DERIV_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws/public';
+
+    // 3. Direct registration & login issue HttpOnly session cookie (with Partitioned under HTTPS proxy)
+    const email = `persist-${crypto.randomBytes(4).toString('hex')}@test.local`;
+    const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-Proto': 'https',
+      },
+      body: JSON.stringify({ email, fullName: 'Persist Trader', password: 'Password123!' }),
+    });
+    assert.equal(regRes.status, 201);
+    const regCookie = regRes.headers.get('set-cookie') || '';
+    assert.ok(regCookie.includes('oauth_session='));
+    assert.ok(regCookie.includes('HttpOnly'));
+    assert.ok(regCookie.includes('Secure'));
+    assert.ok(regCookie.includes('SameSite=None'));
+    assert.ok(regCookie.includes('Partitioned'));
+    const regCookiePair = regCookie.split(';')[0];
+
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password: 'Password123!' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const loginCookie = loginRes.headers.get('set-cookie') || '';
+    assert.ok(loginCookie.includes('oauth_session='));
+    assert.ok(loginCookie.includes('HttpOnly'));
+    const loginJson = (await loginRes.json()) as any;
+    const cookiePair = loginCookie.split(';')[0];
+
+    // Reload hydration succeeds with login cookie
+    const hydrate1 = await fetch(`${baseUrl}/api/auth/sso/session`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(hydrate1.status, 200);
+    const h1Data = (await hydrate1.json()) as any;
+    assert.equal(h1Data.authenticated, true);
+    assert.equal(h1Data.user.email, email);
+
+    // 4. Sliding session renewal extends expiry when remaining TTL < 12h
+    const sessionRow = (await store.listSessions(loginJson.user.id)).find((s) => !s.revokedAt)!;
+    const soonIso = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+    await store.extendSessionExpiry(sessionRow.id, soonIso);
+    const hydrate2 = await fetch(`${baseUrl}/api/auth/sso/session`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(hydrate2.status, 200);
+    const renewedCookie = hydrate2.headers.get('set-cookie') || '';
+    assert.ok(renewedCookie.includes('oauth_session='));
+    const afterRow = await store.getSessionByJti(sessionRow.tokenJti);
+    assert.ok(new Date(afterRow!.expiresAt).getTime() > Date.now() + 20 * 60 * 60 * 1000);
+
+    // Revoking via jti invalidates session hydration
+    const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${loginJson.token}` },
+    });
+    assert.equal(logoutRes.status, 200);
+    assert.ok((logoutRes.headers.get('set-cookie') || '').includes('Max-Age=0'));
+    const hydrateAfter = await fetch(`${baseUrl}/api/auth/sso/session`, {
+      headers: { Cookie: regCookiePair },
+    });
+    assert.equal(hydrateAfter.status, 200);
+    const hAfter = (await hydrateAfter.json()) as any;
+    assert.equal(hAfter.authenticated, true); // reg session unaffected
+    const hydrateRevoked = await fetch(`${baseUrl}/api/auth/sso/session`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(((await hydrateRevoked.json()) as any).authenticated, false);
+
+    // 5. Federated TradeDeriv user protections when TRADE_DERIV_AUTH_LOGIN_PATH is unset
+    const tdExtId = `td-fed-${crypto.randomBytes(4).toString('hex')}`;
+    const tdEmail = `${tdExtId}@tradederiv.test`;
+    const tdUser = await store.createUser({
+      email: tdEmail,
+      fullName: 'Federated Trader',
+      passwordHash: 'unusable-federated-hash',
+      roleName: 'trader',
+      status: 'active',
+      authProvider: 'trade_deriv_oidc',
+      externalUserId: tdExtId,
+      externalEmail: tdEmail,
+    });
+    const { account: tdAcc } = await store.ensureTradeDerivCfdAccountForUser({
+      userId: tdUser.id,
+      externalUserId: tdExtId,
+      displayName: tdUser.fullName,
+      currency: 'USD',
+    });
+    await store.updateAccount(tdAcc.id, { balance: 1000, equity: 1000, freeMargin: 1000 });
+
+    const fedLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: tdEmail, password: 'any-password' }),
+    });
+    assert.equal(fedLogin.status, 503);
+
+    const fedRegister = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: tdEmail, fullName: 'Hijack Attempt', password: 'Password123!' }),
+    });
+    assert.equal(fedRegister.status, 409);
+
+    // Create a session token directly for the federated user to test password-change block & fail-closed trading
+    const tdJti = generateId();
+    await store.createSession({
+      userId: tdUser.id,
+      tokenJti: tdJti,
+      isAdminSession: false,
+      ipAddress: null,
+      userAgent: null,
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    });
+    const tdToken = signToken(
+      { sub: tdUser.id, email: tdUser.email, role: 'trader', jti: tdJti, isAdmin: false },
+      3600
+    );
+
+    const chgPwd = await fetch(`${baseUrl}/api/auth/change-password`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tdToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'old', newPassword: 'NewPassword123!' }),
+    });
+    assert.equal(chgPwd.status, 403);
+
+    // 6. Fail-closed HTTP 503 when TRADE_DERIV_S2S_SECRET / API_BASE_URL is missing (NO local execution!)
+    marketData.handleDerivMessage(
+      JSON.stringify({
+        msg_type: 'tick',
+        tick: { symbol: 'frxEURUSD', quote: 1.105, epoch: Math.floor(Date.now() / 1000), pip_size: 5 },
+      })
+    );
+    const failClosedOrder = await fetch(`${baseUrl}/api/trading/orders`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tdToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: tdAcc.id,
+        symbol: 'EURUSD',
+        side: 'buy',
+        type: 'market',
+        volume: 0.1,
+      }),
+    });
+    assert.equal(failClosedOrder.status, 503);
+    assert.equal((await store.listPositionsByAccount(tdAcc.id)).length, 0);
+    assert.equal((await store.listOrdersByAccount(tdAcc.id)).length, 0);
+
+    // 7. sso_code reservation released on 503 outage (retry succeeds), rejected on 401 replay
+    process.env.TRADE_DERIV_API_BASE_URL = 'https://app.dqianalyser.site';
+    process.env.TRADE_DERIV_S2S_SECRET = 'test-s2s-secret-minimum-32-chars!!';
+    process.env.METAT5_SSO_ISSUER = 'https://app.dqianalyser.site';
+    process.env.METAT5_SSO_AUDIENCE = 'https://metat5.onrender.com';
+    process.env.METAT5_SSO_SHARED_SECRET = 'test-sso-secret-minimum-32-chars!!';
+    tradeDerivClient.resetCircuitBreaker();
+
+    let redeemCalls = 0;
+    let capturedCancelIdem = '';
+    let mockRemoteBalance = 420;
+    let forceOrderStatus = 409;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr.startsWith('https://app.dqianalyser.site/')) {
+        const parsed = new URL(urlStr);
+        const hdrs = new Headers(init?.headers);
+        if (parsed.pathname === '/api/metat5/sso/redeem') {
+          redeemCalls += 1;
+          if (redeemCalls === 1) {
+            return new Response(JSON.stringify({ error: 'Temporary outage' }), { status: 503 });
+          }
+          return new Response(
+            JSON.stringify({
+              externalUserId: tdExtId,
+              email: tdEmail,
+              fullName: 'Federated Trader',
+              currency: 'USD',
+              leverage: 100,
+              expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            }),
+            { status: 200 }
+          );
+        }
+        if (parsed.pathname === '/api/metat5/internal/account') {
+          return new Response(
+            JSON.stringify({
+              externalUserId: tdExtId,
+              allocatedBalance: mockRemoteBalance,
+              currency: 'USD',
+              leverage: 100,
+            }),
+            { status: 200 }
+          );
+        }
+        if (parsed.pathname === '/api/metat5/internal/positions/open') {
+          return new Response(JSON.stringify({ error: 'Duplicate idempotency conflict' }), {
+            status: forceOrderStatus,
+          });
+        }
+        if (parsed.pathname.endsWith('/cancel')) {
+          capturedCancelIdem = hdrs.get('x-idempotency-key') || '';
+          return new Response(JSON.stringify({ ok: true, status: 'cancelled' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+
+    const code = `single-use-retry-${crypto.randomBytes(8).toString('hex')}`;
+    const redeem1 = await fetch(`${baseUrl}/api/auth/sso/redeem`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sso_code: code, state: 'st-1' }),
+    });
+    assert.equal(redeem1.status, 503);
+
+    // Retry with same code succeeds because 503 released reservation
+    const redeem2 = await fetch(`${baseUrl}/api/auth/sso/redeem`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sso_code: code, state: 'st-1' }),
+    });
+    assert.equal(redeem2.status, 200);
+
+    // Third attempt is rejected as replay (401)
+    const redeem3 = await fetch(`${baseUrl}/api/auth/sso/redeem`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sso_code: code, state: 'st-1' }),
+    });
+    assert.equal(redeem3.status, 401);
+
+    // 8. Authoritative sync updates non-zero balance BOTH up and down
+    const syncDown = await fetch(`${baseUrl}/api/brokers/accounts/${tdAcc.id}/sync`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tdToken}` },
+    });
+    assert.equal(syncDown.status, 200);
+    assert.equal(((await syncDown.json()) as any).account.balance, 420);
+
+    mockRemoteBalance = 980.5;
+    const syncUp = await fetch(`${baseUrl}/api/brokers/accounts/${tdAcc.id}/sync`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tdToken}` },
+    });
+    assert.equal(syncUp.status, 200);
+    assert.equal(((await syncUp.json()) as any).account.balance, 980.5);
+
+    // 9. Broker HTTP error status forwarding (409, 422) & cancelPendingOrder X-Idempotency-Key forwarding
+    const conflictRes = await fetch(`${baseUrl}/api/trading/orders`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tdToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: tdAcc.id,
+        symbol: 'EURUSD',
+        side: 'buy',
+        type: 'market',
+        volume: 0.1,
+      }),
+    });
+    assert.equal(conflictRes.status, 409);
+
+    forceOrderStatus = 422;
+    const unprocRes = await fetch(`${baseUrl}/api/trading/orders`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tdToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: tdAcc.id,
+        symbol: 'EURUSD',
+        side: 'buy',
+        type: 'market',
+        volume: 0.1,
+      }),
+    });
+    assert.equal(unprocRes.status, 422);
+
+    const pendingOrder = await store.createOrder({
+      ticketNumber: 88001122,
+      accountId: tdAcc.id,
+      userId: tdUser.id,
+      symbol: 'EURUSD',
+      side: 'buy',
+      type: 'buy_limit',
+      volume: 0.1,
+      requestedPrice: 1.09,
+      limitPrice: null,
+      stopTriggeredAt: null,
+      stopLoss: null,
+      takeProfit: null,
+      deviation: 10,
+      comment: 'cancel idem test',
+      status: 'pending',
+      filledPrice: null,
+      filledAt: null,
+      externalOrderId: 'ext-ord-cancel-1',
+    });
+    const cancelRes = await fetch(`${baseUrl}/api/trading/orders/${pendingOrder.id}`, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${tdToken}`,
+        'X-Idempotency-Key': 'cancel-idem-key-0001',
+      },
+    });
+    assert.equal(cancelRes.status, 200);
+    assert.equal(capturedCancelIdem, 'cancel-idem-key-0001');
+  } finally {
+    tradeDerivClient.resetCircuitBreaker();
     globalThis.fetch = originalFetch;
     server.close();
     for (const [k, v] of Object.entries(savedEnv)) {

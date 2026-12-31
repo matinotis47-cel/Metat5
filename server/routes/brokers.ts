@@ -421,22 +421,41 @@ brokersRouter.post('/accounts/:id/sync', requireAuth, async (req: AuthenticatedR
       res.status(404).json({ error: 'Trading account not found' });
       return;
     }
-    if (account.adapterType === 'trade_deriv_cfd' && account.tradeDerivUserId && tradeDerivClient.isConfigured()) {
-      const remote = await tradeDerivClient.fetchAuthoritativeCfdAccount(account.tradeDerivUserId);
-      if (remote.ok) {
-        const delta = Number((remote.snapshot.allocatedBalance - account.balance).toFixed(2));
-        if (delta > 0.01 && account.balance === 0) {
-          await store.applyCfdAllocation({
-            externalUserId: account.tradeDerivUserId,
-            idempotencyKey: `sync_init:${account.id}:${remote.snapshot.allocatedBalance.toFixed(2)}`,
-            amount: remote.snapshot.allocatedBalance,
-            currency: remote.snapshot.currency,
-            notes: 'Initial CFD allocation synced from TRADE DERIV',
+    if (account.adapterType === 'trade_deriv_cfd' && account.tradeDerivUserId) {
+      if (!tradeDerivClient.isConfigured()) {
+        if (process.env.NODE_ENV === 'production' || process.env.TRADE_DERIV_EXECUTION_MODE?.trim().toLowerCase() !== 'local_internal') {
+          res.status(503).json({
+            error: 'TRADE DERIV integration is not configured (TRADE_DERIV_API_BASE_URL and TRADE_DERIV_S2S_SECRET required).',
           });
+          return;
         }
+      } else {
+        const remote = await tradeDerivClient.fetchAuthoritativeCfdAccount(account.tradeDerivUserId);
+        if (!remote.ok) {
+          const status = remote.status >= 400 && remote.status < 600 ? remote.status : 502;
+          res.status(status).json({
+            error: `TRADE DERIV account sync failed: ${remote.error}`,
+          });
+          return;
+        }
+        const snap = remote.snapshot;
+        const patch: Record<string, unknown> = {
+          balance: snap.allocatedBalance,
+          currency: snap.currency,
+        };
+        if (Number.isFinite(snap.leverage)) patch.leverage = snap.leverage;
+        if (Number.isFinite(snap.equity)) patch.equity = snap.equity;
+        if (Number.isFinite(snap.usedMargin ?? snap.reservedMargin)) {
+          patch.margin = snap.usedMargin ?? snap.reservedMargin;
+          patch.marginReserved = snap.reservedMargin ?? snap.usedMargin;
+        }
+        if (Number.isFinite(snap.freeMargin ?? snap.availableBalance)) {
+          patch.freeMargin = snap.freeMargin ?? snap.availableBalance;
+        }
+        await store.updateAccount(account.id, patch);
         await store.computeAccountReconciliation({
           externalUserId: account.tradeDerivUserId,
-          authoritativeBalance: remote.snapshot.allocatedBalance,
+          authoritativeBalance: snap.allocatedBalance,
         });
       }
     }
