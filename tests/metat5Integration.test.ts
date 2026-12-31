@@ -7,7 +7,7 @@ import { after, before, describe, it } from 'node:test';
 import express from 'express';
 import { store } from '../server/services/store.ts';
 import { generateId, hashPassword, signToken } from '../server/services/crypto.ts';
-import { tradeDerivClient } from '../server/services/tradeDerivClient.ts';
+import { tradeDerivClient, validateMetat5AccountRef } from '../server/services/tradeDerivClient.ts';
 import { tradingRouter } from '../server/routes/trading.ts';
 import { tradeDerivRouter } from '../server/routes/tradeDeriv.ts';
 import { tradeDerivWsClient } from '../server/services/tradeDerivWsClient.ts';
@@ -858,5 +858,253 @@ describe('METAT5 <-> TRADE DERIV (DERIV SVG LLC) Integration Suite', () => {
 
     assert.equal((await store.getAccountById(accA.account.id))?.balance, 250);
     assert.equal((await store.getAccountById(accB.account.id))?.balance, 50);
+  });
+
+  it('rejects invalid metat5_account_ref formats (external_user_id, TD#, traversal, spaces), separates wallet vs CFD balance, and fails closed on notifyTradeSettlement', async () => {
+    const extId = 'td_user_format_check_01';
+    assert.equal(validateMetat5AccountRef(null, { externalUserId: extId }).ok, false);
+    assert.equal(validateMetat5AccountRef('', { externalUserId: extId }).ok, false);
+    assert.equal(validateMetat5AccountRef(extId, { externalUserId: extId }).ok, false);
+    assert.equal(validateMetat5AccountRef('TD1234567', { externalUserId: extId }).ok, false);
+    assert.equal(validateMetat5AccountRef('td9876543', { externalUserId: extId }).ok, false);
+    assert.equal(validateMetat5AccountRef('../etc/passwd', { externalUserId: extId }).ok, false);
+    assert.equal(validateMetat5AccountRef('bad ref space', { externalUserId: extId }).ok, false);
+    assert.equal(validateMetat5AccountRef('a', { externalUserId: extId }).ok, false);
+
+    const valid = validateMetat5AccountRef('mt5_live_001-ABC', { externalUserId: extId });
+    assert.equal(valid.ok, true);
+    if (valid.ok) assert.equal(valid.value, 'mt5_live_001-ABC');
+
+    // ensureTradeDerivCfdAccountForUser must discard TD# and externalUserId placeholders
+    const { user } = await createAuthedTrader('bad_ref_guard');
+    const created = await store.ensureTradeDerivCfdAccountForUser({
+      userId: user.id,
+      externalUserId: user.externalUserId!,
+      displayName: user.fullName,
+      metat5AccountRef: 'TD5555555',
+    });
+    assert.equal(created.account.metat5AccountRef, null);
+
+    const createdEqExt = await store.ensureTradeDerivCfdAccountForUser({
+      userId: user.id,
+      externalUserId: user.externalUserId!,
+      displayName: user.fullName,
+      metat5AccountRef: user.externalUserId!,
+    });
+    assert.equal(createdEqExt.account.metat5AccountRef, null);
+
+    // notifyTradeSettlement must NOT substitute accountNumber or externalUserId
+    const skipped = await tradeDerivClient.notifyTradeSettlement({
+      idempotencyKey: `settle_skip_${generateId().slice(0, 8)}`,
+      externalUserId: user.externalUserId!,
+      accountNumber: 'TD5555555',
+      eventType: 'full_close',
+      symbol: 'EURUSD',
+      ticketNumber: 12345,
+      amount: 10,
+      fee: 0,
+      currency: 'USD',
+      balanceAfter: 100,
+      occurredAt: new Date().toISOString(),
+    });
+    assert.equal(skipped.ok, false);
+    assert.match(String(skipped.error), /metat5_account_ref/i);
+
+    // fetchAuthoritativeCfdAccount must reject responses containing ONLY walletBalance without CFD balance
+    const walletOnlyUser = `td_wallet_only_${generateId().slice(0, 8)}`;
+    brokerState.snapshots.set(walletOnlyUser, {
+      externalUserId: walletOnlyUser,
+      metat5AccountRef: `mt5_wo_${generateId().slice(0, 6)}`,
+      walletBalance: 999.99,
+      currency: 'USD',
+    });
+    const woRes = await tradeDerivClient.fetchAuthoritativeCfdAccount(walletOnlyUser);
+    assert.equal(woRes.ok, false);
+    assert.equal(woRes.status, 502);
+  });
+
+  it('enforces WS duplicate/stale/cross-ref/currency guards, concurrent sync safety, S2S env mismatch, and auth boundaries', async () => {
+    const { user, token } = await createAuthedTrader('ws_sec_sync');
+    const extId = user.externalUserId!;
+    const realRef = `mt5_ws_${generateId().slice(0, 8)}`;
+
+    const { account } = await store.ensureTradeDerivCfdAccountForUser({
+      userId: user.id,
+      externalUserId: extId,
+      displayName: user.fullName,
+      currency: 'USD',
+      metat5AccountRef: realRef,
+      isVirtual: true, // Demo account
+      initialBalance: 100,
+    });
+
+    // 1. Unauthenticated request to transfer context -> 401
+    const unauthRes = await fetch(`${appUrl}/api/trading/transfers/context?accountId=${account.id}`);
+    assert.equal(unauthRes.status, 401);
+
+    // 2. Unauthenticated/invalid HMAC S2S allocation -> 401
+    const badHmacRes = await fetch(`${appUrl}/api/trade-deriv/allocations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ externalUserId: extId, amount: 10, currency: 'USD', idempotencyKey: 'bad_hmac_key_1234' }),
+    });
+    assert.equal(badHmacRes.status, 401);
+
+    // 3. Cross-environment S2S allocation (real request targeting demo account) -> 403
+    const envMismatchBody = JSON.stringify({
+      externalUserId: extId,
+      idempotencyKey: `env_mis_${generateId().slice(0, 10)}`,
+      metat5AccountRef: realRef,
+      amount: 10,
+      currency: 'USD',
+      accountEnv: 'real',
+    });
+    const envMismatchRes = await fetch(`${appUrl}/api/trade-deriv/allocations`, {
+      method: 'POST',
+      headers: buildHmacHeaders({
+        secret: HMAC_SECRET,
+        keyId: KEY_ID,
+        method: 'POST',
+        pathWithQuery: '/api/trade-deriv/allocations',
+        rawBody: envMismatchBody,
+      }),
+      body: envMismatchBody,
+    });
+    assert.equal(envMismatchRes.status, 403);
+
+    // 4. S2S allocation with generated TD# ref -> 422
+    const tdRefBody = JSON.stringify({
+      externalUserId: extId,
+      idempotencyKey: `td_ref_${generateId().slice(0, 10)}`,
+      metat5AccountRef: 'TD1234567',
+      amount: 10,
+      currency: 'USD',
+      accountEnv: 'demo',
+    });
+    const tdRefRes = await fetch(`${appUrl}/api/trade-deriv/allocations`, {
+      method: 'POST',
+      headers: buildHmacHeaders({
+        secret: HMAC_SECRET,
+        keyId: KEY_ID,
+        method: 'POST',
+        pathWithQuery: '/api/trade-deriv/allocations',
+        rawBody: tdRefBody,
+      }),
+      body: tdRefBody,
+    });
+    assert.equal(tdRefRes.status, 422);
+
+    // 5. Concurrent sync requests remain consistent and preserve metat5AccountRef & DERIV SVG LLC identity
+    brokerState.snapshots.set(extId, {
+      externalUserId: extId,
+      customerRef: extId,
+      metat5AccountRef: realRef,
+      accountNumber: '62599001',
+      allocatedBalance: 120,
+      availableBalance: 120,
+      freeMargin: 120,
+      walletBalance: 400,
+      currency: 'USD',
+      fullName: user.fullName,
+      serverName: 'Deriv-Demo',
+      serverRegion: 'Singapore',
+      marginMode: 'Hedge',
+      accountEnv: 'demo',
+    });
+    const [ctx1, ctx2] = await Promise.all([
+      fetch(`${appUrl}/api/trading/transfers/context?accountId=${account.id}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      fetch(`${appUrl}/api/trading/transfers/context?accountId=${account.id}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+    ]);
+    assert.equal(ctx1.status, 200);
+    assert.equal(ctx2.status, 200);
+    const d1 = (await ctx1.json()) as any;
+    const d2 = (await ctx2.json()) as any;
+    assert.equal(d1.metat5AccountRef, realRef);
+    assert.equal(d2.metat5AccountRef, realRef);
+    assert.equal(d1.syncStatus, 'synced');
+    assert.equal(d1.brokerName, 'DERIV SVG LLC');
+
+    // 6. WS event validation: cross-ref mismatch, currency mismatch, duplicate eventId, stale seq
+    const fakeStream: any = { lastEventSeq: 10 };
+    const crossRef = await tradeDerivWsClient.handleRawMessage(
+      JSON.stringify({
+        type: 'balance:update',
+        seq: 11,
+        eventId: 'ev_cross_1',
+        externalUserId: extId,
+        metat5AccountRef: 'mt5_other_account_999',
+        balance: 99999,
+      }),
+      extId,
+      fakeStream
+    );
+    assert.equal(crossRef.accepted, false);
+    assert.equal(crossRef.reason, 'cross_account_ref_mismatch');
+
+    const badCurrency = await tradeDerivWsClient.handleRawMessage(
+      JSON.stringify({
+        type: 'balance:update',
+        seq: 11,
+        eventId: 'ev_curr_1',
+        externalUserId: extId,
+        metat5AccountRef: realRef,
+        currency: 'EUR',
+        balance: 125,
+      }),
+      extId,
+      fakeStream
+    );
+    assert.equal(badCurrency.accepted, false);
+    assert.equal(badCurrency.reason, 'currency_mismatch');
+
+    const staleSeq = await tradeDerivWsClient.handleRawMessage(
+      JSON.stringify({
+        type: 'balance:update',
+        seq: 9,
+        eventId: 'ev_stale_1',
+        externalUserId: extId,
+        metat5AccountRef: realRef,
+        balance: 1,
+      }),
+      extId,
+      fakeStream
+    );
+    assert.equal(staleSeq.accepted, true);
+    assert.equal(staleSeq.reason, 'stale_seq_ignored');
+
+    const validEvt = await tradeDerivWsClient.handleRawMessage(
+      JSON.stringify({
+        type: 'balance:update',
+        seq: 12,
+        eventId: 'ev_valid_12',
+        externalUserId: extId,
+        metat5AccountRef: realRef,
+        currency: 'USD',
+        balance: 140,
+      }),
+      extId,
+      fakeStream
+    );
+    assert.equal(validEvt.accepted, true);
+
+    const dupEvt = await tradeDerivWsClient.handleRawMessage(
+      JSON.stringify({
+        type: 'balance:update',
+        seq: 12,
+        eventId: 'ev_valid_12',
+        externalUserId: extId,
+        metat5AccountRef: realRef,
+        currency: 'USD',
+        balance: 500,
+      }),
+      extId,
+      fakeStream
+    );
+    assert.equal(dupEvt.reason, 'duplicate_ignored');
+    assert.equal((await store.getAccountById(account.id))?.balance, 140);
   });
 });

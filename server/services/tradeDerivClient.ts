@@ -24,6 +24,33 @@ export const STREAM_JWT_SCOPE = 'metat5_stream';
 export const STREAM_JWT_TTL_SECONDS = 300;
 export const STREAM_JWT_KEY_DERIVATION_LABEL = 'metat5-broker-stream-v2';
 
+export const METAT5_ACCOUNT_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$/;
+export const GENERATED_PLACEHOLDER_ACCOUNT_REF_PATTERN = /^TD\d+$/i;
+
+export function validateMetat5AccountRef(
+  raw: unknown,
+  options?: { externalUserId?: string | null }
+): { ok: true; value: string } | { ok: false; reason: string } {
+  if (typeof raw !== 'string') {
+    return { ok: false, reason: 'missing metat5_account_ref' };
+  }
+  const value = raw.trim();
+  if (!value) {
+    return { ok: false, reason: 'empty metat5_account_ref' };
+  }
+  const extId = options?.externalUserId?.trim();
+  if (extId && value === extId) {
+    return { ok: false, reason: 'metat5_account_ref cannot equal external_user_id' };
+  }
+  if (GENERATED_PLACEHOLDER_ACCOUNT_REF_PATTERN.test(value)) {
+    return { ok: false, reason: 'generated TD####### identifier is not a valid metat5_account_ref' };
+  }
+  if (value.includes('..') || !METAT5_ACCOUNT_REF_PATTERN.test(value)) {
+    return { ok: false, reason: 'invalid metat5_account_ref format' };
+  }
+  return { ok: true, value };
+}
+
 const seenS2SNonces = new Map<string, number>();
 
 function pruneExpiredNonces(nowMs: number): void {
@@ -1226,14 +1253,18 @@ class TradeDerivS2SClient {
       };
     }
 
-    const resolvedRef = params.metat5AccountRef || params.accountRef;
+    const rawRef = params.metat5AccountRef || params.accountRef;
+    const refCheck = rawRef
+      ? validateMetat5AccountRef(rawRef, { externalUserId: params.externalUserId })
+      : null;
+    const validRef = refCheck && refCheck.ok ? refCheck.value : undefined;
     const result = await this.request<Record<string, any>>({
       method: 'POST',
       path: cfg.streamTokenPath,
       body: {
         externalUserId: params.externalUserId,
         userId: params.externalUserId,
-        ...(resolvedRef ? { accountRef: resolvedRef, metat5AccountRef: resolvedRef, metat5_account_ref: resolvedRef } : {}),
+        ...(validRef ? { accountRef: validRef, metat5AccountRef: validRef, metat5_account_ref: validRef } : {}),
         ...(params.cfdAccountId ? { cfdAccountId: params.cfdAccountId } : {}),
         ...(params.accountNumber ? { accountNumber: params.accountNumber } : {}),
       },
@@ -1540,9 +1571,7 @@ class TradeDerivS2SClient {
       data.allocated_balance ??
       data.cfdBalance ??
       data.cfd_balance ??
-      data.balance ??
-      data.walletBalance ??
-      data.wallet_balance;
+      data.balance;
     const numericBal = Number(rawBal);
     if (!Number.isFinite(numericBal) || numericBal < 0) {
       return {
@@ -1564,7 +1593,7 @@ class TradeDerivS2SClient {
         : data.wallet && typeof data.wallet === 'object'
           ? data.wallet
           : undefined;
-    const rawAccountRef = readOptionalString(
+    const rawAccountRefCandidate = readOptionalString(
       data.metat5AccountRef ??
         data.metat5_account_ref ??
         data.accountRef ??
@@ -1574,6 +1603,17 @@ class TradeDerivS2SClient {
         root.accountRef ??
         root.account_ref
     );
+    const resolvedExtUserId = String(
+      data.externalUserId ??
+        data.external_user_id ??
+        data.userId ??
+        root.externalUserId ??
+        externalUserId
+    );
+    const accountRefCheck = rawAccountRefCandidate
+      ? validateMetat5AccountRef(rawAccountRefCandidate, { externalUserId: resolvedExtUserId })
+      : null;
+    const rawAccountRef = accountRefCheck && accountRefCheck.ok ? accountRefCheck.value : undefined;
     const rawIsVirtual =
       typeof data.isVirtual === 'boolean'
         ? data.isVirtual
@@ -1955,7 +1995,11 @@ class TradeDerivS2SClient {
       }
     | { ok: false; configured: boolean; status: number; error: string }
   > {
-    const cleanRef = (params.metat5AccountRef || '').trim();
+    const cleanRefRaw = (params.metat5AccountRef || '').trim();
+    const localRefCheck = cleanRefRaw
+      ? validateMetat5AccountRef(cleanRefRaw, { externalUserId: params.externalUserId })
+      : null;
+    const cleanRef = localRefCheck && localRefCheck.ok ? localRefCheck.value : '';
     const cleanWalletRef = (params.walletAccountRef || '').trim();
     const fetched = await this.fetchAuthoritativeCfdAccount(
       params.externalUserId,
@@ -1986,16 +2030,20 @@ class TradeDerivS2SClient {
     }
 
     const snap = fetched.snapshot;
-    const resolvedMetat5Ref = (snap.metat5AccountRef || snap.accountRef || cleanRef || '').trim();
-    if (!resolvedMetat5Ref) {
+    const remoteRefCandidate = (snap.metat5AccountRef || snap.accountRef || cleanRef || '').trim();
+    const remoteRefCheck = validateMetat5AccountRef(remoteRefCandidate, {
+      externalUserId: params.externalUserId,
+    });
+    if (!remoteRefCheck.ok) {
       return {
         ok: false,
         configured: true,
         status: 422,
         error:
-          'TRADE DERIV account synchronization did not return a persistent metat5_account_ref. Transfer blocked to prevent incomplete financial records.',
+          `TRADE DERIV account synchronization returned invalid or missing metat5_account_ref (${remoteRefCheck.reason}). Sync required before transfer.`,
       };
     }
+    const resolvedMetat5Ref = remoteRefCheck.value;
 
     return {
       ok: true,
@@ -2072,6 +2120,17 @@ class TradeDerivS2SClient {
         error: `Transfer rejected: missing required persistent account reference(s): ${missing.join(', ')}.`,
       };
     }
+    const refCheck = validateMetat5AccountRef(resolvedMetat5Ref, {
+      externalUserId: params.externalUserId,
+    });
+    if (!refCheck.ok) {
+      return {
+        ok: false as const,
+        configured: true,
+        status: 422,
+        error: `Transfer rejected: ${refCheck.reason}.`,
+      };
+    }
 
     return this.requestFundsTransfer({
       externalUserId: params.externalUserId,
@@ -2108,8 +2167,17 @@ class TradeDerivS2SClient {
     occurredAt: string;
     metadata?: Record<string, unknown>;
   }): Promise<{ ok: boolean; configured: boolean; error?: string }> {
-    const accountRef = payload.accountRef || payload.accountNumber || payload.externalUserId;
-    const result = await this.reconcile(accountRef, payload, payload.idempotencyKey);
+    const refCheck = validateMetat5AccountRef(payload.accountRef, {
+      externalUserId: payload.externalUserId,
+    });
+    if (!refCheck.ok) {
+      return {
+        ok: false,
+        configured: true,
+        error: `Trade settlement notification skipped: ${refCheck.reason}.`,
+      };
+    }
+    const result = await this.reconcile(refCheck.value, payload, payload.idempotencyKey);
     if (!result.ok) {
       return { ok: false, configured: result.configured, error: result.error };
     }

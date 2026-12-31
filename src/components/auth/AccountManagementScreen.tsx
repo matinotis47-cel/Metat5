@@ -328,10 +328,12 @@ export const AccountManagementScreen: React.FC = () => {
 
               <div className="font-mono-num">
                 <span className="text-[19px] font-normal text-slate-900 dark:text-white">
-                  {activeAccount.balance.toLocaleString(undefined, {
-                    minimumFractionDigits: 2,
-                    maximumFractionDigits: 2,
-                  })}
+                  {typeof activeAccount.balance === 'number' && Number.isFinite(activeAccount.balance)
+                    ? activeAccount.balance.toLocaleString(undefined, {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })
+                    : 'Unavailable'}
                 </span>{' '}
                 <span className="text-[12.5px] text-[#8E9299]">{activeAccount.currency}</span>
               </div>
@@ -404,7 +406,10 @@ export const AccountManagementScreen: React.FC = () => {
                           )}
                         </div>
                         <div className="text-xs text-[#8E9299] font-mono-num truncate">
-                          {acc.accountNumber} — {acc.serverName} · {acc.balance.toFixed(2)}{' '}
+                          {acc.accountNumber} — {acc.serverName} ·{' '}
+                          {typeof acc.balance === 'number' && Number.isFinite(acc.balance)
+                            ? acc.balance.toFixed(2)
+                            : 'Unavailable'}{' '}
                           {acc.currency}
                         </div>
                       </div>

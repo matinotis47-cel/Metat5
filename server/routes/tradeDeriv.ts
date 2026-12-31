@@ -6,6 +6,7 @@ import {
   getTradeDerivS2SConfig,
   requireTradeDerivS2S,
   tradeDerivClient,
+  validateMetat5AccountRef,
 } from '../services/tradeDerivClient.ts';
 import { tradeDerivWsClient } from '../services/tradeDerivWsClient.ts';
 import { wsHub } from '../ws/socketServer.ts';
@@ -30,6 +31,8 @@ const allocationSchema = z.object({
   email: z.string().email().max(255).optional(),
   fullName: z.string().min(1).max(120).optional(),
   leverage: z.number().int().min(1).max(2000).optional(),
+  accountEnv: z.enum(['real', 'demo']).optional(),
+  account_env: z.enum(['real', 'demo']).optional(),
   notes: z.string().max(400).optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
 });
@@ -47,6 +50,8 @@ const withdrawalSchema = z.object({
   destination_account_ref: z.string().min(1).max(160).optional(),
   amount: z.number().positive().max(100_000_000),
   currency: z.string().min(3).max(8).default('USD'),
+  accountEnv: z.enum(['real', 'demo']).optional(),
+  account_env: z.enum(['real', 'demo']).optional(),
   safeMarginLevelPct: z.number().min(100).max(1000).optional(),
   notes: z.string().max(400).optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
@@ -140,14 +145,26 @@ tradeDerivRouter.post('/allocations', requireTradeDerivS2S, async (req, res: Res
       link = ensured.link;
     }
 
-    const metat5Ref =
-      body.metat5AccountRef ?? body.metat5_account_ref ?? body.accountRef ?? link.metat5AccountRef ?? null;
-    if (!metat5Ref) {
-      res.status(422).json({
-        error: 'Missing required metat5_account_ref for CFD allocation. Sync the account reference first.',
+    const requestedEnv = body.accountEnv ?? body.account_env;
+    if (requestedEnv && link.accountEnv && requestedEnv !== link.accountEnv) {
+      res.status(403).json({
+        error: `Cross-environment allocation blocked: account is ${link.accountEnv}, request is ${requestedEnv}.`,
       });
       return;
     }
+
+    const metat5RefCandidate =
+      body.metat5AccountRef ?? body.metat5_account_ref ?? body.accountRef ?? link.metat5AccountRef ?? null;
+    const refCheck = validateMetat5AccountRef(metat5RefCandidate, {
+      externalUserId: body.externalUserId,
+    });
+    if (!refCheck.ok) {
+      res.status(422).json({
+        error: `Invalid or missing metat5_account_ref for CFD allocation (${refCheck.reason}). Sync the account reference first.`,
+      });
+      return;
+    }
+    const metat5Ref = refCheck.value;
 
     const result = await store.applyCfdAllocation({
       externalUserId: body.externalUserId,
@@ -221,14 +238,26 @@ tradeDerivRouter.post('/withdrawals', requireTradeDerivS2S, async (req, res: Res
     }
     await tradeDerivCfdAdapter.recalculateAccount(currentAcc);
 
-    const metat5Ref =
-      body.metat5AccountRef ?? body.metat5_account_ref ?? body.accountRef ?? link.metat5AccountRef ?? currentAcc.metat5AccountRef ?? null;
-    if (!metat5Ref) {
-      res.status(422).json({
-        error: 'Missing required metat5_account_ref for CFD withdrawal. Sync the account reference first.',
+    const requestedEnv = body.accountEnv ?? body.account_env;
+    if (requestedEnv && link.accountEnv && requestedEnv !== link.accountEnv) {
+      res.status(403).json({
+        error: `Cross-environment withdrawal blocked: account is ${link.accountEnv}, request is ${requestedEnv}.`,
       });
       return;
     }
+
+    const metat5RefCandidate =
+      body.metat5AccountRef ?? body.metat5_account_ref ?? body.accountRef ?? link.metat5AccountRef ?? currentAcc.metat5AccountRef ?? null;
+    const refCheck = validateMetat5AccountRef(metat5RefCandidate, {
+      externalUserId: body.externalUserId,
+    });
+    if (!refCheck.ok) {
+      res.status(422).json({
+        error: `Invalid or missing metat5_account_ref for CFD withdrawal (${refCheck.reason}). Sync the account reference first.`,
+      });
+      return;
+    }
+    const metat5Ref = refCheck.value;
 
     const result = await store.applyCfdWithdrawal({
       externalUserId: body.externalUserId,
@@ -286,7 +315,8 @@ tradeDerivRouter.post('/withdrawals', requireTradeDerivS2S, async (req, res: Res
       ledgerEntryId: result.ledgerEntry?.id ?? null,
     });
   } catch (err: any) {
-    res.status(400).json({ error: err?.message || 'Failed to process CFD withdrawal.' });
+    const msg = err?.message || 'Failed to process CFD withdrawal.';
+    res.status(msg.includes('metat5_account_ref') ? 422 : 400).json({ error: msg });
   }
 });
 
@@ -309,10 +339,18 @@ tradeDerivRouter.get('/accounts/:externalUserId', requireTradeDerivS2S, async (r
       store.listPositionsByAccount(acc.id),
       store.listOrdersByAccount(acc.id),
     ]);
+    const validRef = acc.metat5AccountRef || link.metat5AccountRef || null;
     res.json({
       externalUserId: extId,
       accountId: acc.id,
+      accountName: acc.accountName,
       accountNumber: acc.accountNumber,
+      metat5AccountRef: validRef,
+      cfdAccountId: acc.cfdAccountId ?? link.cfdAccountId ?? null,
+      brokerName: 'DERIV SVG LLC',
+      serverName: acc.serverName,
+      serverRegion: acc.serverRegion ?? link.serverRegion ?? null,
+      accountEnv: link.accountEnv ?? (acc.actualAccountType === 'demo' ? 'demo' : 'real'),
       currency: acc.currency,
       leverage: acc.leverage,
       balance: acc.balance,
@@ -325,6 +363,7 @@ tradeDerivRouter.get('/accounts/:externalUserId', requireTradeDerivS2S, async (r
       openPositionsCount: positions.length,
       pendingOrdersCount: orders.filter((o) => o.status === 'pending').length,
       walletSyncedAt: acc.walletSyncedAt ?? null,
+      syncStatus: validRef ? (acc.walletSyncedAt ? 'synced' : 'pending_sync') : 'needs_ref_sync',
       reconciliationStatus: link.reconciliationStatus,
     });
   } catch (err: any) {

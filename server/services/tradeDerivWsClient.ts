@@ -1,7 +1,7 @@
 import { WebSocket } from 'ws';
 import { z } from 'zod';
 import { store } from './store.ts';
-import { tradeDerivClient } from './tradeDerivClient.ts';
+import { tradeDerivClient, validateMetat5AccountRef } from './tradeDerivClient.ts';
 import { validateExternalWssUrl } from './oauthHelpers.ts';
 import { wsHub } from '../ws/socketServer.ts';
 
@@ -214,8 +214,10 @@ class TradeDerivWsClient {
     }
 
     const rawRef = params.accountRef?.trim() || '';
-    const cleanAccountRef =
-      rawRef && rawRef !== extId && !/^TD\d+$/i.test(rawRef) ? rawRef : undefined;
+    const refCheck = rawRef
+      ? validateMetat5AccountRef(rawRef, { externalUserId: extId })
+      : null;
+    const cleanAccountRef = refCheck && refCheck.ok ? refCheck.value : undefined;
 
     const ttlSec = params.expiresInSeconds ?? params.expiresIn;
     const existing = this.streams.get(extId);
@@ -396,15 +398,24 @@ class TradeDerivWsClient {
   }
 
   private async ensureValidAccountRef(s: UserStreamState): Promise<string | undefined> {
-    if (s.accountRef && s.accountRef !== s.externalUserId && !/^TD\d+$/i.test(s.accountRef)) {
-      return s.accountRef;
+    if (s.accountRef) {
+      const currentCheck = validateMetat5AccountRef(s.accountRef, {
+        externalUserId: s.externalUserId,
+      });
+      if (currentCheck.ok) return currentCheck.value;
+      s.accountRef = undefined;
     }
     const link = await store.getTradeDerivCfdLinkByExternalUserId(s.externalUserId);
     const storedRef = link?.metat5AccountRef?.trim();
-    if (storedRef && storedRef !== s.externalUserId && !/^TD\d+$/i.test(storedRef)) {
-      s.accountRef = storedRef;
-      if (link?.cfdAccountId && !s.cfdAccountId) s.cfdAccountId = link.cfdAccountId;
-      return storedRef;
+    if (storedRef) {
+      const storedCheck = validateMetat5AccountRef(storedRef, {
+        externalUserId: s.externalUserId,
+      });
+      if (storedCheck.ok) {
+        s.accountRef = storedCheck.value;
+        if (link?.cfdAccountId && !s.cfdAccountId) s.cfdAccountId = link.cfdAccountId;
+        return storedCheck.value;
+      }
     }
     const resolved = await tradeDerivClient.resolveAuthoritativeAccountRefs({
       externalUserId: s.externalUserId,
@@ -723,6 +734,32 @@ class TradeDerivWsClient {
       return { accepted: false, reason: 'unlinked_external_user' };
     }
 
+    const eventAccountRefRaw = String(
+      parsedJson.metat5AccountRef ??
+        parsedJson.metat5_account_ref ??
+        parsedJson.accountRef ??
+        parsedJson.account_ref ??
+        nestedAccount?.metat5AccountRef ??
+        nestedAccount?.metat5_account_ref ??
+        nestedAccount?.accountRef ??
+        nestedAccount?.account_ref ??
+        ''
+    ).trim();
+    if (eventAccountRefRaw && link.metat5AccountRef && eventAccountRefRaw !== link.metat5AccountRef) {
+      this.rejectedEventsCount += 1;
+      return { accepted: false, reason: 'cross_account_ref_mismatch' };
+    }
+
+    // Deduplicate stale / replayed sequence numbers on an active account stream
+    if (
+      typeof base.data.seq === 'number' &&
+      base.data.seq > 0 &&
+      streamState &&
+      base.data.seq <= streamState.lastEventSeq
+    ) {
+      return { accepted: true, reason: 'stale_seq_ignored' };
+    }
+
     this.receivedEventsCount += 1;
     this.lastEventAt = new Date().toISOString();
     if (typeof base.data.seq === 'number') {
@@ -742,6 +779,10 @@ class TradeDerivWsClient {
       const acctParsed = accountUpdatePayloadSchema.safeParse(accountSource);
       if (acctParsed.success) {
         const a = acctParsed.data;
+        if (a.currency && a.currency.toUpperCase() !== link.currency.toUpperCase()) {
+          this.rejectedEventsCount += 1;
+          return { accepted: false, reason: 'currency_mismatch' };
+        }
         const balance = a.allocatedBalance ?? a.allocated_balance ?? a.balance;
         const usedMargin = a.usedMargin ?? a.used_margin ?? a.margin;
         const freeMargin = a.freeMargin ?? a.free_margin;
@@ -760,7 +801,6 @@ class TradeDerivWsClient {
           patch.withdrawableAmount = Number(withdrawableAmount.toFixed(2));
         }
         if (a.leverage !== undefined) patch.leverage = a.leverage;
-        if (a.currency !== undefined) patch.currency = a.currency.toUpperCase();
 
         await store.updateAccount(link.accountId, patch as any);
       }

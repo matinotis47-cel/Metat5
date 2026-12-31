@@ -147,6 +147,8 @@ export interface TransferContextClient {
   walletBalance?: number | null;
   withdrawableBalance?: number | null;
   syncError?: string | null;
+  syncStatus?: 'synced' | 'needs_ref_sync' | 'sync_error' | 'not_configured';
+  walletSyncedAt?: string | null;
   missingRefs: string[];
   account: TradingAccountClient | null;
   endpoints: TransferEndpointClient[];

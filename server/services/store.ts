@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Pool } from 'pg';
+import { validateMetat5AccountRef } from './tradeDerivClient.ts';
 import type {
   AccountClassification,
   AdminSettingsRecord,
@@ -3468,7 +3469,11 @@ class UnifiedStore {
     withdrawableAmount?: number | null;
     marginReserved?: number | null;
   }): Promise<{ account: TradingAccountRecord; link: TradeDerivCfdLinkRecord; created: boolean }> {
-    const cleanRef = (params.metat5AccountRef || params.accountRef || '').trim() || null;
+    const rawCandidateRef = (params.metat5AccountRef || params.accountRef || '').trim();
+    const refCheck = rawCandidateRef
+      ? validateMetat5AccountRef(rawCandidateRef, { externalUserId: params.externalUserId })
+      : null;
+    const cleanRef = refCheck && refCheck.ok ? refCheck.value : null;
     const cleanCfdId = (params.cfdAccountId || '').trim() || null;
     const cleanAccountNumber = (params.accountNumber || '').trim() || null;
     const cleanServerName = (params.serverName || '').trim() || null;
@@ -3721,7 +3726,20 @@ class UnifiedStore {
       (await this.getTradeDerivCfdLinkByAccountId(params.accountId)) ||
       (await this.getTradeDerivCfdLinkByExternalUserId(params.externalUserId));
 
-    const nextMetat5Ref = params.metat5AccountRef?.trim() || existingAcc.metat5AccountRef || existingLink?.metat5AccountRef || null;
+    const incomingRefCheck = params.metat5AccountRef?.trim()
+      ? validateMetat5AccountRef(params.metat5AccountRef.trim(), { externalUserId: params.externalUserId })
+      : null;
+    const existingAccRefCheck = existingAcc.metat5AccountRef
+      ? validateMetat5AccountRef(existingAcc.metat5AccountRef, { externalUserId: params.externalUserId })
+      : null;
+    const existingLinkRefCheck = existingLink?.metat5AccountRef
+      ? validateMetat5AccountRef(existingLink.metat5AccountRef, { externalUserId: params.externalUserId })
+      : null;
+    const nextMetat5Ref =
+      (incomingRefCheck && incomingRefCheck.ok ? incomingRefCheck.value : null) ||
+      (existingAccRefCheck && existingAccRefCheck.ok ? existingAccRefCheck.value : null) ||
+      (existingLinkRefCheck && existingLinkRefCheck.ok ? existingLinkRefCheck.value : null) ||
+      null;
     const nextCfdId = params.cfdAccountId?.trim() || existingAcc.cfdAccountId || existingLink?.cfdAccountId || null;
     const nextAccountNumber = params.accountNumber?.trim() || existingAcc.accountNumber;
     const nextExternalRef = nextMetat5Ref || existingAcc.externalAccountRef || params.externalUserId;
@@ -3929,9 +3947,12 @@ class UnifiedStore {
 
         const resolvedMetat5Ref =
           params.metat5AccountRef?.trim() || acc.metat5AccountRef || link.metat5AccountRef || null;
-        if (!resolvedMetat5Ref) {
+        const allocRefCheck = validateMetat5AccountRef(resolvedMetat5Ref, {
+          externalUserId: params.externalUserId,
+        });
+        if (!allocRefCheck.ok) {
           await client.query('ROLLBACK');
-          throw new Error('Missing required metat5_account_ref for CFD allocation.');
+          throw new Error(`Invalid metat5_account_ref for CFD allocation: ${allocRefCheck.reason}.`);
         }
         const resolvedSourceRef = params.sourceAccountRef?.trim() || null;
         const resolvedDestRef = params.destinationAccountRef?.trim() || resolvedMetat5Ref;
@@ -4074,8 +4095,11 @@ class UnifiedStore {
     }
     const resolvedMetat5Ref =
       params.metat5AccountRef?.trim() || acc.metat5AccountRef || link.metat5AccountRef || null;
-    if (!resolvedMetat5Ref) {
-      throw new Error('Missing required metat5_account_ref for CFD allocation.');
+    const allocRefCheck = validateMetat5AccountRef(resolvedMetat5Ref, {
+      externalUserId: params.externalUserId,
+    });
+    if (!allocRefCheck.ok) {
+      throw new Error(`Invalid metat5_account_ref for CFD allocation: ${allocRefCheck.reason}.`);
     }
     const resolvedSourceRef = params.sourceAccountRef?.trim() || null;
     const resolvedDestRef = params.destinationAccountRef?.trim() || resolvedMetat5Ref;
@@ -4236,9 +4260,12 @@ class UnifiedStore {
 
         const resolvedMetat5Ref =
           params.metat5AccountRef?.trim() || acc.metat5AccountRef || link.metat5AccountRef || null;
-        if (!resolvedMetat5Ref) {
+        const wdrRefCheck = validateMetat5AccountRef(resolvedMetat5Ref, {
+          externalUserId: params.externalUserId,
+        });
+        if (!wdrRefCheck.ok) {
           await client.query('ROLLBACK');
-          throw new Error('Missing required metat5_account_ref for CFD withdrawal.');
+          throw new Error(`Invalid metat5_account_ref for CFD withdrawal: ${wdrRefCheck.reason}.`);
         }
         const resolvedSourceRef = params.sourceAccountRef?.trim() || resolvedMetat5Ref;
         const resolvedDestRef = params.destinationAccountRef?.trim() || null;
@@ -4424,8 +4451,11 @@ class UnifiedStore {
     }
     const resolvedMetat5Ref =
       params.metat5AccountRef?.trim() || acc.metat5AccountRef || link.metat5AccountRef || null;
-    if (!resolvedMetat5Ref) {
-      throw new Error('Missing required metat5_account_ref for CFD withdrawal.');
+    const wdrRefCheck = validateMetat5AccountRef(resolvedMetat5Ref, {
+      externalUserId: params.externalUserId,
+    });
+    if (!wdrRefCheck.ok) {
+      throw new Error(`Invalid metat5_account_ref for CFD withdrawal: ${wdrRefCheck.reason}.`);
     }
     const resolvedSourceRef = params.sourceAccountRef?.trim() || resolvedMetat5Ref;
     const resolvedDestRef = params.destinationAccountRef?.trim() || null;

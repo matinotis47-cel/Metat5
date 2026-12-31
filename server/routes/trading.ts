@@ -633,6 +633,15 @@ tradingRouter.get('/transfers/context', requireAuth, async (req: AuthenticatedRe
       store.listWalletTransfersByUser(userId, 50),
     ]);
 
+    const syncStatus: 'synced' | 'needs_ref_sync' | 'sync_error' | 'not_configured' =
+      !tradeDerivClient.isConfigured()
+        ? 'not_configured'
+        : !resolvedMetat5Ref
+          ? 'needs_ref_sync'
+          : syncError
+            ? 'sync_error'
+            : 'synced';
+
     res.json({
       configured: tradeDerivClient.isConfigured(),
       brokerName: 'DERIV SVG LLC',
@@ -641,8 +650,10 @@ tradingRouter.get('/transfers/context', requireAuth, async (req: AuthenticatedRe
       metat5AccountRef: resolvedMetat5Ref,
       walletAccountRef,
       walletBalance,
-      withdrawableBalance: withdrawable,
+      withdrawableBalance: syncStatus === 'needs_ref_sync' && !currentAccount.walletSyncedAt ? null : withdrawable,
       syncError,
+      syncStatus,
+      walletSyncedAt: currentAccount.walletSyncedAt ?? null,
       missingRefs,
       account: store.sanitizeAccountForUser(currentAccount, adminSettings.accountClassificationVisibility),
       endpoints,
