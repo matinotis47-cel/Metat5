@@ -13,7 +13,7 @@
     "build": "vite build && tsx db/migrate.ts --optional",
     "preview": "vite preview",
     "migrate": "tsx db/migrate.ts",
-    "test": "tsx --test tests/trading.test.ts tests/metat5Integration.test.ts",
+    "test": "tsx --test tests/trading.test.ts tests/metat5Integration.test.ts tests/ssoSyncBinding.test.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },

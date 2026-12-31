@@ -47,6 +47,12 @@ interface VerifiedExternalIdentity {
   marginMode?: string;
   isVirtual?: boolean;
   initialBalance?: number;
+  equity?: number;
+  margin?: number;
+  freeMargin?: number;
+  marginLevel?: number;
+  withdrawableAmount?: number;
+  marginReserved?: number;
 }
 
 const SESSION_TTL_SECONDS = 60 * 60 * 24;
@@ -223,19 +229,7 @@ function verifySignedSsoAssertionDetailed(jwtToken: string): SsoAssertionVerific
       };
     }
 
-    const claims = JSON.parse(Buffer.from(bodyB64, 'base64url').toString('utf8')) as {
-      sub?: string;
-      email?: string;
-      name?: string;
-      currency?: string;
-      leverage?: number;
-      iss?: string;
-      aud?: string | string[];
-      jti?: string;
-      iat?: number;
-      nbf?: number;
-      exp?: number;
-    };
+    const claims = JSON.parse(Buffer.from(bodyB64, 'base64url').toString('utf8')) as Record<string, unknown>;
 
     const jti = typeof claims.jti === 'string' ? claims.jti.trim() : '';
     if (!jti || jti.length < 8 || jti.length > 256) {
@@ -296,6 +290,30 @@ function verifySignedSsoAssertionDetailed(jwtToken: string): SsoAssertionVerific
       return { valid: false, code: 'invalid_claims', reason: 'SSO ticket missing required sub or email claim.' };
     }
 
+    const claimStr = (...keys: string[]): string | undefined => {
+      for (const k of keys) {
+        const v = claims[k];
+        if (typeof v === 'string' && v.trim()) return v.trim();
+      }
+      return undefined;
+    };
+    const claimNum = (...keys: string[]): number | undefined => {
+      for (const k of keys) {
+        const v = claims[k];
+        if (v === null || v === undefined || v === '') continue;
+        const n = Number(v);
+        if (Number.isFinite(n)) return Number(n.toFixed(2));
+      }
+      return undefined;
+    };
+    const claimIsVirtual =
+      typeof claims.isVirtual === 'boolean'
+        ? claims.isVirtual
+        : typeof claims.is_virtual === 'boolean'
+          ? claims.is_virtual
+          : undefined;
+    const claimRef = claimStr('metat5AccountRef', 'metat5_account_ref', 'accountRef', 'account_ref');
+
     return {
       valid: true,
       identity: {
@@ -305,6 +323,21 @@ function verifySignedSsoAssertionDetailed(jwtToken: string): SsoAssertionVerific
         fullName: String(claims.name ?? '').trim() || email.split('@')[0] || 'TRADE DERIV Trader',
         currency: typeof claims.currency === 'string' ? claims.currency.trim().toUpperCase().slice(0, 8) : undefined,
         leverage: typeof claims.leverage === 'number' && Number.isFinite(claims.leverage) ? claims.leverage : undefined,
+        accountRef: claimRef,
+        metat5AccountRef: claimRef,
+        cfdAccountId: claimStr('cfdAccountId', 'cfd_account_id'),
+        accountNumber: claimStr('accountNumber', 'account_number'),
+        serverName: claimStr('serverName', 'server_name', 'server'),
+        serverRegion: claimStr('serverRegion', 'server_region', 'region'),
+        marginMode: claimStr('marginMode', 'margin_mode'),
+        isVirtual: claimIsVirtual,
+        initialBalance: claimNum('allocatedBalance', 'allocated_balance', 'cfdBalance', 'cfd_balance', 'balance'),
+        equity: claimNum('equity'),
+        margin: claimNum('usedMargin', 'used_margin', 'margin'),
+        freeMargin: claimNum('freeMargin', 'free_margin'),
+        marginLevel: claimNum('marginLevel', 'margin_level'),
+        withdrawableAmount: claimNum('withdrawableAmount', 'withdrawable_amount', 'availableBalance', 'available_balance'),
+        marginReserved: claimNum('reservedMargin', 'reserved_margin', 'marginReserved'),
       },
       jti,
       issuer: claimIssuer || null,
@@ -452,6 +485,12 @@ export async function provisionSsoUserAndSession(params: {
     marginMode: identity.marginMode,
     isVirtual: identity.isVirtual,
     initialBalance: identity.initialBalance,
+    equity: identity.equity,
+    margin: identity.margin,
+    freeMargin: identity.freeMargin,
+    marginLevel: identity.marginLevel,
+    withdrawableAmount: identity.withdrawableAmount,
+    marginReserved: identity.marginReserved,
   });
 
   let cfdAccount = baseCfdAccount;
@@ -474,26 +513,22 @@ export async function provisionSsoUserAndSession(params: {
         marginMode: snap.marginMode,
         accountEnv: snap.accountEnv,
         currency: snap.currency,
+        leverage: snap.leverage,
         balance: snap.allocatedBalance,
+        equity: snap.equity,
+        margin: snap.usedMargin ?? snap.reservedMargin,
+        freeMargin: snap.freeMargin ?? snap.availableBalance,
+        marginLevel: snap.marginLevel,
         withdrawableAmount: snap.availableBalance ?? snap.freeMargin,
         marginReserved: snap.reservedMargin ?? snap.usedMargin,
+        connectionStatus: 'connected',
         reconciliationStatus: 'reconciled',
       });
-      const patch: Record<string, unknown> = {};
-      if (Number.isFinite(snap.leverage)) patch.leverage = snap.leverage;
-      if (Number.isFinite(snap.equity)) patch.equity = snap.equity;
-      if (Number.isFinite(snap.usedMargin ?? snap.reservedMargin)) {
-        patch.margin = snap.usedMargin ?? snap.reservedMargin;
-        patch.marginReserved = snap.reservedMargin ?? snap.usedMargin;
-      }
-      if (Number.isFinite(snap.freeMargin ?? snap.availableBalance)) {
-        patch.freeMargin = snap.freeMargin ?? snap.availableBalance;
-      }
-      const nextAcc =
-        Object.keys(patch).length > 0 && syncedPair.account
-          ? (await store.updateAccount(syncedPair.account.id, patch)) ?? syncedPair.account
-          : syncedPair.account ?? cfdAccount;
+      const nextAcc = syncedPair.account ?? cfdAccount;
       cfdAccount = await tradeDerivCfdAdapter.recalculateAccount(nextAcc);
+    } else if (cfdAccount.connectionStatus === 'connecting' && !cfdAccount.walletSyncedAt) {
+      cfdAccount =
+        (await store.updateAccount(cfdAccount.id, { connectionStatus: 'error' })) ?? cfdAccount;
     }
   }
 
@@ -864,6 +899,28 @@ async function redeemTradeDerivSsoCodeAtomic(params: {
       fullName: redeemed.fullName,
       currency: redeemed.currency,
       leverage: redeemed.leverage,
+      accountRef: redeemed.accountRef,
+      metat5AccountRef: redeemed.metat5AccountRef ?? redeemed.accountRef,
+      cfdAccountId: redeemed.cfdAccountId,
+      accountNumber: redeemed.accountNumber,
+      serverName: redeemed.serverName,
+      serverRegion: redeemed.serverRegion,
+      marginMode: redeemed.marginMode,
+      isVirtual:
+        redeemed.isVirtual !== undefined
+          ? redeemed.isVirtual
+          : redeemed.accountEnv === 'demo'
+            ? true
+            : redeemed.accountEnv === 'real'
+              ? false
+              : undefined,
+      initialBalance: redeemed.allocatedBalance,
+      equity: redeemed.equity,
+      margin: redeemed.margin,
+      freeMargin: redeemed.freeMargin,
+      marginLevel: redeemed.marginLevel,
+      withdrawableAmount: redeemed.withdrawableAmount,
+      marginReserved: redeemed.marginReserved,
     },
   };
 }
@@ -957,11 +1014,19 @@ ssoRouter.get('/handoff', async (req: Request, res: Response) => {
   }
 
   try {
-    const { token } = await provisionSsoUserAndSession({
+    const { token, cfdAccount } = await provisionSsoUserAndSession({
       identity: redeemed.identity,
       ipAddress: req.ip ?? null,
       userAgent: req.headers['user-agent'] ?? null,
     });
+    if (process.env.TRADEDERIV_WS_URL?.trim()) {
+      tradeDerivWsClient.ensureUserStream({
+        externalUserId: redeemed.identity.externalUserId,
+        accountRef: cfdAccount.metat5AccountRef ?? undefined,
+        cfdAccountId: cfdAccount.cfdAccountId ?? undefined,
+        accountNumber: cfdAccount.accountNumber,
+      });
+    }
     appendSetCookie(
       res,
       serializeCookie(OAUTH_SESSION_COOKIE, token, {

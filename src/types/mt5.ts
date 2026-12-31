@@ -80,6 +80,8 @@ export interface TradingAccountClient {
   platform?: TradingPlatform;
   metaapiCloudType?: 'cloud-g1' | 'cloud-g2' | null;
   executionEngine?: ExecutionEngine;
+  liveApproved?: boolean;
+  liveApprovedAt?: string | null;
   accountNumber: string;
   accountName: string;
   externalAccountRef?: string | null;
@@ -104,6 +106,22 @@ export interface TradingAccountClient {
   isActive: boolean;
   isSelected: boolean;
   lastSyncedAt: string;
+}
+
+export interface ExecutionDiagnostics {
+  accountId: string;
+  accountNumber: string;
+  adapterType: AdapterType;
+  connectionStatus: 'connected' | 'disconnected' | 'error' | 'connecting';
+  executionEngine: ExecutionEngine;
+  liveApproved: boolean;
+  metat5AccountRefBound: boolean;
+  cfdAccountIdBound: boolean;
+  tradeDerivUserIdBound: boolean;
+  walletSyncedAt: string | null;
+  lastSyncedAt: string | null;
+  blockReasons: string[];
+  summary: string | null;
 }
 
 export interface TransferEndpointClient {

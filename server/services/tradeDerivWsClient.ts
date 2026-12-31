@@ -16,6 +16,22 @@ const brokerEventBaseSchema = z.object({
 });
 
 const accountUpdatePayloadSchema = z.object({
+  metat5AccountRef: z.string().min(1).max(160).optional(),
+  metat5_account_ref: z.string().min(1).max(160).optional(),
+  accountRef: z.string().min(1).max(160).optional(),
+  account_ref: z.string().min(1).max(160).optional(),
+  cfdAccountId: z.string().min(1).max(160).optional(),
+  cfd_account_id: z.string().min(1).max(160).optional(),
+  accountNumber: z.string().min(1).max(64).optional(),
+  account_number: z.string().min(1).max(64).optional(),
+  serverName: z.string().min(1).max(160).optional(),
+  server_name: z.string().min(1).max(160).optional(),
+  serverRegion: z.string().min(1).max(120).optional(),
+  server_region: z.string().min(1).max(120).optional(),
+  marginMode: z.string().min(1).max(64).optional(),
+  margin_mode: z.string().min(1).max(64).optional(),
+  connectionStatus: z.enum(['connected', 'disconnected', 'error', 'connecting']).optional(),
+  connection_status: z.enum(['connected', 'disconnected', 'error', 'connecting']).optional(),
   allocatedBalance: z.number().finite().nonnegative().optional(),
   allocated_balance: z.number().finite().nonnegative().optional(),
   balance: z.number().finite().nonnegative().optional(),
@@ -25,6 +41,8 @@ const accountUpdatePayloadSchema = z.object({
   used_margin: z.number().finite().nonnegative().optional(),
   freeMargin: z.number().finite().optional(),
   free_margin: z.number().finite().optional(),
+  marginLevel: z.number().finite().optional(),
+  margin_level: z.number().finite().optional(),
   reservedMargin: z.number().finite().nonnegative().optional(),
   reserved_margin: z.number().finite().nonnegative().optional(),
   withdrawableAmount: z.number().finite().nonnegative().optional(),
@@ -789,23 +807,32 @@ class TradeDerivWsClient {
         const balance = a.allocatedBalance ?? a.allocated_balance ?? a.balance;
         const usedMargin = a.usedMargin ?? a.used_margin ?? a.margin;
         const freeMargin = a.freeMargin ?? a.free_margin;
+        const marginLevel = a.marginLevel ?? a.margin_level;
         const reservedMargin = a.reservedMargin ?? a.reserved_margin;
         const withdrawableAmount = a.withdrawableAmount ?? a.withdrawable_amount;
+        const incomingRef = a.metat5AccountRef ?? a.metat5_account_ref ?? a.accountRef ?? a.account_ref;
 
-        const patch: Record<string, unknown> = {
-          walletSyncedAt: new Date().toISOString(),
-        };
-        if (balance !== undefined) patch.balance = Number(balance.toFixed(2));
-        if (a.equity !== undefined) patch.equity = Number(a.equity.toFixed(2));
-        if (usedMargin !== undefined) patch.margin = Number(usedMargin.toFixed(2));
-        if (freeMargin !== undefined) patch.freeMargin = Number(freeMargin.toFixed(2));
-        if (reservedMargin !== undefined) patch.marginReserved = Number(reservedMargin.toFixed(2));
-        if (withdrawableAmount !== undefined) {
-          patch.withdrawableAmount = Number(withdrawableAmount.toFixed(2));
-        }
-        if (a.leverage !== undefined) patch.leverage = a.leverage;
-
-        await store.updateAccount(link.accountId, patch as any);
+        await store.syncTradeDerivAccountSnapshot({
+          accountId: link.accountId,
+          externalUserId: eventExternalUserId,
+          metat5AccountRef: incomingRef ?? undefined,
+          cfdAccountId: a.cfdAccountId ?? a.cfd_account_id ?? undefined,
+          accountNumber: a.accountNumber ?? a.account_number ?? undefined,
+          serverName: a.serverName ?? a.server_name ?? undefined,
+          serverRegion: a.serverRegion ?? a.server_region ?? undefined,
+          marginMode: a.marginMode ?? a.margin_mode ?? undefined,
+          currency: a.currency ?? undefined,
+          leverage: a.leverage ?? undefined,
+          balance: balance !== undefined ? Number(balance.toFixed(2)) : undefined,
+          equity: a.equity !== undefined ? Number(a.equity.toFixed(2)) : undefined,
+          margin: usedMargin !== undefined ? Number(usedMargin.toFixed(2)) : undefined,
+          freeMargin: freeMargin !== undefined ? Number(freeMargin.toFixed(2)) : undefined,
+          marginLevel: marginLevel !== undefined ? Number(marginLevel.toFixed(2)) : undefined,
+          marginReserved: reservedMargin !== undefined ? Number(reservedMargin.toFixed(2)) : undefined,
+          withdrawableAmount:
+            withdrawableAmount !== undefined ? Number(withdrawableAmount.toFixed(2)) : undefined,
+          connectionStatus: a.connectionStatus ?? a.connection_status ?? 'connected',
+        });
       }
       if (
         (msgType === 'allocation:completed' || msgType === 'withdrawal:completed') &&
@@ -828,9 +855,15 @@ class TradeDerivWsClient {
               marginMode: snap.marginMode,
               accountEnv: snap.accountEnv,
               currency: snap.currency,
+              leverage: snap.leverage,
               balance: snap.allocatedBalance,
+              equity: snap.equity,
+              margin: snap.usedMargin ?? snap.reservedMargin,
+              freeMargin: snap.freeMargin ?? snap.availableBalance,
+              marginLevel: snap.marginLevel,
               withdrawableAmount: snap.availableBalance ?? snap.freeMargin,
               marginReserved: snap.reservedMargin ?? snap.usedMargin,
+              connectionStatus: 'connected',
             });
           })
           .catch(() => {});

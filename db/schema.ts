@@ -196,6 +196,8 @@ export interface TradingAccountRecord {
   tradeDerivUserId?: string | null;
   walletSyncedAt?: string | null;
   fundingSource?: 'trade_deriv_cfd' | 'unfunded' | 'paper_demo' | 'external_broker' | string;
+  liveApproved?: boolean;
+  liveApprovedAt?: string | null;
   isActive: boolean;
   isSelected: boolean;
   lastSyncedAt: string;

@@ -138,6 +138,7 @@ export const CANONICAL_TRADE_DERIV_PATHS: CanonicalTradeDerivPaths = {
 
 export interface MappedTradeDerivAccount {
   accountRef?: string;
+  metat5AccountRef?: string;
   cfdAccountId?: string;
   accountNumber?: string;
   isVirtual?: boolean;
@@ -152,6 +153,8 @@ export interface MappedTradeDerivAccount {
   status?: string;
   group?: string;
   server?: string;
+  serverRegion?: string;
+  marginMode?: string;
 }
 
 export interface MappedTradeDerivStreamGrant {
@@ -199,7 +202,10 @@ function readOptionalFiniteNumber(value: unknown): number | undefined {
 export function normalizeTradeDerivAccount(raw: unknown): MappedTradeDerivAccount | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const a = raw as Record<string, unknown>;
+  const metat5AccountRef =
+    readOptionalString(a.metat5AccountRef) ?? readOptionalString(a.metat5_account_ref);
   const accountRef =
+    metat5AccountRef ??
     readOptionalString(a.accountRef) ??
     readOptionalString(a.account_ref) ??
     readOptionalString(a.accountNumber) ??
@@ -217,9 +223,22 @@ export function normalizeTradeDerivAccount(raw: unknown): MappedTradeDerivAccoun
   const marginRaw = readOptionalFiniteNumber(a.usedMargin ?? a.used_margin ?? a.margin);
   const fmRaw = readOptionalFiniteNumber(a.freeMargin ?? a.free_margin);
   const mlRaw = readOptionalFiniteNumber(a.marginLevel ?? a.margin_level);
+  const serverName =
+    readOptionalString(a.serverName) ??
+    readOptionalString(a.server_name) ??
+    readOptionalString(a.server);
+  const serverRegion =
+    readOptionalString(a.serverRegion) ??
+    readOptionalString(a.server_region) ??
+    readOptionalString(a.accessServer) ??
+    readOptionalString(a.access_server) ??
+    readOptionalString(a.region);
+  const marginMode =
+    readOptionalString(a.marginMode) ?? readOptionalString(a.margin_mode);
 
   return {
     ...(accountRef ? { accountRef } : {}),
+    ...(metat5AccountRef ? { metat5AccountRef } : {}),
     ...(cfdAccountId ? { cfdAccountId } : {}),
     ...(accountNumber ? { accountNumber } : {}),
     ...(typeof a.isVirtual === 'boolean' ? { isVirtual: a.isVirtual } : {}),
@@ -233,7 +252,9 @@ export function normalizeTradeDerivAccount(raw: unknown): MappedTradeDerivAccoun
     ...(mlRaw !== undefined ? { marginLevel: Number(mlRaw.toFixed(2)) } : {}),
     ...(readOptionalString(a.status) ? { status: readOptionalString(a.status)!.toLowerCase() } : {}),
     ...(readOptionalString(a.group) ? { group: readOptionalString(a.group) } : {}),
-    ...(readOptionalString(a.server) ? { server: readOptionalString(a.server) } : {}),
+    ...(serverName ? { server: serverName } : {}),
+    ...(serverRegion ? { serverRegion } : {}),
+    ...(marginMode ? { marginMode } : {}),
   };
 }
 
@@ -865,7 +886,21 @@ export interface RedeemedSsoCodeResult {
   currency?: string;
   leverage?: number;
   accountRef?: string;
+  metat5AccountRef?: string;
   cfdAccountId?: string;
+  accountNumber?: string;
+  serverName?: string;
+  serverRegion?: string;
+  marginMode?: string;
+  isVirtual?: boolean;
+  accountEnv?: 'real' | 'demo';
+  allocatedBalance?: number;
+  equity?: number;
+  margin?: number;
+  freeMargin?: number;
+  marginLevel?: number;
+  withdrawableAmount?: number;
+  marginReserved?: number;
   issuer: string | null;
   audience: string | null;
   expiresAt: string;
@@ -1439,8 +1474,114 @@ class TradeDerivS2SClient {
     const fullName =
       readOptionalString(userObj.fullName ?? userObj.full_name ?? userObj.name) ??
       (email.split('@')[0] || 'TRADE DERIV Trader');
-    const rawLeverage = readOptionalFiniteNumber(d.leverage ?? userObj.leverage);
-    const currencyRaw = readOptionalString(d.currency ?? userObj.currency);
+    const acctObj =
+      d.snapshot && typeof d.snapshot === 'object' && !Array.isArray(d.snapshot)
+        ? (d.snapshot as Record<string, unknown>)
+        : d.primaryAccount && typeof d.primaryAccount === 'object' && !Array.isArray(d.primaryAccount)
+          ? (d.primaryAccount as Record<string, unknown>)
+          : d.primary_account && typeof d.primary_account === 'object' && !Array.isArray(d.primary_account)
+            ? (d.primary_account as Record<string, unknown>)
+            : d.account && typeof d.account === 'object' && !Array.isArray(d.account)
+              ? (d.account as Record<string, unknown>)
+              : {};
+
+    const rawLeverage = readOptionalFiniteNumber(acctObj.leverage ?? d.leverage ?? userObj.leverage);
+    const currencyRaw = readOptionalString(acctObj.currency ?? d.currency ?? userObj.currency);
+    const rawRefCandidate = readOptionalString(
+      acctObj.metat5AccountRef ??
+        acctObj.metat5_account_ref ??
+        d.metat5AccountRef ??
+        d.metat5_account_ref ??
+        acctObj.accountRef ??
+        acctObj.account_ref ??
+        d.accountRef ??
+        d.account_ref
+    );
+    const refCheck = rawRefCandidate
+      ? validateMetat5AccountRef(rawRefCandidate, { externalUserId })
+      : null;
+    const validMetat5Ref = refCheck && refCheck.ok ? refCheck.value : undefined;
+    const cfdAccountId = readOptionalString(
+      acctObj.cfdAccountId ?? acctObj.cfd_account_id ?? d.cfdAccountId ?? d.cfd_account_id
+    );
+    const accountNumber = readOptionalString(
+      acctObj.accountNumber ?? acctObj.account_number ?? acctObj.login ?? d.accountNumber ?? d.account_number
+    );
+    const serverName = readOptionalString(
+      acctObj.serverName ?? acctObj.server_name ?? acctObj.server ?? d.serverName ?? d.server_name ?? d.server
+    );
+    const serverRegion = readOptionalString(
+      acctObj.serverRegion ??
+        acctObj.server_region ??
+        acctObj.accessServer ??
+        acctObj.access_server ??
+        acctObj.region ??
+        d.serverRegion ??
+        d.server_region ??
+        d.region
+    );
+    const marginMode = readOptionalString(
+      acctObj.marginMode ?? acctObj.margin_mode ?? d.marginMode ?? d.margin_mode
+    );
+    const rawIsVirtual =
+      typeof acctObj.isVirtual === 'boolean'
+        ? acctObj.isVirtual
+        : typeof acctObj.is_virtual === 'boolean'
+          ? acctObj.is_virtual
+          : typeof d.isVirtual === 'boolean'
+            ? d.isVirtual
+            : typeof d.is_virtual === 'boolean'
+              ? d.is_virtual
+              : undefined;
+    const rawEnvStr = String(
+      acctObj.accountEnv ?? acctObj.account_env ?? acctObj.accountType ?? acctObj.account_type ?? d.accountEnv ?? d.account_env ?? ''
+    )
+      .trim()
+      .toLowerCase();
+    const accountEnv: 'real' | 'demo' | undefined =
+      rawIsVirtual === true || rawEnvStr === 'demo'
+        ? 'demo'
+        : rawIsVirtual === false || rawEnvStr === 'real'
+          ? 'real'
+          : undefined;
+    const round2 = (val: unknown): number | undefined => {
+      const n = readOptionalFiniteNumber(val);
+      return n !== undefined ? Number(n.toFixed(2)) : undefined;
+    };
+    const allocatedBalance = round2(
+      acctObj.allocatedBalance ??
+        acctObj.allocated_balance ??
+        acctObj.cfdBalance ??
+        acctObj.cfd_balance ??
+        acctObj.balance ??
+        d.allocatedBalance ??
+        d.allocated_balance ??
+        d.balance
+    );
+    const equity = round2(acctObj.equity ?? d.equity);
+    const margin = round2(
+      acctObj.usedMargin ?? acctObj.used_margin ?? acctObj.margin ?? d.usedMargin ?? d.used_margin ?? d.margin
+    );
+    const marginReserved = round2(
+      acctObj.reservedMargin ?? acctObj.reserved_margin ?? d.reservedMargin ?? d.reserved_margin ?? margin
+    );
+    const freeMargin = round2(
+      acctObj.freeMargin ?? acctObj.free_margin ?? d.freeMargin ?? d.free_margin
+    );
+    const withdrawableAmount = round2(
+      acctObj.withdrawableAmount ??
+        acctObj.withdrawable_amount ??
+        acctObj.availableBalance ??
+        acctObj.available_balance ??
+        d.withdrawableAmount ??
+        d.withdrawable_amount ??
+        d.availableBalance ??
+        d.available_balance ??
+        freeMargin
+    );
+    const marginLevel = round2(
+      acctObj.marginLevel ?? acctObj.margin_level ?? d.marginLevel ?? d.margin_level
+    );
 
     return {
       ok: true,
@@ -1449,8 +1590,22 @@ class TradeDerivS2SClient {
       fullName,
       currency: currencyRaw ? currencyRaw.toUpperCase().slice(0, 8) : undefined,
       leverage: rawLeverage !== undefined && rawLeverage > 0 ? Math.min(2000, Math.floor(rawLeverage)) : undefined,
-      accountRef: readOptionalString(d.accountRef ?? d.account_ref),
-      cfdAccountId: readOptionalString(d.cfdAccountId ?? d.cfd_account_id),
+      accountRef: validMetat5Ref,
+      metat5AccountRef: validMetat5Ref,
+      cfdAccountId,
+      accountNumber,
+      serverName,
+      serverRegion,
+      marginMode,
+      isVirtual: rawIsVirtual ?? (accountEnv === 'demo' ? true : accountEnv === 'real' ? false : undefined),
+      accountEnv,
+      allocatedBalance: allocatedBalance !== undefined && allocatedBalance >= 0 ? allocatedBalance : undefined,
+      equity,
+      margin: margin !== undefined && margin >= 0 ? margin : undefined,
+      freeMargin,
+      marginLevel,
+      withdrawableAmount: withdrawableAmount !== undefined && withdrawableAmount >= 0 ? withdrawableAmount : undefined,
+      marginReserved: marginReserved !== undefined && marginReserved >= 0 ? marginReserved : undefined,
       issuer: claimIssuer,
       audience: audList.length > 0 ? audList.join(',') : null,
       expiresAt: expiresAtIso,

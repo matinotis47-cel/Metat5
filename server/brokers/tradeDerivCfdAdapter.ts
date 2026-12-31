@@ -195,16 +195,40 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
 
     // Authoritative broker execution: NEVER silently fall back to local execution on error or missing config.
     if (!isLocalInternal) {
+      const buildDiag = (blockReason: string) => ({
+        accountId: account.id,
+        accountNumber: account.accountNumber,
+        adapterType: account.adapterType,
+        connectionStatus: account.connectionStatus,
+        executionEngine: account.executionEngine ?? 'NONE',
+        liveApproved: Boolean(account.liveApproved),
+        metat5AccountRefBound: Boolean(account.metat5AccountRef),
+        cfdAccountIdBound: Boolean(account.cfdAccountId),
+        tradeDerivUserIdBound: Boolean(account.tradeDerivUserId),
+        walletSyncedAt: account.walletSyncedAt ?? null,
+        lastSyncedAt: account.lastSyncedAt ?? null,
+        blockReasons: [
+          blockReason,
+          ...((account.executionEngine ?? 'NONE') === 'NONE' ? ['execution_engine_none'] : []),
+          ...(!account.liveApproved ? ['live_not_approved'] : []),
+          ...(account.connectionStatus !== 'connected' ? [`connection_${account.connectionStatus}`] : []),
+          ...(!account.metat5AccountRef ? ['missing_metat5_account_ref'] : []),
+          ...(!account.cfdAccountId ? ['missing_cfd_account_id'] : []),
+        ],
+      });
+
       if (!tradeDerivClient.isConfigured()) {
         throw new BrokerExecutionError(
           'TRADE DERIV broker integration is not configured (TRADEDERIV_BASE_URL and METAT5_HMAC_SECRET are required). Order execution is disabled.',
-          503
+          503,
+          { code: 'broker_not_configured', diagnostics: buildDiag('broker_not_configured') }
         );
       }
       if (!account.tradeDerivUserId) {
         throw new BrokerExecutionError(
           'This CFD account is not linked to a verified TRADE DERIV customer identity. Sign in via TRADE DERIV SSO to trade.',
-          403
+          403,
+          { code: 'missing_trade_deriv_user_id', diagnostics: buildDiag('missing_trade_deriv_user_id') }
         );
       }
 
@@ -235,7 +259,8 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
       if (!brokerRes.ok) {
         throw new BrokerExecutionError(
           `TRADE DERIV rejected order: ${brokerRes.error}`,
-          brokerRes.status || 502
+          brokerRes.status || 502,
+          { code: 'broker_order_rejected', diagnostics: buildDiag('broker_order_rejected') }
         );
       }
 
@@ -826,6 +851,15 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
 
   async recalculateAccount(account: TradingAccountRecord): Promise<TradingAccountRecord> {
     const positions = await store.listPositionsByAccount(account.id);
+    if (
+      positions.length === 0 &&
+      account.walletSyncedAt &&
+      process.env.TRADE_DERIV_EXECUTION_MODE?.trim().toLowerCase() !== 'local_internal' &&
+      tradeDerivClient.isConfigured()
+    ) {
+      // Preserve authoritative broker-reported equity, margin, freeMargin, and marginLevel when no local positions exist
+      return account;
+    }
     let floatingProfit = 0;
     let totalMargin = 0;
     for (const pos of positions) {

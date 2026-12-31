@@ -411,6 +411,15 @@ export async function processLiveTickForSymbol(
 
 export async function recalculateAccountSnapshot(account: TradingAccountRecord): Promise<TradingAccountRecord> {
   const positions = await store.listPositionsByAccount(account.id);
+  if (
+    account.adapterType === 'trade_deriv_cfd' &&
+    positions.length === 0 &&
+    account.walletSyncedAt &&
+    process.env.TRADE_DERIV_EXECUTION_MODE?.trim().toLowerCase() !== 'local_internal' &&
+    Boolean(process.env.TRADEDERIV_BASE_URL?.trim() || process.env.TRADE_DERIV_API_BASE_URL?.trim())
+  ) {
+    return account;
+  }
   let floating = 0;
   let margin = 0;
   for (const pos of positions) {

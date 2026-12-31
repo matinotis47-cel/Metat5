@@ -308,8 +308,12 @@ export const AccountManagementScreen: React.FC = () => {
                   Connecting...
                 </span>
               )}
-              {(activeAccount.connectionStatus === 'disconnected' ||
-                activeAccount.connectionStatus === 'error') && (
+              {activeAccount.connectionStatus === 'error' && (
+                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-red-500/20 text-red-400">
+                  Sync Error
+                </span>
+              )}
+              {activeAccount.connectionStatus === 'disconnected' && (
                 <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-red-500/20 text-red-400">
                   Disconnected
                 </span>

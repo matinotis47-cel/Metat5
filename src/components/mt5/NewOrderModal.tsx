@@ -36,6 +36,33 @@ export const NewOrderModal: React.FC = () => {
   const [comment, setComment] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorDiagnostics, setErrorDiagnostics] = useState<{
+    executionEngine?: string;
+    liveApproved?: boolean;
+    connectionStatus?: string;
+    blockReasons?: string[];
+  } | null>(null);
+
+  const accountDiagnostics = useMemo(() => {
+    if (!activeAccount || activeAccount.adapterType !== 'trade_deriv_cfd') return null;
+    const notes: string[] = [];
+    if (activeAccount.connectionStatus !== 'connected') {
+      notes.push(`Account status is '${activeAccount.connectionStatus}'.`);
+    }
+    if (!activeAccount.metat5AccountRef) {
+      notes.push('Missing metat5_account_ref binding.');
+    }
+    if (!activeAccount.cfdAccountId) {
+      notes.push('Missing cfd_account_id binding.');
+    }
+    if ((activeAccount.executionEngine ?? 'NONE') === 'NONE') {
+      notes.push("execution_engine is 'NONE' (no automated engine assigned).");
+    }
+    if (activeAccount.liveApproved === false) {
+      notes.push('live_approved is false.');
+    }
+    return notes.length > 0 ? notes : null;
+  }, [activeAccount]);
 
   const spec = specs[symbol];
   const quote = quotes[symbol];
@@ -71,6 +98,7 @@ export const NewOrderModal: React.FC = () => {
       return;
     }
     setError(null);
+    setErrorDiagnostics(null);
     setSubmitting(true);
     try {
       const requestedPrice =
@@ -104,6 +132,7 @@ export const NewOrderModal: React.FC = () => {
       const data = await res.json();
       if (!res.ok) {
         setError(data.error || 'Order rejected.');
+        setErrorDiagnostics(data.diagnostics ?? null);
         return;
       }
       await Promise.all([refreshTradingState(), refreshAccounts()]);
@@ -338,9 +367,26 @@ export const NewOrderModal: React.FC = () => {
           </div>
         </div>
 
+        {accountDiagnostics && (
+          <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-300 space-y-1">
+            <div className="font-semibold">Account Execution Status</div>
+            <div>{accountDiagnostics.join(' ')}</div>
+          </div>
+        )}
+
         {error && (
-          <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
-            {error}
+          <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300 space-y-1">
+            <div>{error}</div>
+            {errorDiagnostics && (
+              <div className="text-[11px] opacity-90 font-mono-num">
+                engine={errorDiagnostics.executionEngine ?? 'NONE'} · live_approved=
+                {String(Boolean(errorDiagnostics.liveApproved))} · status=
+                {errorDiagnostics.connectionStatus ?? 'unknown'}
+                {errorDiagnostics.blockReasons && errorDiagnostics.blockReasons.length > 0
+                  ? ` · reasons=${errorDiagnostics.blockReasons.join(', ')}`
+                  : ''}
+              </div>
+            )}
           </div>
         )}
       </div>

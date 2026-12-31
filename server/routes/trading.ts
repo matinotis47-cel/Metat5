@@ -11,14 +11,91 @@ import { wsHub } from '../ws/socketServer.ts';
 
 const lastOverviewSyncByAccount = new Map<string, number>();
 
-function sendBrokerError(res: any, err: any, fallbackMessage: string) {
+function buildExecutionDiagnostics(account: {
+  id: string;
+  accountNumber: string;
+  adapterType: string;
+  connectionStatus: string;
+  executionEngine?: string;
+  liveApproved?: boolean;
+  metat5AccountRef?: string | null;
+  cfdAccountId?: string | null;
+  tradeDerivUserId?: string | null;
+  walletSyncedAt?: string | null;
+  lastSyncedAt?: string | null;
+  balance?: number;
+}) {
+  const executionEngine = account.executionEngine ?? 'NONE';
+  const liveApproved = Boolean(account.liveApproved);
+  const blockReasons: string[] = [];
+  const notes: string[] = [];
+  if (account.connectionStatus !== 'connected') {
+    blockReasons.push(`connection_${account.connectionStatus}`);
+    notes.push(`Account status is '${account.connectionStatus}'.`);
+  }
+  if (account.adapterType === 'trade_deriv_cfd') {
+    if (!account.tradeDerivUserId) {
+      blockReasons.push('missing_trade_deriv_user_id');
+      notes.push('Missing TradeDeriv identity binding.');
+    }
+    if (!account.metat5AccountRef) {
+      blockReasons.push('missing_metat5_account_ref');
+      notes.push('Missing metat5_account_ref binding.');
+    }
+    if (!account.cfdAccountId) {
+      blockReasons.push('missing_cfd_account_id');
+      notes.push('Missing cfd_account_id binding.');
+    }
+  }
+  if (executionEngine === 'NONE') {
+    blockReasons.push('execution_engine_none');
+    notes.push("execution_engine is 'NONE' (no automated execution engine assigned).");
+  }
+  if (!liveApproved) {
+    blockReasons.push('live_not_approved');
+    notes.push('live_approved is false (live automated execution not approved).');
+  }
+  if (typeof account.balance === 'number' && account.balance <= 0) {
+    blockReasons.push('unfunded_zero_balance');
+    notes.push('Account balance is 0.00.');
+  }
+  return {
+    accountId: account.id,
+    accountNumber: account.accountNumber,
+    adapterType: account.adapterType,
+    connectionStatus: account.connectionStatus,
+    executionEngine,
+    liveApproved,
+    metat5AccountRefBound: Boolean(account.metat5AccountRef),
+    cfdAccountIdBound: Boolean(account.cfdAccountId),
+    tradeDerivUserIdBound: Boolean(account.tradeDerivUserId),
+    walletSyncedAt: account.walletSyncedAt ?? null,
+    lastSyncedAt: account.lastSyncedAt ?? null,
+    blockReasons,
+    summary: notes.length > 0 ? notes.join(' ') : null,
+  };
+}
+
+function sendBrokerError(
+  res: any,
+  err: any,
+  fallbackMessage: string,
+  fallbackDiagnostics?: Record<string, unknown>
+) {
   const status =
     err instanceof BrokerExecutionError
       ? err.statusCode
       : typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600
         ? err.statusCode
         : 400;
-  res.status(status).json({ error: err?.message || fallbackMessage });
+  const code = err instanceof BrokerExecutionError ? err.code : undefined;
+  const diagnostics =
+    (err instanceof BrokerExecutionError ? err.diagnostics : undefined) ?? fallbackDiagnostics;
+  res.status(status).json({
+    error: err?.message || fallbackMessage,
+    ...(code ? { code } : {}),
+    ...(diagnostics ? { diagnostics } : {}),
+  });
 }
 
 export const tradingRouter = Router();
@@ -105,22 +182,19 @@ tradingRouter.get('/overview', requireAuth, async (req: AuthenticatedRequest, re
           marginMode: snap.marginMode,
           accountEnv: snap.accountEnv,
           currency: snap.currency,
+          leverage: snap.leverage,
           balance: snap.allocatedBalance,
+          equity: snap.equity,
+          margin: snap.usedMargin ?? snap.reservedMargin,
+          freeMargin: snap.freeMargin ?? snap.availableBalance,
+          marginLevel: snap.marginLevel,
           withdrawableAmount: snap.availableBalance ?? snap.freeMargin,
           marginReserved: snap.reservedMargin ?? snap.usedMargin,
+          connectionStatus: 'connected',
         });
-        const patch: Record<string, unknown> = {};
-        if (Number.isFinite(snap.leverage)) patch.leverage = snap.leverage;
-        if (Number.isFinite(snap.equity)) patch.equity = snap.equity;
-        if (Number.isFinite(snap.usedMargin ?? snap.reservedMargin)) {
-          patch.margin = snap.usedMargin ?? snap.reservedMargin;
-          patch.marginReserved = snap.reservedMargin ?? snap.usedMargin;
-        }
-        if (Number.isFinite(snap.freeMargin ?? snap.availableBalance)) {
-          patch.freeMargin = snap.freeMargin ?? snap.availableBalance;
-        }
-        const nextAcc = syncedPair.account ?? active;
-        active = Object.keys(patch).length > 0 ? (await store.updateAccount(nextAcc.id, patch)) ?? nextAcc : nextAcc;
+        active = syncedPair.account ?? active;
+      } else if (active.connectionStatus === 'connecting' && !active.walletSyncedAt) {
+        active = (await store.updateAccount(active.id, { connectionStatus: 'error' })) ?? active;
       }
     }
   }
@@ -136,6 +210,7 @@ tradingRouter.get('/overview', requireAuth, async (req: AuthenticatedRequest, re
 
   res.json({
     account: store.sanitizeAccountForUser(active, adminSettings.accountClassificationVisibility),
+    executionDiagnostics: buildExecutionDiagnostics(active),
     positions,
     orders,
     history,
@@ -149,17 +224,23 @@ tradingRouter.post(
   requireAuth,
   validateBody(placeOrderSchema),
   async (req: AuthenticatedRequest, res) => {
+    let activeOrderAccount: Awaited<ReturnType<typeof store.getAccountById>>;
     try {
       await marketData.ensureFreshQuotes();
       const body = req.body as z.infer<typeof placeOrderSchema>;
       const canonicalSymbol = marketData.resolveSymbol(body.symbol) ?? body.symbol.toUpperCase();
       const account = await store.getAccountById(body.accountId);
+      activeOrderAccount = account;
       if (!account || account.userId !== req.auth!.sub) {
         res.status(404).json({ error: 'Trading account not found' });
         return;
       }
       if (!account.isActive || account.connectionStatus === 'disconnected') {
-        res.status(400).json({ error: 'Trading account is disconnected or suspended.' });
+        res.status(400).json({
+          error: 'Trading account is disconnected or suspended.',
+          code: 'account_disconnected',
+          diagnostics: buildExecutionDiagnostics(account),
+        });
         return;
       }
 
@@ -205,7 +286,12 @@ tradingRouter.post(
         ),
       });
     } catch (err: any) {
-      sendBrokerError(res, err, 'Order execution rejected.');
+      sendBrokerError(
+        res,
+        err,
+        'Order execution rejected.',
+        activeOrderAccount ? buildExecutionDiagnostics(activeOrderAccount) : undefined
+      );
     }
   }
 );
@@ -559,9 +645,15 @@ tradingRouter.get('/transfers/context', requireAuth, async (req: AuthenticatedRe
             marginMode: resolved.snapshot.marginMode ?? null,
             accountEnv: resolved.snapshot.accountEnv ?? accountEnv,
             currency: resolved.snapshot.currency,
+            leverage: resolved.snapshot.leverage,
             balance: resolved.snapshot.allocatedBalance,
+            equity: resolved.snapshot.equity,
+            margin: resolved.snapshot.usedMargin ?? resolved.snapshot.reservedMargin,
+            freeMargin: resolved.snapshot.freeMargin ?? resolved.snapshot.availableBalance,
+            marginLevel: resolved.snapshot.marginLevel,
             withdrawableAmount: resolved.snapshot.availableBalance ?? resolved.snapshot.freeMargin,
             marginReserved: resolved.snapshot.reservedMargin ?? resolved.snapshot.usedMargin,
+            connectionStatus: 'connected',
           });
           if (synced.account) currentAccount = synced.account;
         }
@@ -940,11 +1032,18 @@ tradingRouter.post(
           marginMode: refreshedRemote.snapshot.marginMode ?? null,
           accountEnv: refreshedRemote.snapshot.accountEnv ?? cfdEnv,
           currency: refreshedRemote.snapshot.currency,
+          leverage: refreshedRemote.snapshot.leverage,
           balance: refreshedRemote.snapshot.allocatedBalance,
+          equity: refreshedRemote.snapshot.equity,
+          margin: refreshedRemote.snapshot.usedMargin ?? refreshedRemote.snapshot.reservedMargin,
+          freeMargin:
+            refreshedRemote.snapshot.freeMargin ?? refreshedRemote.snapshot.availableBalance,
+          marginLevel: refreshedRemote.snapshot.marginLevel,
           withdrawableAmount:
             refreshedRemote.snapshot.availableBalance ?? refreshedRemote.snapshot.freeMargin,
           marginReserved:
             refreshedRemote.snapshot.reservedMargin ?? refreshedRemote.snapshot.usedMargin,
+          connectionStatus: 'connected',
         });
         if (synced.account) finalAccount = synced.account;
       }

@@ -13,11 +13,19 @@ import { marketData } from '../services/marketData.ts';
 
 export class BrokerExecutionError extends Error {
   public readonly statusCode: number;
+  public readonly code?: string;
+  public readonly diagnostics?: Record<string, unknown>;
 
-  constructor(message: string, statusCode = 400) {
+  constructor(
+    message: string,
+    statusCode = 400,
+    options?: { code?: string; diagnostics?: Record<string, unknown> }
+  ) {
     super(message);
     this.name = 'BrokerExecutionError';
     this.statusCode = statusCode >= 400 && statusCode < 600 ? statusCode : 502;
+    this.code = options?.code;
+    this.diagnostics = options?.diagnostics;
   }
 }
 
