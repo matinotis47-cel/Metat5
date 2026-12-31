@@ -762,10 +762,13 @@ class TradeDerivWsClient {
 
     this.receivedEventsCount += 1;
     this.lastEventAt = new Date().toISOString();
-    if (typeof base.data.seq === 'number') {
+    if (typeof base.data.seq === 'number' && base.data.seq > 0) {
       if (base.data.seq > this.lastEventSeq) this.lastEventSeq = base.data.seq;
       if (streamState && base.data.seq > streamState.lastEventSeq) {
         streamState.lastEventSeq = base.data.seq;
+      }
+      if (base.data.seq > Number(link.lastBrokerEventSeq ?? 0)) {
+        await store.recordBrokerEventCursor(eventExternalUserId, base.data.seq).catch(() => {});
       }
     }
 
@@ -844,6 +847,107 @@ class TradeDerivWsClient {
     });
 
     return { accepted: true };
+  }
+
+  /**
+   * Pulls incremental events from TradeDeriv REST events endpoint and processes them
+   * strictly in ascending sequence order, skipping duplicates and stale events.
+   */
+  public async syncEventsFromRest(params: {
+    externalUserId: string;
+    accountRef?: string;
+    afterSeq?: number;
+    limit?: number;
+  }): Promise<{
+    ok: boolean;
+    processed: number;
+    ignored: number;
+    lastSeq: number;
+    error?: string;
+  }> {
+    const link = await store.getTradeDerivCfdLinkByExternalUserId(params.externalUserId);
+    if (!link) {
+      return { ok: false, processed: 0, ignored: 0, lastSeq: 0, error: 'unlinked_external_user' };
+    }
+    const candidateRef = params.accountRef ?? link.metat5AccountRef ?? '';
+    const refCheck = validateMetat5AccountRef(candidateRef, {
+      externalUserId: params.externalUserId,
+    });
+    if (!refCheck.ok) {
+      return {
+        ok: false,
+        processed: 0,
+        ignored: 0,
+        lastSeq: Number(link.lastBrokerEventSeq ?? 0),
+        error: refCheck.reason,
+      };
+    }
+
+    const startSeq =
+      typeof params.afterSeq === 'number' && Number.isFinite(params.afterSeq)
+        ? Math.max(0, Math.floor(params.afterSeq))
+        : Number(link.lastBrokerEventSeq ?? 0);
+
+    const res = await tradeDerivClient.fetchEventsSince(refCheck.value, startSeq, params.limit ?? 100);
+    if (!res.ok) {
+      return { ok: false, processed: 0, ignored: 0, lastSeq: startSeq, error: res.error };
+    }
+
+    const rawEvents = Array.isArray((res.data as any)?.events)
+      ? ((res.data as any).events as Array<Record<string, unknown>>)
+      : Array.isArray((res.data as any)?.data)
+        ? ((res.data as any).data as Array<Record<string, unknown>>)
+        : [];
+
+    const ordered = [...rawEvents].sort((a, b) => {
+      const sa = Number(a?.seq ?? 0);
+      const sb = Number(b?.seq ?? 0);
+      return (Number.isFinite(sa) ? sa : 0) - (Number.isFinite(sb) ? sb : 0);
+    });
+
+    const persistedCursor = Number(link.lastBrokerEventSeq ?? 0);
+    const streamState =
+      this.streams.get(params.externalUserId) ??
+      ({ lastEventSeq: Math.max(startSeq, persistedCursor) } as UserStreamState);
+    const effectiveFloor = Math.max(startSeq, persistedCursor);
+    if (effectiveFloor > streamState.lastEventSeq) {
+      streamState.lastEventSeq = effectiveFloor;
+    }
+
+    let processed = 0;
+    let ignored = 0;
+    let highestSeq = startSeq;
+
+    for (const evt of ordered) {
+      if (!evt || typeof evt !== 'object') {
+        ignored += 1;
+        continue;
+      }
+      const outcome = await this.handleRawMessage(
+        JSON.stringify(evt),
+        params.externalUserId,
+        streamState
+      );
+      if (
+        !outcome.accepted ||
+        outcome.reason === 'duplicate_ignored' ||
+        outcome.reason === 'stale_seq_ignored'
+      ) {
+        ignored += 1;
+        continue;
+      }
+      processed += 1;
+      const seqNum = Number(evt.seq ?? 0);
+      if (Number.isFinite(seqNum) && seqNum > highestSeq) {
+        highestSeq = seqNum;
+      }
+    }
+
+    if (highestSeq > startSeq) {
+      await store.recordBrokerEventCursor(params.externalUserId, highestSeq).catch(() => {});
+    }
+
+    return { ok: true, processed, ignored, lastSeq: highestSeq };
   }
 }
 

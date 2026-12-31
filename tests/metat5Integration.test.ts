@@ -7,7 +7,11 @@ import { after, before, describe, it } from 'node:test';
 import express from 'express';
 import { store } from '../server/services/store.ts';
 import { generateId, hashPassword, signToken } from '../server/services/crypto.ts';
-import { tradeDerivClient, validateMetat5AccountRef } from '../server/services/tradeDerivClient.ts';
+import {
+  getTradeDerivS2SConfig,
+  tradeDerivClient,
+  validateMetat5AccountRef,
+} from '../server/services/tradeDerivClient.ts';
 import { tradingRouter } from '../server/routes/trading.ts';
 import { tradeDerivRouter } from '../server/routes/tradeDeriv.ts';
 import { tradeDerivWsClient } from '../server/services/tradeDerivWsClient.ts';
@@ -1106,5 +1110,157 @@ describe('METAT5 <-> TRADE DERIV (DERIV SVG LLC) Integration Suite', () => {
     );
     assert.equal(dupEvt.reason, 'duplicate_ignored');
     assert.equal((await store.getAccountById(account.id))?.balance, 140);
+  });
+
+  it('resolves canonical env vars, ignores unsupported TRADE_EVENTS_PATH, honors TRADE_DERIV_EVENTS_PATH overrides, and syncs REST events strictly in ascending monotonic sequence', async () => {
+    const prevAuthPrimary = process.env.TRADEDERIV_AUTH_LOGIN_PATH;
+    const prevAuthLegacy = process.env.TRADE_DERIV_AUTH_LOGIN_PATH;
+    const prevEventsPath = process.env.TRADE_DERIV_EVENTS_PATH;
+    const prevUnsupportedEventsPath = process.env.TRADE_EVENTS_PATH;
+    const prevFetch = globalThis.fetch;
+
+    const capturedUrls: string[] = [];
+
+    try {
+      // 1. Unsupported TRADE_EVENTS_PATH must be ignored
+      delete process.env.TRADE_DERIV_EVENTS_PATH;
+      process.env.TRADE_EVENTS_PATH = '/api/should-never-be-used';
+      assert.equal(
+        getTradeDerivS2SConfig().eventsPath,
+        '/api/integrations/metat5/accounts/{accountRef}/events'
+      );
+
+      // 2. Legacy TRADE_DERIV_AUTH_LOGIN_PATH fallback aligns with configValidation, and canonical wins
+      delete process.env.TRADEDERIV_AUTH_LOGIN_PATH;
+      process.env.TRADE_DERIV_AUTH_LOGIN_PATH = '/api/integrations/metat5/auth/legacy-login';
+      assert.equal(
+        getTradeDerivS2SConfig().authLoginPath,
+        '/api/integrations/metat5/auth/legacy-login'
+      );
+      process.env.TRADEDERIV_AUTH_LOGIN_PATH = '/api/integrations/metat5/auth/verify-credentials';
+      assert.equal(
+        getTradeDerivS2SConfig().authLoginPath,
+        '/api/integrations/metat5/auth/verify-credentials'
+      );
+
+      // 3. fetchEventsSince must fail closed (422) on invalid accountRef
+      const badTdRef = await tradeDerivClient.fetchEventsSince('TD1234567', 0, 10);
+      assert.equal(badTdRef.ok, false);
+      assert.equal(badTdRef.status, 422);
+      const badEmptyRef = await tradeDerivClient.fetchEventsSince('', 0, 10);
+      assert.equal(badEmptyRef.ok, false);
+      assert.equal(badEmptyRef.status, 422);
+      const badTravRef = await tradeDerivClient.fetchEventsSince('../bad/ref', 0, 10);
+      assert.equal(badTravRef.ok, false);
+      assert.equal(badTravRef.status, 422);
+
+      // 4. Intercept event sync calls to verify template mode & query mode + ordered/dedup sync
+      const { user } = await createAuthedTrader('event_sync_env');
+      const extId = user.externalUserId!;
+      const validRef = `mt5_ev_${generateId().slice(0, 8)}`;
+      const { account } = await store.ensureTradeDerivCfdAccountForUser({
+        userId: user.id,
+        externalUserId: extId,
+        displayName: user.fullName,
+        currency: 'USD',
+        metat5AccountRef: validRef,
+        initialBalance: 100,
+      });
+
+      const returnedEvents = [
+        {
+          type: 'balance:update',
+          seq: 15,
+          eventId: `ev_sync_15_${validRef}`,
+          externalUserId: extId,
+          metat5AccountRef: validRef,
+          currency: 'USD',
+          balance: 150,
+        },
+        {
+          type: 'balance:update',
+          seq: 11,
+          eventId: `ev_sync_11_${validRef}`,
+          externalUserId: extId,
+          metat5AccountRef: validRef,
+          currency: 'USD',
+          balance: 110,
+        },
+        {
+          type: 'balance:update',
+          seq: 15,
+          eventId: `ev_sync_15_${validRef}`,
+          externalUserId: extId,
+          metat5AccountRef: validRef,
+          currency: 'USD',
+          balance: 999,
+        },
+        {
+          type: 'balance:update',
+          seq: 13,
+          eventId: `ev_sync_13_${validRef}`,
+          externalUserId: extId,
+          metat5AccountRef: validRef,
+          currency: 'USD',
+          balance: 130,
+        },
+      ];
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (urlStr.startsWith(`${HTTPS_BROKER_ORIGIN}/`)) {
+          capturedUrls.push(urlStr);
+          return new Response(JSON.stringify({ ok: true, events: returnedEvents }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return prevFetch(input, init);
+      }) as typeof fetch;
+
+      // (a) Path template override mode
+      process.env.TRADE_DERIV_EVENTS_PATH = '/api/integrations/metat5/custom/{accountRef}/events';
+      await store.recordBrokerEventCursor(extId, 12);
+      const sync1 = await tradeDerivWsClient.syncEventsFromRest({
+        externalUserId: extId,
+        limit: 50,
+      });
+      assert.equal(sync1.ok, true);
+      assert.equal(sync1.processed, 2); // seq 13 and seq 15 (seq 11 stale, dup 15 ignored)
+      assert.equal(sync1.ignored, 2);
+      assert.equal(sync1.lastSeq, 15);
+      assert.match(
+        capturedUrls[0],
+        new RegExp(`/api/integrations/metat5/custom/${validRef}/events\\?sinceSeq=12&afterSeq=12&limit=50$`)
+      );
+      assert.equal((await store.getAccountById(account.id))?.balance, 150);
+      assert.equal((await store.getTradeDerivCfdLinkByExternalUserId(extId))?.lastBrokerEventSeq, 15);
+
+      // (b) Query param override mode (no {accountRef}) + stale afterSeq must NOT regress cursor or overwrite newer balance
+      process.env.TRADE_DERIV_EVENTS_PATH = '/api/integrations/metat5/feed/events';
+      const sync2 = await tradeDerivWsClient.syncEventsFromRest({
+        externalUserId: extId,
+        afterSeq: 5,
+        limit: 25,
+      });
+      assert.equal(sync2.ok, true);
+      assert.equal(sync2.processed, 0);
+      assert.match(
+        capturedUrls[1],
+        new RegExp(`/api/integrations/metat5/feed/events\\?accountRef=${validRef}&sinceSeq=5&afterSeq=5&limit=25$`)
+      );
+      assert.equal((await store.getAccountById(account.id))?.balance, 150);
+      assert.equal((await store.getTradeDerivCfdLinkByExternalUserId(extId))?.lastBrokerEventSeq, 15);
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevAuthPrimary === undefined) delete process.env.TRADEDERIV_AUTH_LOGIN_PATH;
+      else process.env.TRADEDERIV_AUTH_LOGIN_PATH = prevAuthPrimary;
+      if (prevAuthLegacy === undefined) delete process.env.TRADE_DERIV_AUTH_LOGIN_PATH;
+      else process.env.TRADE_DERIV_AUTH_LOGIN_PATH = prevAuthLegacy;
+      if (prevEventsPath === undefined) delete process.env.TRADE_DERIV_EVENTS_PATH;
+      else process.env.TRADE_DERIV_EVENTS_PATH = prevEventsPath;
+      if (prevUnsupportedEventsPath === undefined) delete process.env.TRADE_EVENTS_PATH;
+      else process.env.TRADE_EVENTS_PATH = prevUnsupportedEventsPath;
+    }
   });
 });

@@ -77,7 +77,7 @@ Startup validation (`GET /api/health` → `integrationConfig.secretSeparation`) 
 | `CRON_SECRET` | Optional | `REPLACE_WITH_INDEPENDENT_CRON_SECRET` | Protects `/api/cron/*`. |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | Optional | *(platform admin)* | Initial admin bootstrap. |
 | `TWELVEDATA_API_KEY` | Optional | *(blank unless used)* | Optional historical FX/Metals/Indices candles. |
-| `TRADE_DERIV_EVENTS_PATH` | Optional | *(blank until confirmed)* | Incremental sequence-based broker event recovery endpoint. |
+| `TRADE_DERIV_EVENTS_PATH` | Optional (default set) | `/api/integrations/metat5/accounts/{accountRef}/events` | Incremental sequence-based broker event recovery endpoint (`TRADE_EVENTS_PATH` is **not** supported). |
 
 ---
 
@@ -117,4 +117,4 @@ Startup validation (`GET /api/health` → `integrationConfig.secretSeparation`) 
    - `deriv.endpointHost === "api.derivws.com"` and `deriv.requiresAppId === false`
    - `tradeDerivWs.configured === true` (and `connected === true` once TRADE DERIV exposes `/ws/metat5`)
    - `databaseError === null`
-3. In the separate **TRADE DERIV** repository and Render deployment, confirm `verifyMetaT5Signature`'s canonical string field order/separator matches `${timestamp}\n${nonce}\n${METHOD}\n${pathname}\n${sha256Hex(rawBody)}` and ensure `POST /api/integrations/metat5/*` and `/ws/metat5` are deployed with matching secrets.
+3. In the separate **TRADE DERIV** repository and Render deployment, confirm `verifyMetaT5Signature`'s canonical string field order/separator matches `${METHOD}\n${EXACT_PATH_WITH_QUERY}\n${timestamp}\n${nonce}\n${sha256Hex(rawBody)}` (signature format `v1=<hex>`) and ensure `POST /api/integrations/metat5/*`, `GET /api/integrations/metat5/accounts/:accountRef/events`, and `/ws/metat5` are deployed with matching secrets. Remove duplicate legacy aliases (e.g., `TRADE_DERIV_S2S_KEY_ID`, `TRADE_DERIV_API_BASE_URL`, `TRADE_DERIV_AUTH_LOGIN_PATH`) from Render once canonical names are set.

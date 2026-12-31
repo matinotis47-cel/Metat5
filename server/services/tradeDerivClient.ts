@@ -575,7 +575,10 @@ export function getTradeDerivS2SConfig(): TradeDerivS2SConfig {
     CANONICAL_TRADE_DERIV_PATHS.accountOrderCancel
   );
 
-  const rawAuthLoginOverride = process.env.TRADEDERIV_AUTH_LOGIN_PATH?.trim() || '';
+  const rawAuthLoginOverride =
+    process.env.TRADEDERIV_AUTH_LOGIN_PATH?.trim() ||
+    process.env.TRADE_DERIV_AUTH_LOGIN_PATH?.trim() ||
+    '';
   const authLoginPath = rawAuthLoginOverride
     ? normalizeOptionalPath(rawAuthLoginOverride)
     : CANONICAL_TRADE_DERIV_PATHS.authVerifyCredentials;
@@ -1813,15 +1816,33 @@ class TradeDerivS2SClient {
     });
   }
 
-  /** GET /api/integrations/metat5/accounts/:accountRef/events */
+  /** GET /api/integrations/metat5/accounts/:accountRef/events (or TRADE_DERIV_EVENTS_PATH override) */
   public async fetchEventsSince(accountRef: string, afterSeq: number, limit = 100) {
+    const refCheck = validateMetat5AccountRef(accountRef);
+    if (!refCheck.ok) {
+      return {
+        ok: false as const,
+        configured: true,
+        status: 422,
+        error: `Invalid accountRef for event synchronization: ${refCheck.reason}.`,
+      };
+    }
+    const cfg = getTradeDerivS2SConfig();
+    const template = cfg.eventsPath || CANONICAL_TRADE_DERIV_PATHS.accountEvents;
+    const usesPathTemplate = template.includes('{accountRef}');
+    const path = usesPathTemplate
+      ? fillPath(template, { accountRef: refCheck.value })
+      : template;
+    const safeSeq = Math.max(0, Math.floor(Number.isFinite(afterSeq) ? afterSeq : 0));
+    const safeLimit = Math.min(200, Math.max(1, Math.floor(Number.isFinite(limit) ? limit : 100)));
     return this.request<Record<string, unknown>>({
       method: 'GET',
-      path: fillPath(CANONICAL_TRADE_DERIV_PATHS.accountEvents, { accountRef }),
+      path,
       query: {
-        sinceSeq: Math.max(0, Math.floor(afterSeq)),
-        afterSeq: Math.max(0, Math.floor(afterSeq)),
-        limit: Math.min(200, Math.max(1, Math.floor(limit))),
+        ...(!usesPathTemplate ? { accountRef: refCheck.value } : {}),
+        sinceSeq: safeSeq,
+        afterSeq: safeSeq,
+        limit: safeLimit,
       },
     });
   }

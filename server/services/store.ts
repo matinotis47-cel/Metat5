@@ -3340,6 +3340,8 @@ class UnifiedStore {
       withdrawableAmount: Number(r.withdrawable_amount ?? 0),
       lastReconciledAt: r.last_reconciled_at ? new Date(r.last_reconciled_at).toISOString() : null,
       reconciliationStatus: r.reconciliation_status ?? 'pending',
+      lastBrokerEventSeq: Number(r.last_broker_event_seq ?? 0),
+      lastBrokerEventAt: r.last_broker_event_at ? new Date(r.last_broker_event_at).toISOString() : null,
       metadata: r.metadata ?? {},
       createdAt: new Date(r.created_at).toISOString(),
       updatedAt: new Date(r.updated_at).toISOString(),
@@ -3444,6 +3446,41 @@ class UnifiedStore {
       return res.rows[0] ? this.mapPgTradeDerivLink(res.rows[0]) : undefined;
     }
     return this.state.tradeDerivCfdLinks.find((l) => l.accountId === accountId);
+  }
+
+  /**
+   * Monotonically advances the persisted broker event sequence cursor so stale
+   * or out-of-order events can never move the cursor backwards.
+   */
+  async recordBrokerEventCursor(externalUserId: string, seq: number): Promise<number> {
+    const cleanSeq = Math.max(0, Math.floor(Number.isFinite(seq) ? seq : 0));
+    const now = new Date().toISOString();
+    if (this.pool) {
+      const res = await this.pool.query(
+        `UPDATE trade_deriv_cfd_links
+         SET last_broker_event_seq = GREATEST(COALESCE(last_broker_event_seq, 0), $1),
+             last_broker_event_at = CASE
+               WHEN $1 > COALESCE(last_broker_event_seq, 0) THEN $2::timestamptz
+               ELSE last_broker_event_at
+             END,
+             updated_at = $2::timestamptz
+         WHERE external_user_id = $3
+         RETURNING last_broker_event_seq`,
+        [cleanSeq, now, externalUserId]
+      );
+      return Number(res.rows[0]?.last_broker_event_seq ?? cleanSeq);
+    }
+    const mem = this.state.tradeDerivCfdLinks.find((l) => l.externalUserId === externalUserId);
+    if (!mem) return cleanSeq;
+    const prev = Number(mem.lastBrokerEventSeq ?? 0);
+    if (cleanSeq > prev) {
+      mem.lastBrokerEventSeq = cleanSeq;
+      mem.lastBrokerEventAt = now;
+      mem.updatedAt = now;
+      this.persistFallback();
+      return cleanSeq;
+    }
+    return prev;
   }
 
   /**

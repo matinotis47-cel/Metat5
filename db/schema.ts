@@ -340,6 +340,8 @@ export interface TradeDerivCfdLinkRecord {
   withdrawableAmount: number;
   lastReconciledAt: string | null;
   reconciliationStatus: 'pending' | 'reconciled' | 'mismatch' | 'unconfigured' | string;
+  lastBrokerEventSeq?: number;
+  lastBrokerEventAt?: string | null;
   metadata: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
