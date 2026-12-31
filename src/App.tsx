@@ -34,7 +34,62 @@ import { NavigationDrawer } from './components/mt5/NavigationDrawer';
 import { NewOrderModal } from './components/mt5/NewOrderModal';
 import { AdminLoginModal } from './components/admin/AdminLoginModal';
 import { AdminDashboard } from './components/admin/AdminDashboard';
-import type { Mt5Tab } from './types/mt5';
+import { EULA_POLICY_VERSION, type Mt5Tab } from './types/mt5';
+
+function readLocalEulaVersion(userId: string | null | undefined): string | null {
+  if (!userId) return null;
+  try {
+    return (
+      window.localStorage.getItem(`mt5_terms_accepted_v1:${userId}`) ??
+      window.localStorage.getItem(`metat5:eula:${userId}`)
+    );
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeConsentCookieKey(userId: string): string {
+  return `mt5_terms_accepted_v1_${userId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)}`;
+}
+
+function readCookieEulaVersion(userId: string | null | undefined): string | null {
+  if (!userId || typeof document === 'undefined') return null;
+  try {
+    const key = sanitizeConsentCookieKey(userId);
+    const parts = document.cookie ? document.cookie.split(';') : [];
+    for (const raw of parts) {
+      const idx = raw.indexOf('=');
+      if (idx <= 0) continue;
+      const name = raw.slice(0, idx).trim();
+      if (name === key) {
+        return decodeURIComponent(raw.slice(idx + 1).trim());
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCookieEulaVersion(userId: string, version: string): void {
+  if (typeof document === 'undefined') return;
+  try {
+    const key = sanitizeConsentCookieKey(userId);
+    const secure = typeof window !== 'undefined' && window.location?.protocol === 'https:' ? '; Secure' : '';
+    document.cookie = `${key}=${encodeURIComponent(version)}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
+  } catch {
+    // Ignore restricted cookie environment errors
+  }
+}
+
+function writeLocalEulaVersion(userId: string, version: string): void {
+  try {
+    window.localStorage.setItem(`mt5_terms_accepted_v1:${userId}`, version);
+  } catch {
+    // Ignore storage quota or restricted iframe storage errors
+  }
+  writeCookieEulaVersion(userId, version);
+}
 
 const MT5_TABS: Array<{ id: Mt5Tab; label: string; icon: React.ComponentType<any> }> = [
   { id: 'quotes', label: 'Quotes', icon: ArrowUpDown },
@@ -58,15 +113,58 @@ const TerminalShell: React.FC = () => {
     brokerLoginOpen,
     newOrderSymbol,
     logout,
+    apiFetch,
+    updatePreferences,
     recordQuotesAdminTap,
     resetQuotesAdminTap,
+    legalModalOpen,
+    setLegalModalOpen,
   } = useTerminal();
 
   const [desktopRightTab, setDesktopRightTab] = useState<
     'trade' | 'history' | 'messages' | 'settings'
   >('trade');
   const [forceMobilePreview, setForceMobilePreview] = useState(false);
-  const [eulaAccepted, setEulaAccepted] = useState(false);
+  const [acceptedEulaKey, setAcceptedEulaKey] = useState<string | null>(null);
+
+  const userConsentKey = user ? `${user.id}:${EULA_POLICY_VERSION}` : null;
+  const serverEulaAccepted = user?.preferences?.eulaAcceptedVersion === EULA_POLICY_VERSION;
+  const localEulaAccepted = user ? readLocalEulaVersion(user.id) === EULA_POLICY_VERSION : false;
+  const cookieEulaAccepted = user ? readCookieEulaVersion(user.id) === EULA_POLICY_VERSION : false;
+  const eulaAccepted = Boolean(
+    user &&
+      (serverEulaAccepted ||
+        localEulaAccepted ||
+        cookieEulaAccepted ||
+        acceptedEulaKey === userConsentKey)
+  );
+
+  const handleAcceptEula = () => {
+    if (!user) return;
+    const acceptedAt = new Date().toISOString();
+    writeLocalEulaVersion(user.id, EULA_POLICY_VERSION);
+    setAcceptedEulaKey(`${user.id}:${EULA_POLICY_VERSION}`);
+    setLegalModalOpen(false);
+    void apiFetch('/api/auth/consent', {
+      method: 'POST',
+      body: JSON.stringify({ version: EULA_POLICY_VERSION, accepted: true }),
+    })
+      .then((res) => {
+        if (!res.ok) {
+          return updatePreferences({
+            eulaAcceptedVersion: EULA_POLICY_VERSION,
+            eulaAcceptedAt: acceptedAt,
+          });
+        }
+        return undefined;
+      })
+      .catch(() => {
+        void updatePreferences({
+          eulaAcceptedVersion: EULA_POLICY_VERSION,
+          eulaAcceptedAt: acceptedAt,
+        });
+      });
+  };
 
   const totalFloatingPnl = useMemo(
     () => positions.reduce((sum, p) => sum + p.profit + p.swap + p.commission, 0),
@@ -173,7 +271,8 @@ const TerminalShell: React.FC = () => {
 
   // Welcome to MetaTrader 5 EULA Modal (Exact Screenshot 221416)
   const renderEulaModal = () => {
-    if (eulaAccepted) return null;
+    if (eulaAccepted && !legalModalOpen) return null;
+    const isReviewMode = eulaAccepted && legalModalOpen;
     return (
       <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-5">
         <div className="w-full max-w-sm bg-white dark:bg-[#232730] text-slate-900 dark:text-white rounded-2xl p-6 shadow-2xl space-y-4">
@@ -206,22 +305,34 @@ const TerminalShell: React.FC = () => {
             </p>
           </div>
 
-          <div className="grid grid-cols-2 gap-3 pt-1">
-            <button
-              type="button"
-              onClick={() => setEulaAccepted(true)}
-              className="h-10 rounded-full bg-[#2196F3] hover:bg-[#1E88E5] text-white text-[13px] font-medium"
-            >
-              Accept
-            </button>
-            <button
-              type="button"
-              onClick={() => void logout()}
-              className="h-10 rounded-full border border-[#2196F3] text-[#2196F3] text-[13px] font-medium"
-            >
-              Decline
-            </button>
-          </div>
+          {isReviewMode ? (
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={() => setLegalModalOpen(false)}
+                className="w-full h-10 rounded-full bg-[#2196F3] hover:bg-[#1E88E5] text-white text-[13px] font-medium"
+              >
+                Close
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-3 pt-1">
+              <button
+                type="button"
+                onClick={handleAcceptEula}
+                className="h-10 rounded-full bg-[#2196F3] hover:bg-[#1E88E5] text-white text-[13px] font-medium"
+              >
+                Accept
+              </button>
+              <button
+                type="button"
+                onClick={() => void logout()}
+                className="h-10 rounded-full border border-[#2196F3] text-[#2196F3] text-[13px] font-medium"
+              >
+                Decline
+              </button>
+            </div>
+          )}
 
           <p className="text-[11px] text-slate-500 dark:text-[#9CA3AF] leading-snug">
             To trade using real money, you need to apply for a real trading account by entering into

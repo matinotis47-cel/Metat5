@@ -1567,6 +1567,11 @@ export const ChartsScreen: React.FC = () => {
                 · {chartSource}
               </span>
             )}
+            {liveQuote?.marketClosed && (
+              <span className="ml-1.5 text-[10px] font-medium text-amber-500 shrink-0">
+                · Market closed
+              </span>
+            )}
           </button>
           <div className="pointer-events-none text-[11px] text-slate-400 dark:text-[#D1D5DB] leading-tight mt-0.5">
             {spec?.description || selectedSymbol}

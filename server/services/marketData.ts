@@ -35,6 +35,7 @@ export interface LiveQuote {
   direction: 'up' | 'down' | 'flat';
   feedSource: string;
   isLive?: boolean;
+  marketClosed?: boolean;
 }
 
 export interface CandleBar {
@@ -256,6 +257,25 @@ export const SYMBOL_SPECS: Record<string, SymbolSpec> = {
     quoteCurrency: 'USD',
     derivSymbol: '1HZ10V',
   },
+  'Volatility 15 (1s) Index': {
+    symbol: 'Volatility 15 (1s) Index',
+    description: 'Volatility 15 (1s) Index',
+    category: 'Indices',
+    digits: 3,
+    contractSize: 1,
+    pipSize: 0.01,
+    spreadPoints: 30,
+    tickSize: 0.001,
+    marginRate: 0.01,
+    swapLong: 0,
+    swapShort: 0,
+    minVolume: 0.2,
+    maxVolume: 100,
+    volumeStep: 0.01,
+    baseCurrency: 'USD',
+    quoteCurrency: 'USD',
+    derivSymbol: '1HZ15V',
+  },
   'Volatility 25 (1s) Index': {
     symbol: 'Volatility 25 (1s) Index',
     description: 'Volatility 25 (1s) Index',
@@ -274,6 +294,25 @@ export const SYMBOL_SPECS: Record<string, SymbolSpec> = {
     baseCurrency: 'USD',
     quoteCurrency: 'USD',
     derivSymbol: '1HZ25V',
+  },
+  'Volatility 30 (1s) Index': {
+    symbol: 'Volatility 30 (1s) Index',
+    description: 'Volatility 30 (1s) Index',
+    category: 'Indices',
+    digits: 3,
+    contractSize: 1,
+    pipSize: 0.01,
+    spreadPoints: 60,
+    tickSize: 0.001,
+    marginRate: 0.01,
+    swapLong: 0,
+    swapShort: 0,
+    minVolume: 0.2,
+    maxVolume: 100,
+    volumeStep: 0.01,
+    baseCurrency: 'USD',
+    quoteCurrency: 'USD',
+    derivSymbol: '1HZ30V',
   },
   'Volatility 50 (1s) Index': {
     symbol: 'Volatility 50 (1s) Index',
@@ -313,6 +352,25 @@ export const SYMBOL_SPECS: Record<string, SymbolSpec> = {
     quoteCurrency: 'USD',
     derivSymbol: '1HZ75V',
   },
+  'Volatility 90 (1s) Index': {
+    symbol: 'Volatility 90 (1s) Index',
+    description: 'Volatility 90 (1s) Index',
+    category: 'Indices',
+    digits: 3,
+    contractSize: 1,
+    pipSize: 0.01,
+    spreadPoints: 140,
+    tickSize: 0.001,
+    marginRate: 0.01,
+    swapLong: 0,
+    swapShort: 0,
+    minVolume: 0.2,
+    maxVolume: 100,
+    volumeStep: 0.01,
+    baseCurrency: 'USD',
+    quoteCurrency: 'USD',
+    derivSymbol: '1HZ90V',
+  },
   'Volatility 100 (1s) Index': {
     symbol: 'Volatility 100 (1s) Index',
     description: 'Volatility 100 (1s) Index',
@@ -331,6 +389,82 @@ export const SYMBOL_SPECS: Record<string, SymbolSpec> = {
     baseCurrency: 'USD',
     quoteCurrency: 'USD',
     derivSymbol: '1HZ100V',
+  },
+  'Volatility 150 (1s) Index': {
+    symbol: 'Volatility 150 (1s) Index',
+    description: 'Volatility 150 (1s) Index',
+    category: 'Indices',
+    digits: 2,
+    contractSize: 1,
+    pipSize: 0.01,
+    spreadPoints: 180,
+    tickSize: 0.01,
+    marginRate: 0.01,
+    swapLong: 0,
+    swapShort: 0,
+    minVolume: 0.05,
+    maxVolume: 50,
+    volumeStep: 0.01,
+    baseCurrency: 'USD',
+    quoteCurrency: 'USD',
+    derivSymbol: '1HZ150V',
+  },
+  'Volatility 200 (1s) Index': {
+    symbol: 'Volatility 200 (1s) Index',
+    description: 'Volatility 200 (1s) Index',
+    category: 'Indices',
+    digits: 2,
+    contractSize: 1,
+    pipSize: 0.01,
+    spreadPoints: 220,
+    tickSize: 0.01,
+    marginRate: 0.01,
+    swapLong: 0,
+    swapShort: 0,
+    minVolume: 0.05,
+    maxVolume: 50,
+    volumeStep: 0.01,
+    baseCurrency: 'USD',
+    quoteCurrency: 'USD',
+    derivSymbol: '1HZ200V',
+  },
+  'Volatility 250 (1s) Index': {
+    symbol: 'Volatility 250 (1s) Index',
+    description: 'Volatility 250 (1s) Index',
+    category: 'Indices',
+    digits: 2,
+    contractSize: 1,
+    pipSize: 0.01,
+    spreadPoints: 260,
+    tickSize: 0.01,
+    marginRate: 0.01,
+    swapLong: 0,
+    swapShort: 0,
+    minVolume: 0.05,
+    maxVolume: 50,
+    volumeStep: 0.01,
+    baseCurrency: 'USD',
+    quoteCurrency: 'USD',
+    derivSymbol: '1HZ250V',
+  },
+  'Volatility 300 (1s) Index': {
+    symbol: 'Volatility 300 (1s) Index',
+    description: 'Volatility 300 (1s) Index',
+    category: 'Indices',
+    digits: 2,
+    contractSize: 1,
+    pipSize: 0.01,
+    spreadPoints: 300,
+    tickSize: 0.01,
+    marginRate: 0.01,
+    swapLong: 0,
+    swapShort: 0,
+    minVolume: 0.05,
+    maxVolume: 50,
+    volumeStep: 0.01,
+    baseCurrency: 'USD',
+    quoteCurrency: 'USD',
+    derivSymbol: '1HZ300V',
   },
   'Boom 300 Index': {
     symbol: 'Boom 300 Index',
@@ -965,6 +1099,13 @@ const REFERENCE_BASELINES: Record<string, number> = {
   'Volatility 50 Index': 171.6305,
   'Volatility 75 Index': 69482.57,
   'Volatility 100 Index': 1235.12,
+  'Volatility 15 (1s) Index': 8450.25,
+  'Volatility 30 (1s) Index': 6320.5,
+  'Volatility 90 (1s) Index': 4180.75,
+  'Volatility 150 (1s) Index': 265.4,
+  'Volatility 200 (1s) Index': 1980.15,
+  'Volatility 250 (1s) Index': 745.8,
+  'Volatility 300 (1s) Index': 1420.6,
   EURUSD: 1.0842,
   GBPUSD: 1.2695,
   USDJPY: 151.62,
@@ -1159,6 +1300,7 @@ class MarketDataService extends EventEmitter {
   private derivSubQueue: string[] = [];
   private derivSubscribed = new Set<string>();
   private derivUnsupportedSymbols = new Set<string>(['cryLTCUSD']);
+  private derivMarketClosedSymbols = new Set<string>();
   private derivReqToSymbol = new Map<number, string>();
   private derivRateLimitUntil = 0;
   private derivRateLimitCount = 0;
@@ -1602,6 +1744,17 @@ class MarketDataService extends EventEmitter {
             this.derivSubscribed.delete(failedSym);
             if (code === 'InvalidSymbol') {
               this.derivUnsupportedSymbols.add(failedSym);
+            } else if (code === 'MarketIsClosed') {
+              this.derivMarketClosedSymbols.add(failedSym);
+              const canonical = DERIV_TO_CANONICAL.get(failedSym);
+              if (canonical) {
+                const existing = this.quotes.get(canonical);
+                if (existing && !existing.marketClosed) {
+                  const closedQuote: LiveQuote = { ...existing, marketClosed: true };
+                  this.quotes.set(canonical, closedQuote);
+                  this.emit('tick', closedQuote);
+                }
+              }
             }
           }
         }
@@ -1657,6 +1810,7 @@ class MarketDataService extends EventEmitter {
         const quotePrice = Number(msg.tick.quote ?? msg.tick.bid);
         const askPrice = msg.tick.ask ? Number(msg.tick.ask) : null;
         if (Number.isFinite(quotePrice) && quotePrice > 0) {
+          this.derivMarketClosedSymbols.delete(msg.tick.symbol);
           this.lastDerivTickAt.set(canonical, Date.now());
           this.updateQuotePrice(canonical, quotePrice, askPrice, 'Deriv WS Live');
         }
@@ -1816,6 +1970,12 @@ class MarketDataService extends EventEmitter {
     return canonical ? this.quotes.get(canonical) : undefined;
   }
 
+  public isDerivMarketClosed(symbol: string): boolean {
+    const canonical = this.resolveSymbol(symbol);
+    const derivSym = canonical ? SYMBOL_SPECS[canonical]?.derivSymbol : undefined;
+    return derivSym ? this.derivMarketClosedSymbols.has(derivSym) : false;
+  }
+
   public getQuotes(symbols?: string[]): LiveQuote[] {
     if (!symbols || symbols.length === 0) {
       return Array.from(this.quotes.values());
@@ -1908,6 +2068,7 @@ class MarketDataService extends EventEmitter {
       direction: changed ? direction : prev.direction,
       feedSource: source,
       isLive: true,
+      marketClosed: false,
     };
 
     this.quotes.set(symbol, updated);

@@ -11,6 +11,73 @@ import { wsHub } from '../ws/socketServer.ts';
 
 const lastOverviewSyncByAccount = new Map<string, number>();
 
+function isPlaceholderAccountNumber(accountNumber: string): boolean {
+  return /^TD\d+$/i.test(accountNumber.trim());
+}
+
+function buildSyncDiagnostics(
+  account: {
+    id: string;
+    accountNumber: string;
+    adapterType: string;
+    connectionStatus: string;
+    serverName: string;
+    serverRegion?: string | null;
+    metat5AccountRef?: string | null;
+    cfdAccountId?: string | null;
+    walletSyncedAt?: string | null;
+    lastSyncedAt?: string | null;
+    balance: number;
+    currency: string;
+    actualAccountType?: string;
+  },
+  extra?: { totalHydratedAccounts?: number; fundedAccountId?: string | null }
+) {
+  const balanceSource = store.deriveBalanceSource(account as any);
+  const placeholder = isPlaceholderAccountNumber(account.accountNumber);
+  const isDemoCfd =
+    account.adapterType === 'trade_deriv_cfd' &&
+    (account.actualAccountType === 'demo' || /demo/i.test(account.serverName || ''));
+  const demoUnprovisioned = isDemoCfd && !account.metat5AccountRef;
+  const notes: string[] = [];
+  if (demoUnprovisioned) {
+    notes.push(`Demo CFD account ${account.accountNumber} is not yet provisioned on DERIV SVG LLC.`);
+  } else if (account.balance <= 0) {
+    if (placeholder || !account.metat5AccountRef) {
+      notes.push(
+        `Account ${account.accountNumber} is showing 0.00 ${account.currency} (${balanceSource}; missing metat5_account_ref).`
+      );
+    } else if (!account.walletSyncedAt) {
+      notes.push(`Account ${account.accountNumber} has not completed an authoritative balance sync yet.`);
+    } else {
+      notes.push(`Authoritative balance reported as 0.00 ${account.currency}.`);
+    }
+  }
+  if (extra?.fundedAccountId && extra.fundedAccountId !== account.id) {
+    notes.push('A funded CFD account is available; switch accounts to trade it.');
+  }
+  return {
+    accountId: account.id,
+    accountNumber: account.accountNumber,
+    accountRef: account.metat5AccountRef ?? null,
+    cfdAccountId: account.cfdAccountId ?? null,
+    serverName: account.serverName,
+    serverRegion: account.serverRegion ?? null,
+    balanceSource,
+    balance: account.balance,
+    currency: account.currency,
+    lastSyncedAt: account.lastSyncedAt ?? null,
+    walletSyncedAt: account.walletSyncedAt ?? null,
+    isPlaceholderAccountNumber: placeholder,
+    ...(demoUnprovisioned ? { syncStatus: 'not_provisioned', demoProvisioned: false } : {}),
+    ...(extra?.totalHydratedAccounts !== undefined
+      ? { totalHydratedAccounts: extra.totalHydratedAccounts }
+      : {}),
+    ...(extra?.fundedAccountId !== undefined ? { fundedAccountId: extra.fundedAccountId } : {}),
+    summary: notes.length > 0 ? notes.join(' ') : null,
+  };
+}
+
 function buildExecutionDiagnostics(account: {
   id: string;
   accountNumber: string;
@@ -27,6 +94,7 @@ function buildExecutionDiagnostics(account: {
 }) {
   const executionEngine = account.executionEngine ?? 'NONE';
   const liveApproved = Boolean(account.liveApproved);
+  const balanceSource = store.deriveBalanceSource(account as any);
   const blockReasons: string[] = [];
   const notes: string[] = [];
   if (account.connectionStatus !== 'connected') {
@@ -36,7 +104,7 @@ function buildExecutionDiagnostics(account: {
   if (account.adapterType === 'trade_deriv_cfd') {
     if (!account.tradeDerivUserId) {
       blockReasons.push('missing_trade_deriv_user_id');
-      notes.push('Missing TradeDeriv identity binding.');
+      notes.push('Missing DERIV SVG LLC identity binding.');
     }
     if (!account.metat5AccountRef) {
       blockReasons.push('missing_metat5_account_ref');
@@ -62,6 +130,9 @@ function buildExecutionDiagnostics(account: {
   return {
     accountId: account.id,
     accountNumber: account.accountNumber,
+    accountRef: account.metat5AccountRef ?? null,
+    cfdAccountId: account.cfdAccountId ?? null,
+    balanceSource,
     adapterType: account.adapterType,
     connectionStatus: account.connectionStatus,
     executionEngine,
@@ -155,44 +226,61 @@ tradingRouter.get('/overview', requireAuth, async (req: AuthenticatedRequest, re
     return;
   }
 
+  let hydratedAccounts = userAccounts;
+  const userRecord =
+    active.tradeDerivUserId || active.adapterType !== 'trade_deriv_cfd'
+      ? null
+      : await store.getUserById(userId);
+  const resolvedExtUserId =
+    active.tradeDerivUserId ??
+    userAccounts.find((a) => a.tradeDerivUserId)?.tradeDerivUserId ??
+    userRecord?.externalUserId ??
+    null;
+
   if (
+    resolvedExtUserId &&
     active.adapterType === 'trade_deriv_cfd' &&
-    active.tradeDerivUserId &&
     tradeDerivClient.isConfigured()
   ) {
     const now = Date.now();
-    const last = lastOverviewSyncByAccount.get(active.id) ?? 0;
+    const syncKey = `user:${resolvedExtUserId}`;
+    const last = lastOverviewSyncByAccount.get(syncKey) ?? 0;
     if (now - last >= 10_000) {
-      lastOverviewSyncByAccount.set(active.id, now);
-      const remote = await tradeDerivClient.fetchAuthoritativeCfdAccount(
-        active.tradeDerivUserId,
+      lastOverviewSyncByAccount.set(syncKey, now);
+      const owner = userRecord ?? (await store.getUserById(userId));
+      const remoteMulti = await tradeDerivClient.fetchAuthoritativeCfdAccounts(
+        resolvedExtUserId,
         active.metat5AccountRef ?? undefined
       );
-      if (remote.ok) {
-        const snap = remote.snapshot;
-        const syncedPair = await store.syncTradeDerivAccountSnapshot({
-          accountId: active.id,
-          externalUserId: active.tradeDerivUserId,
-          metat5AccountRef: snap.metat5AccountRef ?? snap.accountRef,
-          cfdAccountId: snap.cfdAccountId,
-          accountNumber: snap.accountNumber,
-          fullName: snap.fullName,
-          serverName: snap.serverName,
-          serverRegion: snap.serverRegion,
-          marginMode: snap.marginMode,
-          accountEnv: snap.accountEnv,
-          currency: snap.currency,
-          leverage: snap.leverage,
-          balance: snap.allocatedBalance,
-          equity: snap.equity,
-          margin: snap.usedMargin ?? snap.reservedMargin,
-          freeMargin: snap.freeMargin ?? snap.availableBalance,
-          marginLevel: snap.marginLevel,
-          withdrawableAmount: snap.availableBalance ?? snap.freeMargin,
-          marginReserved: snap.reservedMargin ?? snap.usedMargin,
-          connectionStatus: 'connected',
+      if (remoteMulti.ok && remoteMulti.accounts.length > 0) {
+        const syncedMulti = await store.syncTradeDerivAccountsForUser({
+          userId,
+          externalUserId: resolvedExtUserId,
+          displayName: owner?.fullName ?? active.accountName,
+          snapshots: remoteMulti.accounts,
+          preferredAccountRef: active.metat5AccountRef ?? active.cfdAccountId ?? undefined,
+          reconciliationStatus: 'reconciled',
         });
-        active = syncedPair.account ?? active;
+        hydratedAccounts = await store.listAccountsByUser(userId);
+        const refreshedActive = hydratedAccounts.find((a) => a.id === active.id);
+        const activeIsStalePlaceholder =
+          !requestedAccId &&
+          (!refreshedActive ||
+            (refreshedActive.balance === 0 &&
+              (!refreshedActive.metat5AccountRef ||
+                isPlaceholderAccountNumber(refreshedActive.accountNumber))));
+        if (
+          activeIsStalePlaceholder &&
+          syncedMulti.primaryAccount &&
+          syncedMulti.primaryAccount.balance > 0
+        ) {
+          active =
+            hydratedAccounts.find((a) => a.id === syncedMulti.primaryAccount!.id) ??
+            syncedMulti.primaryAccount;
+          await store.selectAccount(userId, active.id);
+        } else if (refreshedActive) {
+          active = refreshedActive;
+        }
       } else if (active.connectionStatus === 'connecting' && !active.walletSyncedAt) {
         active = (await store.updateAccount(active.id, { connectionStatus: 'error' })) ?? active;
       }
@@ -200,6 +288,10 @@ tradingRouter.get('/overview', requireAuth, async (req: AuthenticatedRequest, re
   }
 
   active = await recalculateAccountSnapshot(active);
+  const fundedAccount = hydratedAccounts
+    .filter((a) => a.adapterType === 'trade_deriv_cfd' && a.balance > 0)
+    .sort((a, b) => b.balance - a.balance)[0];
+
   const [positions, orders, history, notifications, journalLogs] = await Promise.all([
     store.listPositionsByAccount(active.id),
     store.listOrdersByAccount(active.id),
@@ -211,6 +303,10 @@ tradingRouter.get('/overview', requireAuth, async (req: AuthenticatedRequest, re
   res.json({
     account: store.sanitizeAccountForUser(active, adminSettings.accountClassificationVisibility),
     executionDiagnostics: buildExecutionDiagnostics(active),
+    syncDiagnostics: buildSyncDiagnostics(active, {
+      totalHydratedAccounts: hydratedAccounts.length,
+      fundedAccountId: fundedAccount?.id ?? null,
+    }),
     positions,
     orders,
     history,
@@ -686,7 +782,7 @@ tradingRouter.get('/transfers/context', requireAuth, async (req: AuthenticatedRe
       endpoints.push({
         id: resolveWalletEndpointId(externalUserId, resolvedEnv),
         kind: 'wallet',
-        label: `TRADE DERIV Wallet (${resolvedEnv.toUpperCase()})`,
+        label: `DERIV SVG LLC Wallet (${resolvedEnv.toUpperCase()})`,
         accountRef: walletAccountRef,
         accountNumber: walletAccountRef,
         currency: currentAccount.currency,
@@ -780,7 +876,7 @@ tradingRouter.post(
 
     if (!tradeDerivClient.isConfigured()) {
       res.status(503).json({
-        error: 'TRADE DERIV transfer API is not configured. No balances were modified.',
+        error: 'DERIV SVG LLC transfer API is not configured. No balances were modified.',
       });
       return;
     }
@@ -822,7 +918,7 @@ tradingRouter.post(
 
       if (sourceIsWallet === destIsWallet) {
         res.status(400).json({
-          error: 'Select one TRADE DERIV Wallet and one METAT5 CFD account for transfer.',
+          error: 'Select one DERIV SVG LLC Wallet and one METAT5 CFD account for transfer.',
         });
         return;
       }
@@ -961,7 +1057,7 @@ tradingRouter.post(
         const status = remoteTx.status >= 400 && remoteTx.status < 600 ? remoteTx.status : 502;
         res.status(status).json({
           ok: false,
-          error: remoteTx.error || 'TRADE DERIV rejected the transfer request.',
+          error: remoteTx.error || 'DERIV SVG LLC rejected the transfer request.',
         });
         return;
       }

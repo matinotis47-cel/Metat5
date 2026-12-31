@@ -11,6 +11,7 @@ import type {
   PositionClient,
   SettingsSubView,
   SymbolSpecClient,
+  SyncDiagnostics,
   TradingAccountClient,
   UserPreferences,
   UserProfile,
@@ -23,6 +24,8 @@ interface TerminalContextValue {
   user: UserProfile | null;
   accounts: TradingAccountClient[];
   activeAccount: TradingAccountClient | null;
+  syncDiagnostics: SyncDiagnostics | null;
+  syncStale: boolean;
   brokers: BrokerItem[];
   specs: Record<string, SymbolSpecClient>;
   quotes: Record<string, LiveQuoteClient>;
@@ -58,6 +61,8 @@ interface TerminalContextValue {
   setAdminLoginOpen: (open: boolean) => void;
   adminDashboardOpen: boolean;
   setAdminDashboardOpen: (open: boolean) => void;
+  legalModalOpen: boolean;
+  setLegalModalOpen: (open: boolean) => void;
   recordQuotesAdminTap: () => void;
   resetQuotesAdminTap: () => void;
 
@@ -104,6 +109,8 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [user, setUser] = useState<UserProfile | null>(null);
   const [accounts, setAccounts] = useState<TradingAccountClient[]>([]);
   const [activeAccount, setActiveAccount] = useState<TradingAccountClient | null>(null);
+  const [syncDiagnostics, setSyncDiagnostics] = useState<SyncDiagnostics | null>(null);
+  const [syncStale, setSyncStale] = useState(false);
   const [brokers, setBrokers] = useState<BrokerItem[]>([]);
   const [specs, setSpecs] = useState<Record<string, SymbolSpecClient>>({});
   const [quotes, setQuotes] = useState<Record<string, LiveQuoteClient>>({});
@@ -128,6 +135,7 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [newOrderSymbol, setNewOrderSymbol] = useState<string | null>(null);
   const [adminLoginOpen, setAdminLoginOpen] = useState(false);
   const [adminDashboardOpen, setAdminDashboardOpen] = useState(false);
+  const [legalModalOpen, setLegalModalOpen] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const wsConnectedRef = useRef(false);
@@ -271,6 +279,7 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (res.ok) {
         const data = (await res.json()) as {
           account: TradingAccountClient | null;
+          syncDiagnostics?: SyncDiagnostics | null;
           positions: PositionClient[];
           orders: OrderClient[];
           history: HistoryDealClient[];
@@ -278,13 +287,27 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           journalLogs: JournalLogClient[];
         };
         if (data.account) {
-          setActiveAccount(data.account);
+          const hydrated = data.account;
+          setActiveAccount(hydrated);
+          setAccounts((prev) =>
+            prev.some((a) => a.id === hydrated.id)
+              ? prev.map((a) => (a.id === hydrated.id ? hydrated : a))
+              : [...prev, hydrated]
+          );
+          setSyncStale(
+            hydrated.connectionStatus === 'error' ||
+              hydrated.connectionStatus === 'disconnected' ||
+              hydrated.balanceSource === 'stale_cached'
+          );
         }
+        setSyncDiagnostics(data.syncDiagnostics ?? null);
         setPositions(data.positions);
         setOrders(data.orders);
         setHistory(data.history);
         setNotifications(data.notifications);
         setJournalLogs(data.journalLogs);
+      } else {
+        setSyncStale(true);
       }
     },
     [token]
@@ -697,6 +720,8 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         user,
         accounts,
         activeAccount,
+        syncDiagnostics,
+        syncStale,
         brokers,
         specs,
         quotes,
@@ -730,6 +755,8 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setAdminLoginOpen,
         adminDashboardOpen,
         setAdminDashboardOpen,
+        legalModalOpen,
+        setLegalModalOpen,
         recordQuotesAdminTap,
         resetQuotesAdminTap,
         isDark,

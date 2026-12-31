@@ -97,6 +97,8 @@ export interface UserRecord {
     alwaysOnDisplay?: boolean;
     lockScreen?: boolean;
     mql5Login?: string | null;
+    eulaAcceptedVersion?: string | null;
+    eulaAcceptedAt?: string | null;
   };
   authProvider?: 'local' | 'trade_deriv' | 'trade_deriv_oidc' | 'deriv_oauth' | string;
   externalUserId?: string | null;

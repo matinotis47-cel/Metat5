@@ -39,8 +39,10 @@ function resolveAccessServerLine(params: {
 
 export const AccountManagementScreen: React.FC = () => {
   const {
+    user,
     accounts,
     activeAccount,
+    syncStale,
     setAccountManagerOpen,
     setBrokerLoginOpen,
     selectAccount,
@@ -80,7 +82,9 @@ export const AccountManagementScreen: React.FC = () => {
         await refreshAccounts();
         await refreshTradingState();
         const st = data.connectionStatus ?? data.account?.connectionStatus;
-        if (st === 'connecting') {
+        if (data.syncStatus === 'not_provisioned') {
+          setSyncMessage(data.message || 'Demo CFD account is not yet provisioned on DERIV SVG LLC.');
+        } else if (st === 'connecting') {
           setSyncMessage('Cloud terminal still completing broker handshake — try Sync again in a few seconds.');
         } else if (st === 'disconnected' || st === 'error') {
           setSyncMessage('Broker rejected or did not respond. Verify login, password, and server name.');
@@ -268,7 +272,7 @@ export const AccountManagementScreen: React.FC = () => {
 
             <div className="flex items-center justify-center gap-2 pt-0.5">
               <span className="text-[16px] font-bold uppercase tracking-[0.02em] text-slate-900 dark:text-white leading-tight">
-                {activeAccount.accountName}
+                {user?.fullName || activeAccount.accountName}
               </span>
               {activeAccount.displayAccountType && (
                 <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-[#2196F3]/20 text-[#2196F3]">
@@ -276,6 +280,13 @@ export const AccountManagementScreen: React.FC = () => {
                 </span>
               )}
             </div>
+            {user?.fullName &&
+              activeAccount.accountName &&
+              activeAccount.accountName.trim().toLowerCase() !== user.fullName.trim().toLowerCase() && (
+                <div className="text-[11.5px] font-medium text-[#8E9299] leading-tight">
+                  {activeAccount.accountName}
+                </div>
+              )}
 
             <div className="text-[13.5px] font-medium text-[#2196F3] leading-snug pt-0.5">
               {resolveProfileBrokerName(activeAccount.brokerName, activeAccount.adapterType)}
@@ -305,12 +316,13 @@ export const AccountManagementScreen: React.FC = () => {
               </span>
               {activeAccount.connectionStatus === 'connecting' && (
                 <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400">
-                  Connecting...
+                  Syncing...
                 </span>
               )}
-              {activeAccount.connectionStatus === 'error' && (
-                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-red-500/20 text-red-400">
-                  Sync Error
+              {(activeAccount.connectionStatus === 'error' ||
+                (syncStale && activeAccount.connectionStatus === 'connected')) && (
+                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400">
+                  Syncing / Stale
                 </span>
               )}
               {activeAccount.connectionStatus === 'disconnected' && (
@@ -319,6 +331,29 @@ export const AccountManagementScreen: React.FC = () => {
                 </span>
               )}
             </div>
+
+            {(activeAccount.metat5AccountRef || activeAccount.cfdAccountId || activeAccount.lastSyncedAt) && (
+              <div className="text-[10.5px] text-[#8E9299] font-mono-num flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5 pt-0.5">
+                {activeAccount.metat5AccountRef && (
+                  <span>Ref: {activeAccount.metat5AccountRef}</span>
+                )}
+                {!activeAccount.metat5AccountRef && activeAccount.cfdAccountId && (
+                  <span>CFD: {activeAccount.cfdAccountId}</span>
+                )}
+                {activeAccount.balanceSource && (
+                  <span>· {activeAccount.balanceSource}</span>
+                )}
+                {activeAccount.lastSyncedAt && (
+                  <span>
+                    · Synced{' '}
+                    {new Date(activeAccount.lastSyncedAt).toLocaleTimeString([], {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </span>
+                )}
+              </div>
+            )}
 
             <div className="pt-3 flex items-center justify-between">
               <button
@@ -386,13 +421,37 @@ export const AccountManagementScreen: React.FC = () => {
             </div>
             {accounts
               .filter((a) => a.id !== activeAccount?.id)
+              .slice()
+              .sort((a, b) => {
+                const aPlaceholder = /^TD\d+$/i.test(a.accountNumber) && !a.metat5AccountRef && (a.balance ?? 0) <= 0;
+                const bPlaceholder = /^TD\d+$/i.test(b.accountNumber) && !b.metat5AccountRef && (b.balance ?? 0) <= 0;
+                if (aPlaceholder !== bPlaceholder) return aPlaceholder ? 1 : -1;
+                const aFunded = (a.balance ?? 0) > 0 ? 1 : 0;
+                const bFunded = (b.balance ?? 0) > 0 ? 1 : 0;
+                if (aFunded !== bFunded) return bFunded - aFunded;
+                const aBound = a.metat5AccountRef ? 1 : 0;
+                const bBound = b.metat5AccountRef ? 1 : 0;
+                if (aBound !== bBound) return bBound - aBound;
+                return (b.balance ?? 0) - (a.balance ?? 0);
+              })
               .map((acc) => {
                 const badge = getBrokerBadge(acc.brokerName);
+                const isFunded = typeof acc.balance === 'number' && Number.isFinite(acc.balance) && acc.balance > 0;
+                const isUnlinkedPlaceholder =
+                  /^TD\d+$/i.test(acc.accountNumber) && !acc.metat5AccountRef && !isFunded;
+                const syncedLabel = acc.lastSyncedAt
+                  ? new Date(acc.lastSyncedAt).toLocaleTimeString([], {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })
+                  : null;
                 return (
                   <div
                     key={acc.id}
                     onClick={() => handleSelect(acc.id)}
-                    className="bg-slate-50 dark:bg-[#14171D] rounded-xl px-4 py-3 flex items-center justify-between gap-3 cursor-pointer"
+                    className={`bg-slate-50 dark:bg-[#14171D] rounded-xl px-4 py-3 flex items-center justify-between gap-3 cursor-pointer border ${
+                      isFunded ? 'border-[#2196F3]/40' : 'border-transparent'
+                    } ${isUnlinkedPlaceholder ? 'opacity-70' : ''}`}
                   >
                     <div className="flex items-center gap-3 min-w-0">
                       <div
@@ -408,13 +467,30 @@ export const AccountManagementScreen: React.FC = () => {
                               {acc.displayAccountType}
                             </span>
                           )}
+                          {isFunded && (
+                            <span className="text-[9px] font-semibold uppercase px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-500">
+                              Funded
+                            </span>
+                          )}
+                          {isUnlinkedPlaceholder && (
+                            <span className="text-[9px] font-medium px-1.5 py-0.5 rounded bg-slate-500/15 text-[#8E9299]">
+                              Unlinked placeholder
+                            </span>
+                          )}
                         </div>
                         <div className="text-xs text-[#8E9299] font-mono-num truncate">
                           {acc.accountNumber} — {acc.serverName} ·{' '}
-                          {typeof acc.balance === 'number' && Number.isFinite(acc.balance)
-                            ? acc.balance.toFixed(2)
-                            : 'Unavailable'}{' '}
-                          {acc.currency}
+                          <span className={isFunded ? 'text-slate-900 dark:text-white font-semibold' : ''}>
+                            {typeof acc.balance === 'number' && Number.isFinite(acc.balance)
+                              ? acc.balance.toFixed(2)
+                              : 'Unavailable'}{' '}
+                            {acc.currency}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-[#6B7280] font-mono-num truncate">
+                          {acc.metat5AccountRef ? acc.metat5AccountRef : 'Ref unbound'}
+                          {acc.balanceSource ? ` · ${acc.balanceSource}` : ''}
+                          {syncedLabel ? ` · Synced ${syncedLabel}` : ''}
                         </div>
                       </div>
                     </div>

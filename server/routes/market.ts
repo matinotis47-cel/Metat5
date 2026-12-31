@@ -127,6 +127,7 @@ marketRouter.get('/candles', requireAuth, async (req: AuthenticatedRequest, res)
       symbol: spec.symbol,
       timeframe,
       ...result,
+      marketClosed: marketData.isDerivMarketClosed(spec.symbol),
       brokerMatched: false,
     });
   } catch (err: any) {

@@ -807,7 +807,7 @@ export const CalendarScreen: React.FC = () => {
 
 // ---------------- ABOUT SCREEN (Screenshot 222248) ----------------
 export const AboutScreen: React.FC = () => {
-  const { setDrawerOpen, setActiveTab } = useTerminal();
+  const { setDrawerOpen, setActiveTab, setLegalModalOpen } = useTerminal();
   const [rating, setRating] = useState(5);
   const [contactOpen, setContactOpen] = useState(false);
 
@@ -864,6 +864,15 @@ export const AboutScreen: React.FC = () => {
             className="w-full py-3.5 flex items-center justify-between text-left"
           >
             <span className="text-[14px]">User guide</span>
+            <ChevronRight className="w-4 h-4 text-[#8E9299]" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setLegalModalOpen(true)}
+            className="w-full py-3.5 flex items-center justify-between text-left"
+          >
+            <span className="text-[14px]">Terms &amp; Privacy Policy</span>
             <ChevronRight className="w-4 h-4 text-[#8E9299]" />
           </button>
 

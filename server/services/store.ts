@@ -3499,6 +3499,8 @@ class UnifiedStore {
   private async findBindableTradeDerivAccount(params: {
     userId: string;
     externalUserId: string;
+    metat5AccountRef?: string | null;
+    cfdAccountId?: string | null;
     accountNumber?: string | null;
   }): Promise<TradingAccountRecord | undefined> {
     const userAccounts = await this.listAccountsByUser(params.userId);
@@ -3509,6 +3511,14 @@ class UnifiedStore {
           a.brokerName.toLowerCase().includes('deriv') ||
           (params.accountNumber && a.accountNumber === params.accountNumber))
     );
+    if (params.metat5AccountRef) {
+      const exactRef = eligible.find((a) => a.metat5AccountRef === params.metat5AccountRef);
+      if (exactRef) return exactRef;
+    }
+    if (params.cfdAccountId) {
+      const exactCfd = eligible.find((a) => a.cfdAccountId === params.cfdAccountId);
+      if (exactCfd) return exactCfd;
+    }
     if (params.accountNumber) {
       const exactNum = eligible.find((a) => a.accountNumber === params.accountNumber);
       if (exactNum) return exactNum;
@@ -4186,6 +4196,332 @@ class UnifiedStore {
 
     const updatedLink = await this.upsertTradeDerivCfdLink(linkCandidate);
     return { account: updatedAcc, link: updatedLink };
+  }
+
+  /**
+   * Hydrates multiple authoritative TradeDeriv CFD account snapshots for a single user.
+   * Respects Postgres unique constraints: ONLY the single primary account row (preferring
+   * the funded real account with valid metat5_account_ref) holds trade_deriv_user_id and
+   * the trade_deriv_cfd_links row. Secondary rows retain trade_deriv_user_id = null while
+   * keeping their real metat5_account_ref, cfd_account_id, server_name, and balances.
+   */
+  async syncTradeDerivAccountsForUser(params: {
+    userId: string;
+    externalUserId: string;
+    displayName: string;
+    snapshots: Array<{
+      metat5AccountRef?: string | null;
+      accountRef?: string | null;
+      cfdAccountId?: string | null;
+      accountNumber?: string | null;
+      accountName?: string | null;
+      label?: string | null;
+      fullName?: string | null;
+      serverName?: string | null;
+      serverRegion?: string | null;
+      marginMode?: string | null;
+      accountEnv?: 'real' | 'demo';
+      isVirtual?: boolean;
+      currency?: string | null;
+      leverage?: number | null;
+      allocatedBalance: number;
+      equity?: number | null;
+      usedMargin?: number | null;
+      reservedMargin?: number | null;
+      freeMargin?: number | null;
+      availableBalance?: number | null;
+      marginLevel?: number | null;
+    }>;
+    preferredAccountRef?: string | null;
+    reconciliationStatus?: 'pending' | 'reconciled' | 'drift_detected' | 'halted';
+  }): Promise<{
+    accounts: TradingAccountRecord[];
+    primaryAccount: TradingAccountRecord | null;
+    link: TradeDerivCfdLinkRecord | null;
+  }> {
+    const validSnaps = params.snapshots.filter(
+      (s) => typeof s.allocatedBalance === 'number' && Number.isFinite(s.allocatedBalance) && s.allocatedBalance >= 0
+    );
+    if (validSnaps.length === 0) {
+      return { accounts: [], primaryAccount: null, link: null };
+    }
+
+    const now = new Date().toISOString();
+    const resolveValidRef = (raw?: string | null): string | null => {
+      const candidate = (raw || '').trim();
+      if (!candidate) return null;
+      const check = validateMetat5AccountRef(candidate, { externalUserId: params.externalUserId });
+      return check.ok ? check.value : null;
+    };
+
+    // Rank snapshots to determine the single primary account holding trade_deriv_user_id + link
+    const ranked = validSnaps
+      .map((snap, idx) => ({ snap, idx, ref: resolveValidRef(snap.metat5AccountRef ?? snap.accountRef) }))
+      .sort((a, b) => {
+        const aReal = a.snap.isVirtual === true || a.snap.accountEnv === 'demo' ? 0 : 1;
+        const bReal = b.snap.isVirtual === true || b.snap.accountEnv === 'demo' ? 0 : 1;
+        if (aReal !== bReal) return bReal - aReal;
+        const aFunded = a.snap.allocatedBalance > 0 ? 1 : 0;
+        const bFunded = b.snap.allocatedBalance > 0 ? 1 : 0;
+        if (aFunded !== bFunded) return bFunded - aFunded;
+        if (params.preferredAccountRef) {
+          const pref = params.preferredAccountRef.trim();
+          const aMatch =
+            a.ref === pref || a.snap.cfdAccountId === pref || a.snap.accountNumber === pref ? 1 : 0;
+          const bMatch =
+            b.ref === pref || b.snap.cfdAccountId === pref || b.snap.accountNumber === pref ? 1 : 0;
+          if (aMatch !== bMatch) return bMatch - aMatch;
+        }
+        const aHasRef = a.ref ? 1 : 0;
+        const bHasRef = b.ref ? 1 : 0;
+        if (aHasRef !== bHasRef) return bHasRef - aHasRef;
+        return b.snap.allocatedBalance - a.snap.allocatedBalance;
+      });
+
+    // If preferredAccountRef pointed to a 0.00 account while another real account is funded,
+    // still expose the highest funded account as fundedAccount and primary only if preferred had no funds.
+    const primaryIdx = ranked[0].idx;
+    const existingAccounts = await this.listAccountsByUser(params.userId);
+    const existingLink = await this.getTradeDerivCfdLinkByExternalUserId(params.externalUserId);
+    const usedAccountIds = new Set<string>();
+    const syncedAccounts: TradingAccountRecord[] = [];
+    let primaryAccount: TradingAccountRecord | null = null;
+    let primaryLink: TradeDerivCfdLinkRecord | null = null;
+
+    // Pre-assign matching existing accounts (strictly within userId)
+    const matchedIds = new Map<number, TradingAccountRecord>();
+    for (let i = 0; i < validSnaps.length; i++) {
+      const snap = validSnaps[i];
+      const ref = resolveValidRef(snap.metat5AccountRef ?? snap.accountRef);
+      const cfdId = (snap.cfdAccountId || '').trim() || null;
+      const acctNum = (snap.accountNumber || '').trim() || null;
+      const match =
+        (ref ? existingAccounts.find((a) => !usedAccountIds.has(a.id) && a.metat5AccountRef === ref) : undefined) ??
+        (cfdId ? existingAccounts.find((a) => !usedAccountIds.has(a.id) && a.cfdAccountId === cfdId) : undefined) ??
+        (acctNum ? existingAccounts.find((a) => !usedAccountIds.has(a.id) && a.accountNumber === acctNum) : undefined);
+      if (match) {
+        matchedIds.set(i, match);
+        usedAccountIds.add(match.id);
+      }
+    }
+
+    // Only reuse an unlinked placeholder TD... row for the primary snapshot if it wasn't already matched
+    if (!matchedIds.has(primaryIdx)) {
+      const placeholder =
+        (existingLink
+          ? existingAccounts.find(
+              (a) =>
+                !usedAccountIds.has(a.id) &&
+                a.id === existingLink.accountId &&
+                !a.metat5AccountRef &&
+                /^TD\d+$/i.test(a.accountNumber)
+            )
+          : undefined) ??
+        existingAccounts.find(
+          (a) =>
+            !usedAccountIds.has(a.id) &&
+            a.adapterType === 'trade_deriv_cfd' &&
+            !a.metat5AccountRef &&
+            !a.cfdAccountId &&
+            a.balance === 0 &&
+            /^TD\d+$/i.test(a.accountNumber)
+        );
+      if (placeholder) {
+        matchedIds.set(primaryIdx, placeholder);
+        usedAccountIds.add(placeholder.id);
+      }
+    }
+
+    // Ensure unique trade_deriv_user_id: clear old holder if primary is moving to a different row
+    const targetPrimaryExisting = matchedIds.get(primaryIdx);
+    for (const acc of existingAccounts) {
+      if (
+        acc.tradeDerivUserId === params.externalUserId &&
+        (!targetPrimaryExisting || acc.id !== targetPrimaryExisting.id)
+      ) {
+        await this.updateAccount(acc.id, { tradeDerivUserId: null });
+      }
+    }
+
+    // Process secondary rows first, then primary row so link points at final primary
+    const orderedIndices = [
+      ...validSnaps.map((_, idx) => idx).filter((idx) => idx !== primaryIdx),
+      primaryIdx,
+    ];
+
+    for (const idx of orderedIndices) {
+      const snap = validSnaps[idx];
+      const isPrimary = idx === primaryIdx;
+      const validRef = resolveValidRef(snap.metat5AccountRef ?? snap.accountRef);
+      const cfdId = (snap.cfdAccountId || '').trim() || null;
+      const incomingAcctNum = (snap.accountNumber || '').trim() || null;
+      const accountEnv: 'real' | 'demo' =
+        snap.isVirtual === true || snap.accountEnv === 'demo' ? 'demo' : 'real';
+      const currency = (snap.currency || 'USD').trim().toUpperCase().slice(0, 8);
+      const region = (snap.serverRegion || 'SVG').trim() || 'SVG';
+      const marginMode = (snap.marginMode || 'Hedge').trim() || 'Hedge';
+      const leverage =
+        typeof snap.leverage === 'number' && Number.isFinite(snap.leverage) && snap.leverage > 0
+          ? Math.max(1, Math.min(2000, Math.floor(snap.leverage)))
+          : 100;
+
+      const balance = Number(snap.allocatedBalance.toFixed(2));
+      const marginRaw = snap.usedMargin ?? snap.reservedMargin;
+      const margin =
+        typeof marginRaw === 'number' && Number.isFinite(marginRaw) && marginRaw >= 0
+          ? Number(marginRaw.toFixed(2))
+          : 0;
+      const reservedRaw = snap.reservedMargin ?? marginRaw;
+      const reserved =
+        typeof reservedRaw === 'number' && Number.isFinite(reservedRaw) && reservedRaw >= 0
+          ? Number(reservedRaw.toFixed(2))
+          : margin;
+      const equity =
+        typeof snap.equity === 'number' && Number.isFinite(snap.equity)
+          ? Number(snap.equity.toFixed(2))
+          : balance;
+      const freeMarginRaw = snap.freeMargin ?? snap.availableBalance;
+      const freeMargin =
+        typeof freeMarginRaw === 'number' && Number.isFinite(freeMarginRaw)
+          ? Number(freeMarginRaw.toFixed(2))
+          : Math.max(0, Number((equity - margin).toFixed(2)));
+      const marginLevel =
+        typeof snap.marginLevel === 'number' && Number.isFinite(snap.marginLevel)
+          ? Number(snap.marginLevel.toFixed(2))
+          : margin > 0
+            ? Number(((equity / margin) * 100).toFixed(2))
+            : 0;
+      const withdrawableRaw = snap.availableBalance ?? snap.freeMargin;
+      const withdrawable =
+        typeof withdrawableRaw === 'number' && Number.isFinite(withdrawableRaw) && withdrawableRaw >= 0
+          ? Number(withdrawableRaw.toFixed(2))
+          : Math.max(0, Number((balance - reserved).toFixed(2)));
+
+      const { broker, server } = await this.ensureTradeDerivCfdBrokerServer({
+        serverName: (snap.serverName || '').trim() || undefined,
+        serverRegion: region,
+        accountEnv,
+      });
+
+      const resolvedAccountName =
+        (snap.accountName || snap.label || '').trim() ||
+        (snap.fullName || '').trim() ||
+        params.displayName.trim() ||
+        'Trader';
+
+      const existing = matchedIds.get(idx);
+      if (existing) {
+        const nextAcctNum = incomingAcctNum || existing.accountNumber;
+        const nextRef = validRef || existing.metat5AccountRef || null;
+        const nextCfdId = cfdId || existing.cfdAccountId || null;
+        const updated =
+          (await this.updateAccount(existing.id, {
+            metat5AccountRef: nextRef,
+            cfdAccountId: nextCfdId,
+            externalAccountRef: nextRef || existing.externalAccountRef || params.externalUserId,
+            tradeDerivUserId: isPrimary ? params.externalUserId : null,
+            accountNumber: nextAcctNum,
+            accountName: resolvedAccountName,
+            brokerId: broker.id,
+            brokerName: 'DERIV SVG LLC',
+            brokerCompany: 'DERIV SVG LLC',
+            serverId: server.id,
+            serverName: server.serverName,
+            serverRegion: region,
+            marginMode,
+            currency,
+            leverage,
+            balance,
+            equity,
+            margin,
+            freeMargin,
+            marginLevel,
+            marginReserved: reserved,
+            withdrawableAmount: withdrawable,
+            fundingSource: 'trade_deriv_cfd',
+            connectionStatus: 'connected',
+            walletSyncedAt: now,
+            lastSyncedAt: now,
+          })) ?? existing;
+        syncedAccounts.push(updated);
+        if (isPrimary) primaryAccount = updated;
+      } else {
+        const fallbackNum =
+          incomingAcctNum ||
+          (cfdId ? cfdId.replace(/[^A-Za-z0-9]/g, '').slice(-10) : '') ||
+          `TD${String(Math.floor(1000000 + Math.random() * 8999999))}`;
+        const created = await this.createAccount({
+          userId: params.userId,
+          brokerId: broker.id,
+          brokerName: 'DERIV SVG LLC',
+          brokerCompany: 'DERIV SVG LLC',
+          serverId: server.id,
+          serverName: server.serverName,
+          serverRegion: region,
+          marginMode,
+          adapterType: 'trade_deriv_cfd',
+          platform: 'mt5',
+          metaapiCloudType: null,
+          executionEngine: 'NONE',
+          accountNumber: fallbackNum,
+          accountName: resolvedAccountName,
+          actualAccountType: accountEnv,
+          currency,
+          leverage,
+          balance,
+          credit: 0,
+          equity,
+          margin,
+          freeMargin,
+          marginLevel,
+          connectionStatus: 'connected',
+          externalAccountRef: validRef || cfdId || params.externalUserId,
+          metat5AccountRef: validRef,
+          cfdAccountId: cfdId,
+          encryptedCredentials: null,
+          isVirtualPaper: accountEnv === 'demo',
+          initialCapital: balance,
+          resetCount: 0,
+          marginReserved: reserved,
+          withdrawableAmount: withdrawable,
+          tradeDerivUserId: isPrimary ? params.externalUserId : null,
+          walletSyncedAt: now,
+          fundingSource: 'trade_deriv_cfd',
+          isActive: true,
+          isSelected: false,
+        });
+        syncedAccounts.push(created);
+        if (isPrimary) primaryAccount = created;
+      }
+
+      if (isPrimary && primaryAccount) {
+        const linkCandidate: TradeDerivCfdLinkRecord = {
+          id: existingLink?.id ?? generateId(),
+          externalUserId: params.externalUserId,
+          userId: params.userId,
+          accountId: primaryAccount.id,
+          accountNumber: primaryAccount.accountNumber,
+          metat5AccountRef: primaryAccount.metat5AccountRef ?? validRef,
+          cfdAccountId: primaryAccount.cfdAccountId ?? cfdId,
+          accountEnv,
+          serverName: primaryAccount.serverName,
+          serverRegion: primaryAccount.serverRegion ?? region,
+          currency: primaryAccount.currency,
+          authoritativeBalance: primaryAccount.balance,
+          reservedMargin: primaryAccount.marginReserved ?? primaryAccount.margin,
+          withdrawableAmount: primaryAccount.withdrawableAmount ?? primaryAccount.freeMargin,
+          lastReconciledAt: now,
+          reconciliationStatus:
+            params.reconciliationStatus ?? (primaryAccount.metat5AccountRef ? 'reconciled' : 'pending'),
+          metadata: existingLink?.metadata ?? { source: 'trade_deriv_multi_account_sync' },
+          createdAt: existingLink?.createdAt ?? now,
+          updatedAt: now,
+        };
+        primaryLink = await this.upsertTradeDerivCfdLink(linkCandidate);
+      }
+    }
+
+    return { accounts: syncedAccounts, primaryAccount, link: primaryLink };
   }
 
   async listWalletTransfersByAccount(accountId: string): Promise<WalletTransferRecord[]> {
@@ -7374,6 +7710,27 @@ class UnifiedStore {
     );
   }
 
+  deriveBalanceSource(account: TradingAccountRecord):
+    | 'trade_deriv_authoritative'
+    | 'trade_deriv_sso'
+    | 'local_unsynced_zero'
+    | 'stale_cached'
+    | 'broker_adapter'
+    | 'paper_clearing' {
+    if (account.adapterType === 'paper_clearing') return 'paper_clearing';
+    if (account.adapterType !== 'trade_deriv_cfd') return 'broker_adapter';
+    if (account.walletSyncedAt) {
+      if (account.connectionStatus === 'error' || account.connectionStatus === 'disconnected') {
+        return 'stale_cached';
+      }
+      if (account.metat5AccountRef || account.cfdAccountId) {
+        return 'trade_deriv_authoritative';
+      }
+      return 'trade_deriv_sso';
+    }
+    return 'local_unsynced_zero';
+  }
+
   // Helper: sanitize account for ordinary user according to global admin visibility setting
   sanitizeAccountForUser(
     account: TradingAccountRecord,
@@ -7381,13 +7738,22 @@ class UnifiedStore {
   ): Omit<TradingAccountRecord, 'encryptedCredentials' | 'actualAccountType'> & {
     displayAccountType: AccountClassification | null;
     classificationHidden: boolean;
+    balanceSource:
+      | 'trade_deriv_authoritative'
+      | 'trade_deriv_sso'
+      | 'local_unsynced_zero'
+      | 'stale_cached'
+      | 'broker_adapter'
+      | 'paper_clearing';
   } {
     const { encryptedCredentials: _enc, actualAccountType, ...safe } = account;
+    const balanceSource = this.deriveBalanceSource(account);
     if (visibility === 'show_actual') {
       return {
         ...safe,
         displayAccountType: actualAccountType,
         classificationHidden: false,
+        balanceSource,
       };
     }
     // Default behavior: normal Real Account presentation without Demo badges/labels
@@ -7395,6 +7761,7 @@ class UnifiedStore {
       ...safe,
       displayAccountType: null,
       classificationHidden: true,
+      balanceSource,
     };
   }
 }

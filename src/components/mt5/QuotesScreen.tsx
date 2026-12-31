@@ -525,10 +525,16 @@ export const QuotesScreen: React.FC = () => {
                           <span className="inline-block w-3 h-2 border-y border-x border-current rounded-[1px] opacity-75" />
                           <span>{q.spread}</span>
                         </span>
+                        {q.marketClosed && (
+                          <span className="text-[10px] font-medium text-amber-500">Market closed</span>
+                        )}
                       </div>
                     ) : (
-                      <div className="text-[11px] text-slate-400 dark:text-[#8E9299] truncate">
-                        {spec.description}
+                      <div className="flex items-center gap-1.5 text-[11px] text-slate-400 dark:text-[#8E9299] truncate">
+                        <span className="truncate">{spec.description}</span>
+                        {q.marketClosed && (
+                          <span className="shrink-0 text-[10px] font-medium text-amber-500">Market closed</span>
+                        )}
                       </div>
                     )}
                   </div>

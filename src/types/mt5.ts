@@ -1,8 +1,38 @@
+export const EULA_POLICY_VERSION = '2026-12-v1';
+
 export type AccountVisibilityMode = 'hide_classification' | 'show_actual';
 export type AccountClassification = 'demo' | 'real';
 export type AdapterType = 'metaapi' | 'oanda' | 'alpaca' | 'paper_clearing' | 'trade_deriv_cfd';
 export type TradingPlatform = 'mt4' | 'mt5';
 export type ExecutionEngine = 'METAAPI_G1' | 'WINDOWS_VPS' | 'NONE';
+
+export type BalanceSource =
+  | 'trade_deriv_authoritative'
+  | 'trade_deriv_sso'
+  | 'local_unsynced_zero'
+  | 'stale_cached'
+  | 'broker_adapter'
+  | 'paper_clearing';
+
+export interface SyncDiagnostics {
+  accountId: string;
+  accountNumber: string;
+  accountRef: string | null;
+  cfdAccountId: string | null;
+  serverName: string;
+  serverRegion: string | null;
+  balanceSource: BalanceSource;
+  balance: number;
+  currency: string;
+  lastSyncedAt: string | null;
+  walletSyncedAt: string | null;
+  isPlaceholderAccountNumber: boolean;
+  totalHydratedAccounts?: number;
+  fundedAccountId?: string | null;
+  syncStatus?: string;
+  demoProvisioned?: boolean;
+  summary: string | null;
+}
 
 export interface UserPreferences {
   theme?: 'light' | 'dark' | 'system' | 'pure_black';
@@ -27,6 +57,8 @@ export interface UserPreferences {
   alwaysOnDisplay?: boolean;
   lockScreen?: boolean;
   mql5Login?: string | null;
+  eulaAcceptedVersion?: string | null;
+  eulaAcceptedAt?: string | null;
 }
 
 export interface UserProfile {
@@ -106,11 +138,15 @@ export interface TradingAccountClient {
   isActive: boolean;
   isSelected: boolean;
   lastSyncedAt: string;
+  balanceSource?: BalanceSource;
 }
 
 export interface ExecutionDiagnostics {
   accountId: string;
   accountNumber: string;
+  accountRef?: string | null;
+  cfdAccountId?: string | null;
+  balanceSource?: BalanceSource;
   adapterType: AdapterType;
   connectionStatus: 'connected' | 'disconnected' | 'error' | 'connecting';
   executionEngine: ExecutionEngine;
@@ -204,6 +240,7 @@ export interface LiveQuoteClient {
   timestamp: string;
   direction: 'up' | 'down' | 'flat';
   feedSource: string;
+  marketClosed?: boolean;
 }
 
 export interface CandleBarClient {

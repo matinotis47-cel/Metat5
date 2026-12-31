@@ -868,6 +868,8 @@ export interface AuthoritativeCfdAccountSnapshot {
   realizedPnl?: number;
   email?: string;
   fullName?: string;
+  accountName?: string;
+  label?: string;
   serverName?: string;
   serverRegion?: string;
   marginMode?: string;
@@ -889,6 +891,7 @@ export interface RedeemedSsoCodeResult {
   metat5AccountRef?: string;
   cfdAccountId?: string;
   accountNumber?: string;
+  accountName?: string;
   serverName?: string;
   serverRegion?: string;
   marginMode?: string;
@@ -901,10 +904,270 @@ export interface RedeemedSsoCodeResult {
   marginLevel?: number;
   withdrawableAmount?: number;
   marginReserved?: number;
+  accounts?: AuthoritativeCfdAccountSnapshot[];
   issuer: string | null;
   audience: string | null;
   expiresAt: string;
   stateEcho?: string | null;
+}
+
+function parseSingleAccountSnapshot(
+  data: Record<string, any>,
+  root: Record<string, any>,
+  fallbackExternalUserId: string
+): AuthoritativeCfdAccountSnapshot | null {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const rawBal =
+    data.allocatedBalance ??
+    data.allocated_balance ??
+    data.cfdBalance ??
+    data.cfd_balance ??
+    data.balance;
+  const numericBal = Number(rawBal);
+  if (rawBal === undefined || rawBal === null || rawBal === '' || !Number.isFinite(numericBal) || numericBal < 0) {
+    return null;
+  }
+
+  const numOpt = (v: unknown): number | undefined => {
+    const n = readOptionalFiniteNumber(v);
+    return n !== undefined ? Number(n.toFixed(2)) : undefined;
+  };
+
+  const wallet =
+    root.wallet && typeof root.wallet === 'object' && !Array.isArray(root.wallet)
+      ? root.wallet
+      : data.wallet && typeof data.wallet === 'object' && !Array.isArray(data.wallet)
+        ? data.wallet
+        : undefined;
+
+  const resolvedExtUserId = String(
+    data.externalUserId ??
+      data.external_user_id ??
+      data.userId ??
+      data.user_id ??
+      root.externalUserId ??
+      root.external_user_id ??
+      fallbackExternalUserId
+  ).trim();
+
+  const rawAccountRefCandidate = readOptionalString(
+    data.metat5AccountRef ??
+      data.metat5_account_ref ??
+      data.accountRef ??
+      data.account_ref ??
+      (data === root ? root.metat5AccountRef ?? root.metat5_account_ref ?? root.accountRef ?? root.account_ref : undefined)
+  );
+  const accountRefCheck = rawAccountRefCandidate
+    ? validateMetat5AccountRef(rawAccountRefCandidate, { externalUserId: resolvedExtUserId })
+    : null;
+  const rawAccountRef = accountRefCheck && accountRefCheck.ok ? accountRefCheck.value : undefined;
+
+  const rawEnvText = String(
+    data.accountEnv ?? data.account_env ?? data.accountType ?? data.account_type ?? ''
+  )
+    .trim()
+    .toLowerCase();
+  const rawIsVirtual =
+    typeof data.isVirtual === 'boolean'
+      ? data.isVirtual
+      : typeof data.is_virtual === 'boolean'
+        ? data.is_virtual
+        : rawEnvText === 'demo' || rawEnvText === 'virtual'
+          ? true
+          : rawEnvText === 'real' || rawEnvText === 'live'
+            ? false
+            : undefined;
+  const accountEnv: 'real' | 'demo' | undefined =
+    rawIsVirtual === true ? 'demo' : rawIsVirtual === false ? 'real' : undefined;
+
+  const rawLeverage = numOpt(data.leverage ?? root.leverage);
+  const accountLabel = readOptionalString(
+    data.accountName ??
+      data.account_name ??
+      data.label ??
+      data.displayName ??
+      data.display_name ??
+      data.title ??
+      data.name
+  );
+
+  return {
+    externalUserId: resolvedExtUserId || fallbackExternalUserId,
+    customerRef: readOptionalString(
+      data.customerRef ??
+        data.customer_ref ??
+        root.customerRef ??
+        root.customer_ref ??
+        data.externalUserId ??
+        data.external_user_id ??
+        fallbackExternalUserId
+    ),
+    accountRef: rawAccountRef,
+    metat5AccountRef: rawAccountRef,
+    cfdAccountId: readOptionalString(
+      data.cfdAccountId ??
+        data.cfd_account_id ??
+        (data === root ? root.cfdAccountId ?? root.cfd_account_id : undefined)
+    ),
+    accountNumber: readOptionalString(
+      data.accountNumber ??
+        data.account_number ??
+        data.login ??
+        (data === root ? root.accountNumber ?? root.account_number : undefined)
+    ),
+    walletAccountRef: readOptionalString(
+      wallet?.accountRef ??
+        wallet?.account_ref ??
+        wallet?.id ??
+        data.walletAccountRef ??
+        data.wallet_account_ref ??
+        root.walletAccountRef ??
+        root.wallet_account_ref
+    ),
+    walletBalance: numOpt(
+      wallet?.availableBalance ??
+        wallet?.available_balance ??
+        wallet?.balance ??
+        data.walletBalance ??
+        data.wallet_balance ??
+        root.walletBalance ??
+        root.wallet_balance
+    ),
+    currency: String(data.currency ?? root.currency ?? 'USD').toUpperCase().slice(0, 8),
+    allocatedBalance: Number(numericBal.toFixed(2)),
+    availableBalance: numOpt(data.availableBalance ?? data.available_balance),
+    reservedMargin: numOpt(data.reservedMargin ?? data.reserved_margin),
+    usedMargin: numOpt(data.usedMargin ?? data.used_margin ?? data.margin),
+    freeMargin: numOpt(data.freeMargin ?? data.free_margin),
+    equity: numOpt(data.equity),
+    marginLevel: numOpt(data.marginLevel ?? data.margin_level),
+    floatingPnl: numOpt(data.floatingPnl ?? data.floating_pnl),
+    realizedPnl: numOpt(data.realizedPnl ?? data.realized_pnl),
+    email: readOptionalString(data.email ?? root.email),
+    fullName: readOptionalString(data.fullName ?? data.full_name ?? root.fullName ?? root.full_name),
+    accountName: accountLabel,
+    label: accountLabel,
+    serverName: readOptionalString(
+      data.serverName ??
+        data.server_name ??
+        data.server ??
+        (data === root ? root.serverName ?? root.server_name ?? root.server : undefined)
+    ),
+    serverRegion: readOptionalString(
+      data.serverRegion ??
+        data.server_region ??
+        data.accessServer ??
+        data.access_server ??
+        data.region ??
+        root.serverRegion ??
+        root.server_region ??
+        root.region
+    ),
+    marginMode: readOptionalString(data.marginMode ?? data.margin_mode ?? root.marginMode ?? root.margin_mode),
+    isVirtual: rawIsVirtual,
+    accountEnv,
+    status: readOptionalString(data.status ?? root.status),
+    leverage:
+      rawLeverage !== undefined && rawLeverage > 0
+        ? Math.max(1, Math.min(2000, Math.floor(rawLeverage)))
+        : undefined,
+    updatedAt: readOptionalString(data.updatedAt ?? data.updated_at ?? root.updatedAt ?? root.updated_at),
+  };
+}
+
+function extractAccountSnapshotsFromPayload(
+  root: Record<string, any>,
+  fallbackExternalUserId: string
+): AuthoritativeCfdAccountSnapshot[] {
+  if (!root || typeof root !== 'object') return [];
+  const rawList: Array<Record<string, any>> = [];
+  const pushArray = (arr: unknown) => {
+    if (!Array.isArray(arr)) return;
+    for (const item of arr) {
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        rawList.push(item as Record<string, any>);
+      }
+    }
+  };
+  pushArray(root.accounts);
+  pushArray(root.cfdAccounts);
+  pushArray(root.cfd_accounts);
+  if (root.data && typeof root.data === 'object' && !Array.isArray(root.data)) {
+    pushArray(root.data.accounts);
+    pushArray(root.data.cfdAccounts);
+    pushArray(root.data.cfd_accounts);
+  }
+  const singleCandidates = [
+    root.snapshot,
+    root.primaryAccount,
+    root.primary_account,
+    root.account,
+    root,
+  ];
+  for (const cand of singleCandidates) {
+    if (cand && typeof cand === 'object' && !Array.isArray(cand)) {
+      rawList.push(cand as Record<string, any>);
+    }
+  }
+
+  const parsed: AuthoritativeCfdAccountSnapshot[] = [];
+  const byKey = new Map<string, number>();
+
+  for (const candidate of rawList) {
+    const snap = parseSingleAccountSnapshot(candidate, root, fallbackExternalUserId);
+    if (!snap) continue;
+    const key = snap.metat5AccountRef
+      ? `ref:${snap.metat5AccountRef}`
+      : snap.cfdAccountId
+        ? `cfd:${snap.cfdAccountId}`
+        : snap.accountNumber
+          ? `num:${snap.accountNumber}`
+          : null;
+    if (key && byKey.has(key)) {
+      const idx = byKey.get(key)!;
+      const prev = parsed[idx];
+      parsed[idx] = {
+        ...prev,
+        ...Object.fromEntries(Object.entries(snap).filter(([, v]) => v !== undefined)),
+      };
+      continue;
+    }
+    if (key) byKey.set(key, parsed.length);
+    parsed.push(snap);
+  }
+
+  return parsed;
+}
+
+export function pickBestAccountSnapshot(
+  snapshots: AuthoritativeCfdAccountSnapshot[],
+  preferredAccountRef?: string | null
+): AuthoritativeCfdAccountSnapshot | null {
+  if (snapshots.length === 0) return null;
+  const pref = (preferredAccountRef || '').trim();
+  if (pref) {
+    const matched = snapshots.find(
+      (s) =>
+        s.metat5AccountRef === pref ||
+        s.accountRef === pref ||
+        s.cfdAccountId === pref ||
+        s.accountNumber === pref
+    );
+    if (matched) return matched;
+  }
+  const ranked = [...snapshots].sort((a, b) => {
+    const aReal = a.isVirtual === true || a.accountEnv === 'demo' ? 0 : 1;
+    const bReal = b.isVirtual === true || b.accountEnv === 'demo' ? 0 : 1;
+    if (aReal !== bReal) return bReal - aReal;
+    const aFunded = a.allocatedBalance > 0 ? 1 : 0;
+    const bFunded = b.allocatedBalance > 0 ? 1 : 0;
+    if (aFunded !== bFunded) return bFunded - aFunded;
+    const aRef = a.metat5AccountRef ? 1 : 0;
+    const bRef = b.metat5AccountRef ? 1 : 0;
+    if (aRef !== bRef) return bRef - aRef;
+    return b.allocatedBalance - a.allocatedBalance;
+  });
+  return ranked[0] ?? null;
 }
 
 type S2SResult<T> =
@@ -1582,30 +1845,103 @@ class TradeDerivS2SClient {
     const marginLevel = round2(
       acctObj.marginLevel ?? acctObj.margin_level ?? d.marginLevel ?? d.margin_level
     );
+    const parsedAccounts = extractAccountSnapshotsFromPayload(d, externalUserId);
+    const primaryFromList = pickBestAccountSnapshot(
+      parsedAccounts,
+      allocatedBalance !== undefined && allocatedBalance > 0 ? validMetat5Ref : undefined
+    );
+    const usePrimaryFromList =
+      primaryFromList &&
+      ((allocatedBalance === undefined || allocatedBalance === 0) && primaryFromList.allocatedBalance > 0 ||
+        !validMetat5Ref && Boolean(primaryFromList.metat5AccountRef));
+
+    const resolvedPrimaryRef = usePrimaryFromList
+      ? primaryFromList.metat5AccountRef ?? validMetat5Ref
+      : validMetat5Ref ?? primaryFromList?.metat5AccountRef;
+    const resolvedCfdAccountId = usePrimaryFromList
+      ? primaryFromList.cfdAccountId ?? cfdAccountId
+      : cfdAccountId ?? primaryFromList?.cfdAccountId;
+    const resolvedAccountNumber = usePrimaryFromList
+      ? primaryFromList.accountNumber ?? accountNumber
+      : accountNumber ?? primaryFromList?.accountNumber;
+    const resolvedAccountName = usePrimaryFromList
+      ? primaryFromList.accountName ?? readOptionalString(acctObj.accountName ?? acctObj.account_name ?? acctObj.label)
+      : readOptionalString(acctObj.accountName ?? acctObj.account_name ?? acctObj.label) ?? primaryFromList?.accountName;
+    const resolvedServerName = usePrimaryFromList
+      ? primaryFromList.serverName ?? serverName
+      : serverName ?? primaryFromList?.serverName;
+    const resolvedServerRegion = usePrimaryFromList
+      ? primaryFromList.serverRegion ?? serverRegion
+      : serverRegion ?? primaryFromList?.serverRegion;
+    const resolvedMarginMode = usePrimaryFromList
+      ? primaryFromList.marginMode ?? marginMode
+      : marginMode ?? primaryFromList?.marginMode;
+    const resolvedAccountEnv = usePrimaryFromList
+      ? primaryFromList.accountEnv ?? accountEnv
+      : accountEnv ?? primaryFromList?.accountEnv;
+    const resolvedIsVirtual = usePrimaryFromList
+      ? primaryFromList.isVirtual ?? rawIsVirtual
+      : rawIsVirtual ?? primaryFromList?.isVirtual;
+    const resolvedCurrency = usePrimaryFromList
+      ? primaryFromList.currency ?? (currencyRaw ? currencyRaw.toUpperCase().slice(0, 8) : undefined)
+      : (currencyRaw ? currencyRaw.toUpperCase().slice(0, 8) : undefined) ?? primaryFromList?.currency;
+    const resolvedLeverage = usePrimaryFromList
+      ? primaryFromList.leverage ?? (rawLeverage !== undefined && rawLeverage > 0 ? Math.min(2000, Math.floor(rawLeverage)) : undefined)
+      : (rawLeverage !== undefined && rawLeverage > 0 ? Math.min(2000, Math.floor(rawLeverage)) : undefined) ?? primaryFromList?.leverage;
+    const resolvedBalance = usePrimaryFromList
+      ? primaryFromList.allocatedBalance
+      : allocatedBalance !== undefined && allocatedBalance >= 0
+        ? allocatedBalance
+        : primaryFromList?.allocatedBalance;
+    const resolvedEquity = usePrimaryFromList
+      ? primaryFromList.equity ?? primaryFromList.allocatedBalance
+      : equity ?? primaryFromList?.equity;
+    const resolvedMargin = usePrimaryFromList
+      ? primaryFromList.usedMargin ?? primaryFromList.reservedMargin ?? (margin !== undefined && margin >= 0 ? margin : undefined)
+      : margin !== undefined && margin >= 0 ? margin : primaryFromList?.usedMargin;
+    const resolvedFreeMargin = usePrimaryFromList
+      ? primaryFromList.freeMargin ?? primaryFromList.availableBalance ?? freeMargin
+      : freeMargin ?? primaryFromList?.freeMargin;
+    const resolvedMarginLevel = usePrimaryFromList
+      ? primaryFromList.marginLevel ?? marginLevel
+      : marginLevel ?? primaryFromList?.marginLevel;
+    const resolvedWithdrawable = usePrimaryFromList
+      ? primaryFromList.availableBalance ?? primaryFromList.freeMargin ?? withdrawableAmount
+      : withdrawableAmount !== undefined && withdrawableAmount >= 0
+        ? withdrawableAmount
+        : primaryFromList?.availableBalance;
+    const resolvedMarginReserved = usePrimaryFromList
+      ? primaryFromList.reservedMargin ?? primaryFromList.usedMargin ?? marginReserved
+      : marginReserved !== undefined && marginReserved >= 0
+        ? marginReserved
+        : primaryFromList?.reservedMargin;
 
     return {
       ok: true,
       externalUserId,
       email,
       fullName,
-      currency: currencyRaw ? currencyRaw.toUpperCase().slice(0, 8) : undefined,
-      leverage: rawLeverage !== undefined && rawLeverage > 0 ? Math.min(2000, Math.floor(rawLeverage)) : undefined,
-      accountRef: validMetat5Ref,
-      metat5AccountRef: validMetat5Ref,
-      cfdAccountId,
-      accountNumber,
-      serverName,
-      serverRegion,
-      marginMode,
-      isVirtual: rawIsVirtual ?? (accountEnv === 'demo' ? true : accountEnv === 'real' ? false : undefined),
-      accountEnv,
-      allocatedBalance: allocatedBalance !== undefined && allocatedBalance >= 0 ? allocatedBalance : undefined,
-      equity,
-      margin: margin !== undefined && margin >= 0 ? margin : undefined,
-      freeMargin,
-      marginLevel,
-      withdrawableAmount: withdrawableAmount !== undefined && withdrawableAmount >= 0 ? withdrawableAmount : undefined,
-      marginReserved: marginReserved !== undefined && marginReserved >= 0 ? marginReserved : undefined,
+      currency: resolvedCurrency,
+      leverage: resolvedLeverage,
+      accountRef: resolvedPrimaryRef,
+      metat5AccountRef: resolvedPrimaryRef,
+      cfdAccountId: resolvedCfdAccountId,
+      accountNumber: resolvedAccountNumber,
+      accountName: resolvedAccountName,
+      serverName: resolvedServerName,
+      serverRegion: resolvedServerRegion,
+      marginMode: resolvedMarginMode,
+      isVirtual:
+        resolvedIsVirtual ?? (resolvedAccountEnv === 'demo' ? true : resolvedAccountEnv === 'real' ? false : undefined),
+      accountEnv: resolvedAccountEnv,
+      allocatedBalance: resolvedBalance,
+      equity: resolvedEquity,
+      margin: resolvedMargin,
+      freeMargin: resolvedFreeMargin,
+      marginLevel: resolvedMarginLevel,
+      withdrawableAmount: resolvedWithdrawable,
+      marginReserved: resolvedMarginReserved,
+      accounts: parsedAccounts.length > 0 ? parsedAccounts : undefined,
       issuer: claimIssuer,
       audience: audList.length > 0 ? audList.join(',') : null,
       expiresAt: expiresAtIso,
@@ -1690,6 +2026,44 @@ class TradeDerivS2SClient {
   }
 
   /**
+   * Fetches all authoritative CFD account snapshots for an externalUserId
+   * (GET /api/integrations/metat5/accounts/by-user/:externalUserId).
+   * Fails closed if no valid numeric CFD balance is present. Never fabricates balances.
+   */
+  public async fetchAuthoritativeCfdAccounts(
+    externalUserId: string,
+    preferredAccountRef?: string
+  ): Promise<
+    | {
+        ok: true;
+        configured: true;
+        accounts: AuthoritativeCfdAccountSnapshot[];
+        primary: AuthoritativeCfdAccountSnapshot;
+      }
+    | { ok: false; configured: boolean; status: number; error: string }
+  > {
+    const path = fillPath(getTradeDerivS2SConfig().balancePath, { externalUserId });
+    const result = await this.request<Record<string, any>>({
+      method: 'GET',
+      path,
+    });
+    if (!result.ok) {
+      return { ok: false, configured: result.configured, status: result.status, error: result.error };
+    }
+    const snapshots = extractAccountSnapshotsFromPayload(result.data, externalUserId);
+    const primary = pickBestAccountSnapshot(snapshots, preferredAccountRef);
+    if (!primary || snapshots.length === 0) {
+      return {
+        ok: false,
+        configured: true,
+        status: 502,
+        error: 'TRADE DERIV response missing valid numeric CFD balance.',
+      };
+    }
+    return { ok: true, configured: true, accounts: snapshots, primary };
+  }
+
+  /**
    * Fetches authoritative CFD account snapshot by externalUserId
    * (GET /api/integrations/metat5/accounts/by-user/:externalUserId)
    * or by accountRef snapshot when provided. Never fabricates balances.
@@ -1698,7 +2072,12 @@ class TradeDerivS2SClient {
     externalUserId: string,
     accountRef?: string
   ): Promise<
-    | { ok: true; configured: true; snapshot: AuthoritativeCfdAccountSnapshot }
+    | {
+        ok: true;
+        configured: true;
+        snapshot: AuthoritativeCfdAccountSnapshot;
+        accounts?: AuthoritativeCfdAccountSnapshot[];
+      }
     | { ok: false; configured: boolean; status: number; error: string }
   > {
     const path = accountRef
@@ -1714,24 +2093,9 @@ class TradeDerivS2SClient {
       return { ok: false, configured: result.configured, status: result.status, error: result.error };
     }
 
-    const root = result.data;
-    const data =
-      root.snapshot && typeof root.snapshot === 'object'
-        ? root.snapshot
-        : root.primaryAccount && typeof root.primaryAccount === 'object'
-          ? root.primaryAccount
-          : root.account && typeof root.account === 'object'
-            ? root.account
-            : root;
-
-    const rawBal =
-      data.allocatedBalance ??
-      data.allocated_balance ??
-      data.cfdBalance ??
-      data.cfd_balance ??
-      data.balance;
-    const numericBal = Number(rawBal);
-    if (!Number.isFinite(numericBal) || numericBal < 0) {
+    const snapshots = extractAccountSnapshotsFromPayload(result.data, externalUserId);
+    const selected = pickBestAccountSnapshot(snapshots, accountRef);
+    if (!selected) {
       return {
         ok: false,
         configured: true,
@@ -1740,131 +2104,11 @@ class TradeDerivS2SClient {
       };
     }
 
-    const numOpt = (v: unknown): number | undefined => {
-      const n = readOptionalFiniteNumber(v);
-      return n !== undefined ? Number(n.toFixed(2)) : undefined;
-    };
-
-    const wallet =
-      root.wallet && typeof root.wallet === 'object'
-        ? root.wallet
-        : data.wallet && typeof data.wallet === 'object'
-          ? data.wallet
-          : undefined;
-    const rawAccountRefCandidate = readOptionalString(
-      data.metat5AccountRef ??
-        data.metat5_account_ref ??
-        data.accountRef ??
-        data.account_ref ??
-        root.metat5AccountRef ??
-        root.metat5_account_ref ??
-        root.accountRef ??
-        root.account_ref
-    );
-    const resolvedExtUserId = String(
-      data.externalUserId ??
-        data.external_user_id ??
-        data.userId ??
-        root.externalUserId ??
-        externalUserId
-    );
-    const accountRefCheck = rawAccountRefCandidate
-      ? validateMetat5AccountRef(rawAccountRefCandidate, { externalUserId: resolvedExtUserId })
-      : null;
-    const rawAccountRef = accountRefCheck && accountRefCheck.ok ? accountRefCheck.value : undefined;
-    const rawIsVirtual =
-      typeof data.isVirtual === 'boolean'
-        ? data.isVirtual
-        : typeof data.is_virtual === 'boolean'
-          ? data.is_virtual
-          : String(data.accountEnv ?? data.account_env ?? data.accountType ?? data.account_type ?? '').toLowerCase() === 'demo'
-            ? true
-            : String(data.accountEnv ?? data.account_env ?? data.accountType ?? data.account_type ?? '').toLowerCase() === 'real'
-              ? false
-              : undefined;
-    const accountEnv: 'real' | 'demo' | undefined =
-      rawIsVirtual === true ? 'demo' : rawIsVirtual === false ? 'real' : undefined;
-
     return {
       ok: true,
       configured: true,
-      snapshot: {
-        externalUserId: String(
-          data.externalUserId ??
-            data.external_user_id ??
-            data.userId ??
-            root.externalUserId ??
-            externalUserId
-        ),
-        customerRef: readOptionalString(
-          data.customerRef ??
-            data.customer_ref ??
-            root.customerRef ??
-            root.customer_ref ??
-            data.externalUserId ??
-            data.external_user_id ??
-            externalUserId
-        ),
-        accountRef: rawAccountRef,
-        metat5AccountRef: rawAccountRef,
-        cfdAccountId: readOptionalString(
-          data.cfdAccountId ?? data.cfd_account_id ?? root.cfdAccountId ?? root.cfd_account_id
-        ),
-        accountNumber: readOptionalString(
-          data.accountNumber ?? data.account_number ?? data.login ?? root.accountNumber ?? root.account_number
-        ),
-        walletAccountRef: readOptionalString(
-          wallet?.accountRef ??
-            wallet?.account_ref ??
-            wallet?.id ??
-            data.walletAccountRef ??
-            data.wallet_account_ref ??
-            root.walletAccountRef ??
-            root.wallet_account_ref
-        ),
-        walletBalance: numOpt(
-          wallet?.availableBalance ??
-            wallet?.available_balance ??
-            wallet?.balance ??
-            data.walletBalance ??
-            data.wallet_balance ??
-            root.walletBalance ??
-            root.wallet_balance
-        ),
-        currency: String(data.currency ?? root.currency ?? 'USD').toUpperCase().slice(0, 8),
-        allocatedBalance: Number(numericBal.toFixed(2)),
-        availableBalance: numOpt(data.availableBalance ?? data.available_balance),
-        reservedMargin: numOpt(data.reservedMargin ?? data.reserved_margin),
-        usedMargin: numOpt(data.usedMargin ?? data.used_margin ?? data.margin),
-        freeMargin: numOpt(data.freeMargin ?? data.free_margin),
-        equity: numOpt(data.equity),
-        marginLevel: numOpt(data.marginLevel ?? data.margin_level),
-        floatingPnl: numOpt(data.floatingPnl ?? data.floating_pnl),
-        realizedPnl: numOpt(data.realizedPnl ?? data.realized_pnl),
-        email: readOptionalString(data.email ?? root.email),
-        fullName: readOptionalString(data.fullName ?? data.full_name ?? root.fullName ?? root.full_name),
-        serverName: readOptionalString(
-          data.serverName ?? data.server_name ?? data.server ?? root.serverName ?? root.server
-        ),
-        serverRegion: readOptionalString(
-          data.serverRegion ??
-            data.server_region ??
-            data.accessServer ??
-            data.access_server ??
-            data.region ??
-            root.serverRegion ??
-            root.region
-        ),
-        marginMode: readOptionalString(data.marginMode ?? data.margin_mode ?? root.marginMode),
-        isVirtual: rawIsVirtual,
-        accountEnv,
-        status: readOptionalString(data.status ?? root.status),
-        leverage:
-          numOpt(data.leverage) !== undefined
-            ? Math.max(1, Math.min(2000, Math.floor(numOpt(data.leverage)!)))
-            : undefined,
-        updatedAt: readOptionalString(data.updatedAt ?? data.updated_at ?? root.updatedAt),
-      },
+      snapshot: selected,
+      accounts: snapshots.length > 0 ? snapshots : undefined,
     };
   }
 

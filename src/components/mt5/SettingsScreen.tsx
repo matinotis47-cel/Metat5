@@ -35,6 +35,8 @@ const Mt5Checkbox: React.FC<{
 export const SettingsScreen: React.FC = () => {
   const {
     user,
+    activeAccount,
+    setAccountManagerOpen,
     metaquotesId,
     settingsView,
     setSettingsView,
@@ -367,6 +369,39 @@ export const SettingsScreen: React.FC = () => {
       </header>
 
       <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-white/10 max-w-2xl w-full mx-auto">
+        {activeAccount && (
+          <section>
+            <button
+              type="button"
+              onClick={() => setAccountManagerOpen(true)}
+              className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left"
+            >
+              <div className="min-w-0">
+                <div className="text-[14px] font-semibold uppercase truncate">
+                  {user?.fullName || activeAccount.accountName}
+                </div>
+                <div className="text-[12px] text-[#2196F3] font-medium truncate">
+                  {activeAccount.adapterType === 'trade_deriv_cfd'
+                    ? 'DERIV SVG LLC'
+                    : activeAccount.brokerCompany || activeAccount.brokerName}{' '}
+                  · {activeAccount.serverName}
+                </div>
+                <div className="text-[11px] text-[#8E9299] font-mono-num truncate">
+                  {activeAccount.accountNumber}
+                  {activeAccount.metat5AccountRef
+                    ? ` · ${activeAccount.metat5AccountRef}`
+                    : activeAccount.cfdAccountId
+                      ? ` · ${activeAccount.cfdAccountId}`
+                      : ''}
+                  {' · '}
+                  {activeAccount.balance.toFixed(2)} {activeAccount.currency}
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-[#8E9299] shrink-0" />
+            </button>
+          </section>
+        )}
+
         {/* GENERAL */}
         <section className="divide-y divide-slate-100 dark:divide-white/10">
           <button

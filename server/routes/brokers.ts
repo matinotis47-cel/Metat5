@@ -355,7 +355,7 @@ brokersRouter.post(
       if (account.adapterType === 'trade_deriv_cfd') {
         res.status(403).json({
           error:
-            'Authoritative TRADE DERIV CFD accounts cannot be reset to demo funds. Funds are managed exclusively via TRADE DERIV allocations and withdrawals.',
+            'Authoritative DERIV SVG LLC CFD accounts cannot be reset to demo funds. Funds are managed exclusively via DERIV SVG LLC allocations and withdrawals.',
         });
         return;
       }
@@ -421,70 +421,131 @@ brokersRouter.post('/accounts/:id/sync', requireAuth, async (req: AuthenticatedR
       res.status(404).json({ error: 'Trading account not found' });
       return;
     }
-    if (account.adapterType === 'trade_deriv_cfd' && account.tradeDerivUserId) {
+    const owner = await store.getUserById(req.auth!.sub);
+    const resolvedExtUserId =
+      account.tradeDerivUserId ?? owner?.externalUserId ?? null;
+    let hydratedAccountsCount = 0;
+
+    const isDemoCfd =
+      account.adapterType === 'trade_deriv_cfd' &&
+      (account.actualAccountType === 'demo' || /demo/i.test(account.serverName || ''));
+
+    if (account.adapterType === 'trade_deriv_cfd' && isDemoCfd && !account.metat5AccountRef) {
+      const adminSettings = await store.getAdminSettings();
+      const balanceSource = store.deriveBalanceSource(account);
+      res.json({
+        account: store.sanitizeAccountForUser(account, adminSettings.accountClassificationVisibility),
+        connectionStatus: account.connectionStatus,
+        positionsCount: 0,
+        ordersCount: 0,
+        syncedAt: new Date().toISOString(),
+        hydratedAccountsCount: 0,
+        syncStatus: 'not_provisioned',
+        demoProvisioned: false,
+        message: 'Demo CFD account is not yet provisioned on DERIV SVG LLC.',
+        syncDiagnostics: {
+          accountId: account.id,
+          accountNumber: account.accountNumber,
+          accountRef: null,
+          cfdAccountId: account.cfdAccountId ?? null,
+          serverName: account.serverName,
+          serverRegion: account.serverRegion ?? null,
+          balanceSource,
+          balance: account.balance,
+          currency: account.currency,
+          lastSyncedAt: account.lastSyncedAt ?? null,
+          walletSyncedAt: account.walletSyncedAt ?? null,
+          isPlaceholderAccountNumber: /^TD\d+$/i.test(account.accountNumber),
+          syncStatus: 'not_provisioned',
+          demoProvisioned: false,
+        },
+      });
+      return;
+    }
+
+    if (account.adapterType === 'trade_deriv_cfd' && resolvedExtUserId) {
       if (!tradeDerivClient.isConfigured()) {
         if (process.env.NODE_ENV === 'production' || process.env.TRADE_DERIV_EXECUTION_MODE?.trim().toLowerCase() !== 'local_internal') {
           res.status(503).json({
-            error: 'TRADE DERIV integration is not configured (TRADE_DERIV_API_BASE_URL and TRADE_DERIV_S2S_SECRET required).',
+            error: 'DERIV SVG LLC integration is not configured (TRADE_DERIV_API_BASE_URL and TRADE_DERIV_S2S_SECRET required).',
           });
           return;
         }
       } else {
-        const remote = await tradeDerivClient.fetchAuthoritativeCfdAccount(
-          account.tradeDerivUserId,
-          account.metat5AccountRef ?? undefined
+        const remoteMulti = await tradeDerivClient.fetchAuthoritativeCfdAccounts(
+          resolvedExtUserId,
+          account.metat5AccountRef ?? account.cfdAccountId ?? account.accountNumber
         );
-        if (!remote.ok) {
+        if (!remoteMulti.ok) {
+          if (isDemoCfd && (remoteMulti.status === 404 || /not\s*found/i.test(remoteMulti.error || ''))) {
+            const adminSettings = await store.getAdminSettings();
+            const balanceSource = store.deriveBalanceSource(account);
+            res.json({
+              account: store.sanitizeAccountForUser(account, adminSettings.accountClassificationVisibility),
+              connectionStatus: account.connectionStatus,
+              positionsCount: 0,
+              ordersCount: 0,
+              syncedAt: new Date().toISOString(),
+              hydratedAccountsCount: 0,
+              syncStatus: 'not_provisioned',
+              demoProvisioned: false,
+              message: 'Demo CFD account is not yet provisioned on DERIV SVG LLC.',
+              syncDiagnostics: {
+                accountId: account.id,
+                accountNumber: account.accountNumber,
+                accountRef: account.metat5AccountRef ?? null,
+                cfdAccountId: account.cfdAccountId ?? null,
+                serverName: account.serverName,
+                serverRegion: account.serverRegion ?? null,
+                balanceSource,
+                balance: account.balance,
+                currency: account.currency,
+                lastSyncedAt: account.lastSyncedAt ?? null,
+                walletSyncedAt: account.walletSyncedAt ?? null,
+                isPlaceholderAccountNumber: /^TD\d+$/i.test(account.accountNumber),
+                syncStatus: 'not_provisioned',
+                demoProvisioned: false,
+              },
+            });
+            return;
+          }
           if (account.connectionStatus === 'connecting') {
             await store.updateAccount(account.id, { connectionStatus: 'error' });
           }
-          const status = remote.status >= 400 && remote.status < 600 ? remote.status : 502;
+          const status = remoteMulti.status >= 400 && remoteMulti.status < 600 ? remoteMulti.status : 502;
           res.status(status).json({
-            error: `TRADE DERIV account sync failed: ${remote.error}`,
+            error: `DERIV SVG LLC account sync failed: ${remoteMulti.error}`,
             connectionStatus: account.connectionStatus === 'connecting' ? 'error' : account.connectionStatus,
             syncStatus: 'error',
-            syncError: remote.error,
+            syncError: remoteMulti.error,
           });
           return;
         }
-        const snap = remote.snapshot;
-        await store.syncTradeDerivAccountSnapshot({
-          accountId: account.id,
-          externalUserId: account.tradeDerivUserId,
-          metat5AccountRef: snap.metat5AccountRef ?? snap.accountRef,
-          cfdAccountId: snap.cfdAccountId,
-          accountNumber: snap.accountNumber,
-          fullName: snap.fullName,
-          serverName: snap.serverName,
-          serverRegion: snap.serverRegion,
-          marginMode: snap.marginMode,
-          accountEnv: snap.accountEnv,
-          currency: snap.currency,
-          leverage: snap.leverage,
-          balance: snap.allocatedBalance,
-          equity: snap.equity,
-          margin: snap.usedMargin ?? snap.reservedMargin,
-          freeMargin: snap.freeMargin ?? snap.availableBalance,
-          marginLevel: snap.marginLevel,
-          withdrawableAmount: snap.availableBalance ?? snap.freeMargin,
-          marginReserved: snap.reservedMargin ?? snap.usedMargin,
-          connectionStatus: 'connected',
+        const syncedMulti = await store.syncTradeDerivAccountsForUser({
+          userId: req.auth!.sub,
+          externalUserId: resolvedExtUserId,
+          displayName: owner?.fullName ?? account.accountName,
+          snapshots: remoteMulti.accounts,
+          preferredAccountRef: account.metat5AccountRef ?? account.cfdAccountId ?? undefined,
+          reconciliationStatus: 'reconciled',
         });
+        hydratedAccountsCount = syncedMulti.accounts.length;
         await store.computeAccountReconciliation({
-          externalUserId: account.tradeDerivUserId,
-          authoritativeBalance: snap.allocatedBalance,
+          externalUserId: resolvedExtUserId,
+          authoritativeBalance: remoteMulti.primary.allocatedBalance,
         });
       }
     }
     const fresh = (await store.getAccountById(account.id)) ?? account;
     const syncRes = await syncBrokerAccountSnapshot(fresh);
     const adminSettings = await store.getAdminSettings();
+    const balanceSource = store.deriveBalanceSource(syncRes.account);
     await store.createJournalLog({
       userId: req.auth!.sub,
       accountId: account.id,
       source: 'Network',
       level: 'info',
-      message: `Synchronized #${account.accountNumber} (${account.adapterType}): ${syncRes.positionsCount} positions, ${syncRes.ordersCount} pending orders`,
+      message: `Synchronized #${syncRes.account.accountNumber} (${syncRes.account.adapterType}, ${balanceSource}): ${syncRes.account.balance.toFixed(2)} ${syncRes.account.currency}, ${syncRes.positionsCount} positions, ${syncRes.ordersCount} pending orders`,
     });
     res.json({
       account: store.sanitizeAccountForUser(
@@ -495,6 +556,21 @@ brokersRouter.post('/accounts/:id/sync', requireAuth, async (req: AuthenticatedR
       positionsCount: syncRes.positionsCount,
       ordersCount: syncRes.ordersCount,
       syncedAt: syncRes.syncedAt,
+      hydratedAccountsCount,
+      syncDiagnostics: {
+        accountId: syncRes.account.id,
+        accountNumber: syncRes.account.accountNumber,
+        accountRef: syncRes.account.metat5AccountRef ?? null,
+        cfdAccountId: syncRes.account.cfdAccountId ?? null,
+        serverName: syncRes.account.serverName,
+        serverRegion: syncRes.account.serverRegion ?? null,
+        balanceSource,
+        balance: syncRes.account.balance,
+        currency: syncRes.account.currency,
+        lastSyncedAt: syncRes.account.lastSyncedAt ?? syncRes.syncedAt,
+        walletSyncedAt: syncRes.account.walletSyncedAt ?? null,
+        isPlaceholderAccountNumber: /^TD\d+$/i.test(syncRes.account.accountNumber),
+      },
     });
   } catch (err: any) {
     res.status(400).json({ error: err?.message || 'Failed to synchronize trading account.' });

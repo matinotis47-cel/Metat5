@@ -13,6 +13,8 @@ import type { PositionClient } from '../../types/mt5';
 export const TradeScreen: React.FC = () => {
   const {
     activeAccount,
+    syncDiagnostics,
+    syncStale,
     positions,
     orders,
     quotes,
@@ -75,10 +77,26 @@ export const TradeScreen: React.FC = () => {
     [livePositions]
   );
 
-  const liveEquity = activeAccount ? activeAccount.balance + activeAccount.credit + totalFloating : 0;
-  const liveFreeMargin = activeAccount ? liveEquity - activeAccount.margin : 0;
-  const liveMarginLevel =
-    activeAccount && activeAccount.margin > 0 ? (liveEquity / activeAccount.margin) * 100 : 0;
+  const useAuthoritativeMetrics = Boolean(
+    activeAccount && livePositions.length === 0 && activeAccount.walletSyncedAt
+  );
+  const liveEquity = activeAccount
+    ? useAuthoritativeMetrics
+      ? activeAccount.equity
+      : activeAccount.balance + activeAccount.credit + totalFloating
+    : 0;
+  const liveFreeMargin = activeAccount
+    ? useAuthoritativeMetrics
+      ? activeAccount.freeMargin
+      : liveEquity - activeAccount.margin
+    : 0;
+  const liveMarginLevel = activeAccount
+    ? useAuthoritativeMetrics
+      ? activeAccount.marginLevel
+      : activeAccount.margin > 0
+        ? (liveEquity / activeAccount.margin) * 100
+        : 0
+    : 0;
 
   const pendingOrders = useMemo(() => orders.filter((o) => o.status === 'pending'), [orders]);
 
@@ -277,6 +295,53 @@ export const TradeScreen: React.FC = () => {
                 </div>
               ))}
             </div>
+
+            {activeAccount.adapterType === 'trade_deriv_cfd' &&
+              (syncStale ||
+                activeAccount.connectionStatus === 'error' ||
+                activeAccount.connectionStatus === 'connecting') && (
+                <div className="mx-3.5 mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-800 dark:text-amber-200 flex items-center justify-between gap-2">
+                  <span>
+                    {activeAccount.connectionStatus === 'connecting'
+                      ? 'Syncing with DERIV SVG LLC...'
+                      : 'Syncing / Stale — showing last synced broker balance'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void refreshTradingState()}
+                    className="shrink-0 font-semibold text-[#2196F3]"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+
+            {activeAccount.adapterType === 'trade_deriv_cfd' &&
+              activeAccount.balance <= 0 &&
+              (syncDiagnostics?.isPlaceholderAccountNumber ||
+                !activeAccount.metat5AccountRef ||
+                (syncDiagnostics?.fundedAccountId && syncDiagnostics.fundedAccountId !== activeAccount.id)) && (
+                <div className="mx-3.5 mt-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200 flex items-center justify-between gap-2">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-medium truncate">
+                      {syncDiagnostics?.fundedAccountId && syncDiagnostics.fundedAccountId !== activeAccount.id
+                        ? 'Funded CFD account available'
+                        : 'Account balance not bound to funded CFD ref'}
+                    </div>
+                    <div className="font-mono-num text-[10px] opacity-80 truncate">
+                      ref: {activeAccount.metat5AccountRef ?? 'unbound'} · source:{' '}
+                      {syncDiagnostics?.balanceSource ?? activeAccount.balanceSource ?? 'local_unsynced_zero'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAccountManagerOpen(true)}
+                    className="shrink-0 px-2.5 py-1 rounded-lg bg-[#2196F3] text-white text-[10px] font-semibold"
+                  >
+                    Accounts
+                  </button>
+                </div>
+              )}
 
             {/* Open Positions */}
             {livePositions.length > 0 && (

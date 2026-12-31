@@ -128,7 +128,7 @@ tradeDerivRouter.post('/allocations', requireTradeDerivS2S, async (req, res: Res
       }
       if (!user) {
         res.status(404).json({
-          error: `No METAT5 user linked to TRADE DERIV identity ${body.externalUserId}. Complete SSO login first.`,
+          error: `No METAT5 user linked to DERIV SVG LLC identity ${body.externalUserId}. Complete SSO login first.`,
         });
         return;
       }
@@ -186,7 +186,7 @@ tradeDerivRouter.post('/allocations', requireTradeDerivS2S, async (req, res: Res
         accountId: refreshed.id,
         source: 'Wallet',
         level: 'info',
-        message: `TRADE DERIV CFD allocation credited: +${body.amount.toFixed(2)} ${body.currency.toUpperCase()} (balance: ${refreshed.balance.toFixed(2)} ${refreshed.currency})`,
+        message: `DERIV SVG LLC CFD allocation credited: +${body.amount.toFixed(2)} ${body.currency.toUpperCase()} (balance: ${refreshed.balance.toFixed(2)} ${refreshed.currency})`,
       });
       wsHub.sendToUser(refreshed.userId, { type: 'trade:update', accountId: refreshed.id });
     }
@@ -291,7 +291,7 @@ tradeDerivRouter.post('/withdrawals', requireTradeDerivS2S, async (req, res: Res
         accountId: result.account.id,
         source: 'Wallet',
         level: 'info',
-        message: `TRADE DERIV CFD withdrawal debited: -${body.amount.toFixed(2)} ${body.currency.toUpperCase()} (balance: ${result.account.balance.toFixed(2)} ${result.account.currency})`,
+        message: `DERIV SVG LLC CFD withdrawal debited: -${body.amount.toFixed(2)} ${body.currency.toUpperCase()} (balance: ${result.account.balance.toFixed(2)} ${result.account.currency})`,
       });
       wsHub.sendToUser(result.account.userId, { type: 'trade:update', accountId: result.account.id });
     }

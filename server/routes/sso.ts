@@ -23,7 +23,7 @@ import {
 import { resolveSsoConfig } from '../services/configValidation.ts';
 import { generateId, hashPassword, signToken, verifyToken } from '../services/crypto.ts';
 import { store } from '../services/store.ts';
-import { tradeDerivClient } from '../services/tradeDerivClient.ts';
+import { tradeDerivClient, type AuthoritativeCfdAccountSnapshot } from '../services/tradeDerivClient.ts';
 import { tradeDerivWsClient } from '../services/tradeDerivWsClient.ts';
 import { tradeDerivCfdAdapter } from '../brokers/tradeDerivCfdAdapter.ts';
 
@@ -42,6 +42,7 @@ interface VerifiedExternalIdentity {
   metat5AccountRef?: string;
   cfdAccountId?: string;
   accountNumber?: string;
+  accountName?: string;
   serverName?: string;
   serverRegion?: string;
   marginMode?: string;
@@ -53,6 +54,7 @@ interface VerifiedExternalIdentity {
   marginLevel?: number;
   withdrawableAmount?: number;
   marginReserved?: number;
+  accounts?: AuthoritativeCfdAccountSnapshot[];
 }
 
 const SESSION_TTL_SECONDS = 60 * 60 * 24;
@@ -92,7 +94,7 @@ async function exchangeOidcCodeForIdentity(params: {
 }): Promise<VerifiedExternalIdentity> {
   const cfg = getOidcConfig();
   if (!cfg.configured || !cfg.tokenUrl || !cfg.userInfoUrl) {
-    throw new Error('TRADE DERIV OIDC provider is not configured.');
+    throw new Error('DERIV SVG LLC OIDC provider is not configured.');
   }
 
   const form = new URLSearchParams({
@@ -110,11 +112,11 @@ async function exchangeOidcCodeForIdentity(params: {
     body: form.toString(),
   });
   if (!tokenRes.ok) {
-    throw new Error('TRADE DERIV authorization code exchange failed.');
+    throw new Error('DERIV SVG LLC authorization code exchange failed.');
   }
   const tokenJson = (await tokenRes.json()) as { access_token?: string };
   if (!tokenJson.access_token || typeof tokenJson.access_token !== 'string') {
-    throw new Error('TRADE DERIV token endpoint did not return an access token.');
+    throw new Error('DERIV SVG LLC token endpoint did not return an access token.');
   }
 
   const infoRes = await fetch(cfg.userInfoUrl, {
@@ -124,7 +126,7 @@ async function exchangeOidcCodeForIdentity(params: {
     },
   });
   if (!infoRes.ok) {
-    throw new Error('Failed to fetch user identity from TRADE DERIV.');
+    throw new Error('Failed to fetch user identity from DERIV SVG LLC.');
   }
   const profile = (await infoRes.json()) as {
     sub?: string | number;
@@ -138,12 +140,12 @@ async function exchangeOidcCodeForIdentity(params: {
   const externalUserId = String(profile.sub ?? profile.id ?? '').trim();
   const email = String(profile.email ?? '').trim().toLowerCase();
   if (!externalUserId || !email) {
-    throw new Error('TRADE DERIV identity profile missing required sub/email fields.');
+    throw new Error('DERIV SVG LLC identity profile missing required sub/email fields.');
   }
   const fullName =
     String(profile.name ?? profile.fullName ?? profile.preferred_username ?? '').trim() ||
     email.split('@')[0] ||
-    'TRADE DERIV Trader';
+    'DERIV SVG LLC Trader';
 
   return {
     provider: 'trade_deriv_oidc',
@@ -320,7 +322,7 @@ function verifySignedSsoAssertionDetailed(jwtToken: string): SsoAssertionVerific
         provider: 'trade_deriv_oidc',
         externalUserId,
         email,
-        fullName: String(claims.name ?? '').trim() || email.split('@')[0] || 'TRADE DERIV Trader',
+        fullName: String(claims.name ?? '').trim() || email.split('@')[0] || 'DERIV SVG LLC Trader',
         currency: typeof claims.currency === 'string' ? claims.currency.trim().toUpperCase().slice(0, 8) : undefined,
         leverage: typeof claims.leverage === 'number' && Number.isFinite(claims.leverage) ? claims.leverage : undefined,
         accountRef: claimRef,
@@ -428,7 +430,7 @@ export async function provisionSsoUserAndSession(params: {
         (byEmail.authProvider === 'trade_deriv_oidc' || byEmail.authProvider === 'trade_deriv') &&
         byEmail.externalUserId !== identity.externalUserId
       ) {
-        throw new Error('This email address is already linked to a different TRADE DERIV identity.');
+        throw new Error('This email address is already linked to a different DERIV SVG LLC identity.');
       }
       user =
         (await store.updateUser(byEmail.id, {
@@ -460,9 +462,28 @@ export async function provisionSsoUserAndSession(params: {
     await store.createNotification({
       userId: user.id,
       title: 'Welcome to METAT5 Trading Terminal',
-      body: 'Your TRADE DERIV identity is verified. Your CFD account balance reflects funds allocated to CFDs in TRADE DERIV. Official Deriv account access is disabled; public Deriv data is used strictly for live market prices.',
+      body: 'Your DERIV SVG LLC identity is verified. Your CFD account balance reflects funds allocated to CFDs in DERIV SVG LLC. Official Deriv account access is disabled; public Deriv data is used strictly for live market prices.',
       category: 'system',
     });
+  }
+
+  if (user && (identity.fullName || identity.email)) {
+    const profilePatch: Partial<{ fullName: string; externalEmail: string; email: string }> = {};
+    if (identity.fullName?.trim() && identity.fullName.trim() !== user.fullName) {
+      profilePatch.fullName = identity.fullName.trim();
+    }
+    if (identity.email?.trim() && identity.email.trim().toLowerCase() !== (user.externalEmail || '').toLowerCase()) {
+      profilePatch.externalEmail = identity.email.trim().toLowerCase();
+    }
+    if (identity.email?.trim() && identity.email.trim().toLowerCase() !== user.email.toLowerCase()) {
+      const conflict = await store.getUserByEmail(identity.email.trim().toLowerCase());
+      if (!conflict || conflict.id === user.id) {
+        profilePatch.email = identity.email.trim().toLowerCase();
+      }
+    }
+    if (Object.keys(profilePatch).length > 0) {
+      user = (await store.updateUser(user.id, profilePatch)) ?? user;
+    }
   }
 
   if (user.status !== 'active') {
@@ -494,38 +515,50 @@ export async function provisionSsoUserAndSession(params: {
   });
 
   let cfdAccount = baseCfdAccount;
+  // First hydrate any multi-account list returned directly by SSO redemption
+  if (Array.isArray(identity.accounts) && identity.accounts.length > 0) {
+    const multiSso = await store.syncTradeDerivAccountsForUser({
+      userId: user.id,
+      externalUserId: identity.externalUserId,
+      displayName: user.fullName,
+      snapshots: identity.accounts,
+      preferredAccountRef: identity.metat5AccountRef ?? identity.accountRef ?? baseCfdAccount.metat5AccountRef ?? undefined,
+      reconciliationStatus: 'reconciled',
+    });
+    if (multiSso.primaryAccount) {
+      cfdAccount = await tradeDerivCfdAdapter.recalculateAccount(multiSso.primaryAccount);
+    }
+  }
+
   if (tradeDerivClient.isConfigured()) {
-    const remote = await tradeDerivClient.fetchAuthoritativeCfdAccount(
+    const remoteMulti = await tradeDerivClient.fetchAuthoritativeCfdAccounts(
       identity.externalUserId,
-      baseCfdAccount.metat5AccountRef ?? identity.metat5AccountRef ?? identity.accountRef ?? undefined
+      cfdAccount.metat5AccountRef ?? identity.metat5AccountRef ?? identity.accountRef ?? undefined
     );
-    if (remote.ok) {
-      const snap = remote.snapshot;
-      const syncedPair = await store.syncTradeDerivAccountSnapshot({
-        accountId: cfdAccount.id,
+    if (remoteMulti.ok && remoteMulti.accounts.length > 0) {
+      const syncedMulti = await store.syncTradeDerivAccountsForUser({
+        userId: user.id,
         externalUserId: identity.externalUserId,
-        metat5AccountRef: snap.metat5AccountRef ?? snap.accountRef,
-        cfdAccountId: snap.cfdAccountId,
-        accountNumber: snap.accountNumber,
-        fullName: snap.fullName,
-        serverName: snap.serverName,
-        serverRegion: snap.serverRegion,
-        marginMode: snap.marginMode,
-        accountEnv: snap.accountEnv,
-        currency: snap.currency,
-        leverage: snap.leverage,
-        balance: snap.allocatedBalance,
-        equity: snap.equity,
-        margin: snap.usedMargin ?? snap.reservedMargin,
-        freeMargin: snap.freeMargin ?? snap.availableBalance,
-        marginLevel: snap.marginLevel,
-        withdrawableAmount: snap.availableBalance ?? snap.freeMargin,
-        marginReserved: snap.reservedMargin ?? snap.usedMargin,
-        connectionStatus: 'connected',
+        displayName: user.fullName,
+        snapshots: remoteMulti.accounts,
+        preferredAccountRef: cfdAccount.metat5AccountRef ?? identity.metat5AccountRef ?? identity.accountRef ?? undefined,
         reconciliationStatus: 'reconciled',
       });
-      const nextAcc = syncedPair.account ?? cfdAccount;
-      cfdAccount = await tradeDerivCfdAdapter.recalculateAccount(nextAcc);
+      if (syncedMulti.primaryAccount) {
+        cfdAccount = await tradeDerivCfdAdapter.recalculateAccount(syncedMulti.primaryAccount);
+      }
+      // Also align profile fullName/email if TradeDeriv account snapshot includes fresher metadata
+      const metaSnap = remoteMulti.primary;
+      const metaPatch: Partial<{ fullName: string; externalEmail: string }> = {};
+      if (metaSnap.fullName?.trim() && metaSnap.fullName.trim() !== user.fullName) {
+        metaPatch.fullName = metaSnap.fullName.trim();
+      }
+      if (metaSnap.email?.trim() && metaSnap.email.trim().toLowerCase() !== (user.externalEmail || '').toLowerCase()) {
+        metaPatch.externalEmail = metaSnap.email.trim().toLowerCase();
+      }
+      if (Object.keys(metaPatch).length > 0) {
+        user = (await store.updateUser(user.id, metaPatch)) ?? user;
+      }
     } else if (cfdAccount.connectionStatus === 'connecting' && !cfdAccount.walletSyncedAt) {
       cfdAccount =
         (await store.updateAccount(cfdAccount.id, { connectionStatus: 'error' })) ?? cfdAccount;
@@ -560,7 +593,7 @@ export async function provisionSsoUserAndSession(params: {
     accountId: cfdAccount.id,
     source: 'SSO',
     level: 'info',
-    message: `Verified TRADE DERIV identity for ${user.email}; CFD account #${cfdAccount.accountNumber} ready (${cfdAccount.balance.toFixed(2)} ${cfdAccount.currency}).`,
+    message: `Verified DERIV SVG LLC identity for ${user.email}; CFD account #${cfdAccount.accountNumber} ready (${cfdAccount.balance.toFixed(2)} ${cfdAccount.currency}).`,
   });
 
   const token = signToken(
@@ -580,11 +613,11 @@ export async function provisionSsoUserAndSession(params: {
 function buildOidcAuthorizeUrl(state: string, pkceChallenge: string): string {
   const cfg = getOidcConfig();
   if (!cfg.configured || !cfg.authorizeUrl) {
-    throw new Error('TRADE DERIV OIDC provider is not configured.');
+    throw new Error('DERIV SVG LLC OIDC provider is not configured.');
   }
   const redirectUri = buildRedirectUri();
   if (!redirectUri) {
-    throw new Error('APP_URL must be configured before initiating TRADE DERIV OIDC sign-in.');
+    throw new Error('APP_URL must be configured before initiating DERIV SVG LLC OIDC sign-in.');
   }
   const url = new URL(cfg.authorizeUrl);
   url.searchParams.set('response_type', 'code');
@@ -606,7 +639,7 @@ ssoRouter.get('/status', (_req, res) => {
     brokerAuthority: 'trade_deriv',
     defaultProvider: 'trade_deriv_oidc',
     providers: [
-      { id: 'trade_deriv_oidc', label: 'TRADE DERIV SSO / OIDC', configured: oidc.configured },
+      { id: 'trade_deriv_oidc', label: 'DERIV SVG LLC SSO / OIDC', configured: oidc.configured },
     ],
     officialDerivAccountAuthEnabled: false,
     officialDerivTradingEnabled: false,
@@ -632,7 +665,7 @@ ssoRouter.get('/url', (req: Request, res: Response) => {
   if (requested === 'deriv_oauth') {
     res.status(410).json({
       error:
-        'Official Deriv OAuth authentication is disabled. Authenticate exclusively through TRADE DERIV SSO.',
+        'Official Deriv OAuth authentication is disabled. Authenticate exclusively through DERIV SVG LLC SSO.',
     });
     return;
   }
@@ -652,7 +685,7 @@ ssoRouter.get('/url', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json({ url, provider: 'trade_deriv_oidc', state });
   } catch (err: any) {
-    res.status(400).json({ error: err?.message || 'TRADE DERIV OIDC is not configured.' });
+    res.status(400).json({ error: err?.message || 'DERIV SVG LLC OIDC is not configured.' });
   }
 });
 
@@ -662,7 +695,7 @@ ssoRouter.get('/login', (req: Request, res: Response) => {
   if (requested === 'deriv_oauth') {
     res.status(410).json({
       error:
-        'Official Deriv OAuth authentication is disabled. Authenticate exclusively through TRADE DERIV SSO.',
+        'Official Deriv OAuth authentication is disabled. Authenticate exclusively through DERIV SVG LLC SSO.',
     });
     return;
   }
@@ -681,7 +714,7 @@ ssoRouter.get('/login', (req: Request, res: Response) => {
     );
     res.redirect(302, url);
   } catch (err: any) {
-    res.status(400).json({ error: err?.message || 'TRADE DERIV OIDC is not configured.' });
+    res.status(400).json({ error: err?.message || 'DERIV SVG LLC OIDC is not configured.' });
   }
 });
 
@@ -903,6 +936,7 @@ async function redeemTradeDerivSsoCodeAtomic(params: {
       metat5AccountRef: redeemed.metat5AccountRef ?? redeemed.accountRef,
       cfdAccountId: redeemed.cfdAccountId,
       accountNumber: redeemed.accountNumber,
+      accountName: redeemed.accountName,
       serverName: redeemed.serverName,
       serverRegion: redeemed.serverRegion,
       marginMode: redeemed.marginMode,
@@ -921,6 +955,7 @@ async function redeemTradeDerivSsoCodeAtomic(params: {
       marginLevel: redeemed.marginLevel,
       withdrawableAmount: redeemed.withdrawableAmount,
       marginReserved: redeemed.marginReserved,
+      accounts: redeemed.accounts,
     },
   };
 }
@@ -1074,7 +1109,7 @@ export async function handleOAuthCallback(req: Request, res: Response): Promise<
     res.status(400).send(
       renderOAuthCallbackHtml({
         ok: false,
-        error: 'Security check failed (invalid or unsupported OAuth state). Use TRADE DERIV SSO.',
+        error: 'Security check failed (invalid or unsupported OAuth state). Use DERIV SVG LLC SSO.',
       })
     );
     return;

@@ -94,6 +94,7 @@ export function getBrokerBadge(brokerName?: string): {
 
 export const NavigationDrawer: React.FC = () => {
   const {
+    user,
     drawerOpen,
     setDrawerOpen,
     activeAccount,
@@ -182,7 +183,7 @@ export const NavigationDrawer: React.FC = () => {
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
                     <span className="text-[14px] font-bold uppercase text-slate-900 dark:text-white truncate">
-                      {activeAccount.accountName}
+                      {user?.fullName || activeAccount.accountName}
                     </span>
                     {activeAccount.displayAccountType && (
                       <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-[#2196F3]/20 text-[#2196F3] shrink-0">
@@ -190,9 +191,19 @@ export const NavigationDrawer: React.FC = () => {
                       </span>
                     )}
                   </div>
+                  <div className="text-[11px] font-medium text-[#2196F3] truncate">
+                    {activeAccount.adapterType === 'trade_deriv_cfd'
+                      ? 'DERIV SVG LLC'
+                      : activeAccount.brokerCompany || activeAccount.brokerName}
+                  </div>
                   <div className="text-[12px] text-slate-500 dark:text-[#9CA3AF] truncate font-mono-num">
                     {activeAccount.accountNumber} — {activeAccount.serverName}
                   </div>
+                  {(activeAccount.metat5AccountRef || activeAccount.cfdAccountId) && (
+                    <div className="text-[10px] text-slate-400 dark:text-[#6B7280] truncate font-mono-num">
+                      {activeAccount.metat5AccountRef || activeAccount.cfdAccountId}
+                    </div>
+                  )}
                 </div>
               </div>
               <button

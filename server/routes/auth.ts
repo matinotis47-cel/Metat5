@@ -59,8 +59,15 @@ const prefsSchema = z.object({
       alwaysOnDisplay: z.boolean().optional(),
       lockScreen: z.boolean().optional(),
       mql5Login: z.string().max(80).nullable().optional(),
+      eulaAcceptedVersion: z.string().min(1).max(64).nullable().optional(),
+      eulaAcceptedAt: z.string().max(64).nullable().optional(),
     })
     .optional(),
+});
+
+const consentSchema = z.object({
+  version: z.string().min(1).max(64),
+  accepted: z.literal(true),
 });
 
 const changePasswordSchema = z.object({
@@ -86,7 +93,7 @@ authRouter.post('/register', validateBody(registerSchema), async (req, res) => {
     if (existing) {
       if (existing.authProvider === 'trade_deriv_oidc' || existing.externalUserId) {
         res.status(409).json({
-          error: 'This email is managed by TRADE DERIV. Sign in via TRADE DERIV SSO instead of creating a separate password.',
+          error: 'This email is managed by DERIV SVG LLC. Sign in via DERIV SVG LLC SSO instead of creating a separate password.',
         });
         return;
       }
@@ -199,7 +206,7 @@ authRouter.post('/login', validateBody(loginSchema), async (req, res) => {
           success: false,
           ipAddress: req.ip ?? null,
           userAgent: req.headers['user-agent'] ?? null,
-          failureReason: `TRADE DERIV auth rejected (${authRes.status})`,
+          failureReason: `DERIV SVG LLC auth rejected (${authRes.status})`,
         });
         res.status(authRes.status).json({ error: authRes.error });
         return;
@@ -275,11 +282,11 @@ authRouter.post('/login', validateBody(loginSchema), async (req, res) => {
         success: false,
         ipAddress: req.ip ?? null,
         userAgent: req.headers['user-agent'] ?? null,
-        failureReason: 'Direct login disabled for TRADE DERIV identity',
+        failureReason: 'Direct login disabled for DERIV SVG LLC identity',
       });
       res.status(503).json({
         error:
-          'Direct credential login federation to TRADE DERIV is not configured (set TRADEDERIV_BASE_URL and METAT5_HMAC_SECRET). Please sign in via TRADE DERIV SSO.',
+          'Direct credential login federation to DERIV SVG LLC is not configured (set TRADEDERIV_BASE_URL and METAT5_HMAC_SECRET). Please sign in via DERIV SVG LLC SSO.',
       });
       return;
     }
@@ -418,6 +425,34 @@ authRouter.patch(
 );
 
 authRouter.post(
+  '/consent',
+  requireAuth,
+  validateBody(consentSchema),
+  async (req: AuthenticatedRequest, res) => {
+    const user = await store.getUserById(req.auth!.sub);
+    if (!user) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    const body = req.body as z.infer<typeof consentSchema>;
+    const acceptedAt = new Date().toISOString();
+    const updated = await store.updateUser(user.id, {
+      preferences: {
+        ...user.preferences,
+        eulaAcceptedVersion: body.version,
+        eulaAcceptedAt: acceptedAt,
+      },
+    });
+    res.json({
+      ok: true,
+      eulaAcceptedVersion: body.version,
+      eulaAcceptedAt: acceptedAt,
+      user: sanitizeUser(updated ?? user),
+    });
+  }
+);
+
+authRouter.post(
   '/change-password',
   requireAuth,
   validateBody(changePasswordSchema),
@@ -429,7 +464,7 @@ authRouter.post(
     }
     if (user.authProvider === 'trade_deriv_oidc' || user.externalUserId) {
       res.status(403).json({
-        error: 'Passwords for TRADE DERIV accounts are managed in TRADE DERIV and cannot be changed in METAT5.',
+        error: 'Passwords for DERIV SVG LLC accounts are managed in DERIV SVG LLC and cannot be changed in METAT5.',
       });
       return;
     }
