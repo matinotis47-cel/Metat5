@@ -11,6 +11,12 @@ import { tradeDerivClient } from '../server/services/tradeDerivClient.ts';
 import { tradingRouter } from '../server/routes/trading.ts';
 import { tradeDerivRouter } from '../server/routes/tradeDeriv.ts';
 import { tradeDerivWsClient } from '../server/services/tradeDerivWsClient.ts';
+import {
+  REQUIRED_METAT5_SCHEMA,
+  evaluateSchemaColumns,
+  runDatabaseMigrations,
+  verifyMetat5SchemaCompatibility,
+} from '../db/bootstrap.ts';
 
 function sha256Hex(raw: string): string {
   return crypto.createHash('sha256').update(raw).digest('hex');
@@ -585,5 +591,272 @@ describe('METAT5 <-> TRADE DERIV (DERIV SVG LLC) Integration Suite', () => {
     assert.match(src, /Access Server - \$\{region\}, \$\{mode\}/);
     assert.doesNotMatch(src, /Access Server - \{activeAccount\.serverName\}, Hedge/);
     assert.match(src, /TransferModal/);
+  });
+
+  it('audits all migrations (0001..0014) for strict ordering, no trading_accounts.adapter_type bug, no unsafe metat5_account_ref backfill, and append-only wallet_transfers safety', () => {
+    const migrationsDir = path.resolve(process.cwd(), 'db/migrations');
+    const files = fs
+      .readdirSync(migrationsDir)
+      .filter((f) => f.endsWith('.sql'))
+      .sort((a, b) => Number.parseInt(a.split('_')[0], 10) - Number.parseInt(b.split('_')[0], 10));
+
+    assert.ok(files.length >= 14, `Expected at least 14 migrations, found ${files.length}`);
+    for (let i = 0; i < files.length; i++) {
+      const prefix = Number.parseInt(files[i].split('_')[0], 10);
+      assert.equal(prefix, i + 1, `Migration sequence gap/mismatch at ${files[i]}`);
+    }
+
+    const m14 = fs.readFileSync(
+      path.join(migrationsDir, '0014_metat5_account_refs_and_profile_sync.sql'),
+      'utf8'
+    );
+    const m14NoComments = m14
+      .split('\n')
+      .filter((line) => !line.trim().startsWith('--'))
+      .join('\n');
+    // Must never reference unqualified adapter_type on trading_accounts (only qualified bp.adapter_type)
+    assert.doesNotMatch(m14NoComments, /UPDATE\s+trading_accounts[\s\S]*?WHERE[\s\S]*?(?<!\.)\badapter_type\s*=/i);
+    assert.match(m14NoComments, /FROM\s+broker_providers\s+bp[\s\S]*?bp\.adapter_type\s*=\s*'trade_deriv_cfd'/i);
+    // Must never copy external_account_ref or account_number into metat5_account_ref
+    assert.doesNotMatch(m14NoComments, /SET\s+metat5_account_ref\s*=[\s\S]*?(external_account_ref|account_number)/i);
+    assert.doesNotMatch(m14NoComments, /metat5_account_ref\s*=\s*CASE[\s\S]*?(external_account_ref|account_number)/i);
+    // Must preserve append-only wallet_transfers (no UPDATE or DELETE statements)
+    assert.doesNotMatch(m14NoComments, /^\s*(UPDATE|DELETE\s+FROM)\s+wallet_transfers\b/im);
+    // Must scope pg_constraint existence checks with conrelid
+    const constraintChecks = m14.match(/FROM\s+pg_constraint[\s\S]*?\)/gi) ?? [];
+    assert.ok(constraintChecks.length >= 2, 'Expected conrelid-scoped checks for link & transfer constraints');
+    for (const chk of constraintChecks) {
+      assert.match(chk, /conrelid\s*=/i);
+    }
+    assert.match(m14, /chk_wallet_transfers_account_env/);
+    assert.match(m14, /chk_td_cfd_links_account_env/);
+    assert.match(m14, /DERIV SVG LLC/);
+  });
+
+  it('runs migration 0014 cleanly against both a legacy pre-0014 schema and an already-updated schema', async () => {
+    const allTablesWithCols = () => {
+      const rows: Array<{ table_name: string; column_name: string }> = [];
+      for (const [table, cols] of Object.entries(REQUIRED_METAT5_SCHEMA)) {
+        for (const col of cols) {
+          rows.push({ table_name: table, column_name: col });
+        }
+      }
+      return rows;
+    };
+
+    const migrationsDir = path.resolve(process.cwd(), 'db/migrations');
+    const allFiles = fs
+      .readdirSync(migrationsDir)
+      .filter((f) => f.endsWith('.sql'))
+      .sort();
+    const pre0014 = allFiles.filter((f) => !f.startsWith('0014_'));
+
+    // (a) Simulate legacy Neon database (0001..0013 applied, NO adapter_type on trading_accounts)
+    const legacySchema = new Map<string, Set<string>>();
+    for (const [table, cols] of Object.entries(REQUIRED_METAT5_SCHEMA)) {
+      legacySchema.set(table, new Set(cols));
+    }
+    // Strip columns introduced by migration 0014
+    for (const c of ['metat5_account_ref', 'cfd_account_id', 'server_region', 'margin_mode']) {
+      legacySchema.get('trading_accounts')!.delete(c);
+    }
+    for (const c of ['metat5_account_ref', 'cfd_account_id', 'account_env', 'server_name', 'server_region']) {
+      legacySchema.get('trade_deriv_cfd_links')!.delete(c);
+    }
+    for (const c of ['metat5_account_ref', 'source_account_ref', 'destination_account_ref', 'account_env']) {
+      legacySchema.get('wallet_transfers')!.delete(c);
+    }
+
+    const legacyReport = evaluateSchemaColumns(legacySchema);
+    assert.equal(legacyReport.ok, false);
+    assert.ok(legacyReport.missingColumns.length >= 13);
+
+    const appliedLegacy = new Set<string>(pre0014);
+    const executedSqlLegacy: string[] = [];
+    const mockLegacyPool = {
+      connect: async () => ({
+        query: async (sql: string, params?: unknown[]) => {
+          const trimmed = sql.trim();
+          executedSqlLegacy.push(trimmed);
+          if (trimmed === 'SELECT filename FROM _schema_migrations') {
+            return { rows: [...appliedLegacy].map((filename) => ({ filename })) };
+          }
+          if (trimmed.startsWith('INSERT INTO _schema_migrations')) {
+            if (typeof params?.[0] === 'string') appliedLegacy.add(params[0]);
+            return { rows: [] };
+          }
+          if (trimmed.includes('ALTER TABLE trading_accounts')) {
+            // Simulate Postgres rejecting any unqualified adapter_type reference on trading_accounts
+            if (/UPDATE\s+trading_accounts[\s\S]*?WHERE[\s\S]*?(?<!\.)\badapter_type\s*=/i.test(trimmed)) {
+              throw new Error('column "adapter_type" does not exist');
+            }
+            for (const c of ['metat5_account_ref', 'cfd_account_id', 'server_region', 'margin_mode']) {
+              legacySchema.get('trading_accounts')!.add(c);
+            }
+            for (const c of ['metat5_account_ref', 'cfd_account_id', 'account_env', 'server_name', 'server_region']) {
+              legacySchema.get('trade_deriv_cfd_links')!.add(c);
+            }
+            for (const c of ['metat5_account_ref', 'source_account_ref', 'destination_account_ref', 'account_env']) {
+              legacySchema.get('wallet_transfers')!.add(c);
+            }
+            return { rows: [] };
+          }
+          if (trimmed.includes('FROM information_schema.columns')) {
+            const rows: Array<{ table_name: string; column_name: string }> = [];
+            for (const [table_name, cols] of legacySchema.entries()) {
+              for (const column_name of cols) rows.push({ table_name, column_name });
+            }
+            return { rows };
+          }
+          return { rows: [] };
+        },
+        release: () => {},
+      }),
+      query: async (sql: string) => {
+        if (sql.includes('FROM information_schema.columns')) {
+          return { rows: allTablesWithCols() };
+        }
+        return { rows: [] };
+      },
+    } as any;
+
+    const legacyRes = await runDatabaseMigrations(mockLegacyPool);
+    assert.equal(legacyRes.initialized, true);
+    assert.deepEqual(legacyRes.applied, ['0014_metat5_account_refs_and_profile_sync.sql']);
+    assert.ok(executedSqlLegacy.includes('BEGIN'));
+    assert.ok(executedSqlLegacy.includes('COMMIT'));
+    assert.ok(appliedLegacy.has('0014_metat5_account_refs_and_profile_sync.sql'));
+
+    // (b) Simulate already-updated schema (all migrations applied) — idempotent no-op
+    const updatedRes = await runDatabaseMigrations(mockLegacyPool);
+    assert.equal(updatedRes.initialized, true);
+    assert.deepEqual(updatedRes.applied, []);
+
+    const verifyReport = await verifyMetat5SchemaCompatibility(mockLegacyPool);
+    assert.equal(verifyReport.ok, true);
+    assert.equal(verifyReport.missingTables.length, 0);
+    assert.equal(verifyReport.missingColumns.length, 0);
+  });
+
+  it('prevents double-execution on concurrent duplicate transfer requests with the same Idempotency-Key', async () => {
+    brokerState.receivedTransfers.length = 0;
+    const { user, token } = await createAuthedTrader('concurrent_dup');
+    const extId = user.externalUserId!;
+    const metat5Ref = `mt5_conc_${generateId().slice(0, 8)}`;
+
+    const { account } = await store.ensureTradeDerivCfdAccountForUser({
+      userId: user.id,
+      externalUserId: extId,
+      displayName: user.fullName,
+      currency: 'USD',
+      metat5AccountRef: metat5Ref,
+      initialBalance: 100,
+    });
+    brokerState.snapshots.set(extId, {
+      externalUserId: extId,
+      customerRef: extId,
+      metat5AccountRef: metat5Ref,
+      accountNumber: '62593288',
+      walletAccountRef: `wal_${extId}`,
+      walletBalance: 500,
+      allocatedBalance: 100,
+      availableBalance: 100,
+      freeMargin: 100,
+      currency: 'USD',
+      accountEnv: 'real',
+    });
+
+    const sharedKey = `idem_conc_${generateId().slice(0, 12)}`;
+    const payload = JSON.stringify({
+      direction: 'allocation_in',
+      sourceAccountId: `wallet:real:${extId}`,
+      destinationAccountId: account.id,
+      amount: 50,
+      currency: 'USD',
+    });
+    const reqInit: RequestInit = {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'Idempotency-Key': sharedKey,
+      },
+      body: payload,
+    };
+
+    const [r1, r2] = await Promise.all([
+      fetch(`${appUrl}/api/trading/transfers`, reqInit),
+      fetch(`${appUrl}/api/trading/transfers`, reqInit),
+    ]);
+    const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+    assert.equal(statuses[0], 200);
+    assert.ok(statuses[1] === 409 || statuses[1] === 200, `Unexpected duplicate status: ${statuses[1]}`);
+    assert.equal(brokerState.receivedTransfers.length, 1, 'Upstream broker must only be called once');
+
+    const finalAcc = await store.getAccountById(account.id);
+    assert.equal(finalAcc?.balance, 150);
+  });
+
+  it('blocks unauthorized cross-user transfers and never substitutes externalUserId or TD# for metat5AccountRef', async () => {
+    const userA = await createAuthedTrader('owner_a');
+    const userB = await createAuthedTrader('attacker_b');
+
+    const accA = await store.ensureTradeDerivCfdAccountForUser({
+      userId: userA.user.id,
+      externalUserId: userA.user.externalUserId!,
+      displayName: userA.user.fullName,
+      currency: 'USD',
+      initialBalance: 250,
+    });
+    const accB = await store.ensureTradeDerivCfdAccountForUser({
+      userId: userB.user.id,
+      externalUserId: userB.user.externalUserId!,
+      displayName: userB.user.fullName,
+      currency: 'USD',
+      metat5AccountRef: `mt5_b_${generateId().slice(0, 8)}`,
+      initialBalance: 50,
+    });
+
+    // Regression: missing broker ref must leave metat5AccountRef strictly null (never externalUserId or TD#)
+    assert.equal(accA.account.metat5AccountRef, null);
+    assert.notEqual(accA.account.metat5AccountRef, userA.user.externalUserId);
+    assert.notEqual(accA.account.metat5AccountRef, accA.account.accountNumber);
+
+    // User B tries to transfer into User A's CFD account -> rejected (404)
+    const hijackDestRes = await fetch(`${appUrl}/api/trading/transfers`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${userB.token}`,
+        'Idempotency-Key': `idem_hijack_d_${generateId().slice(0, 10)}`,
+      },
+      body: JSON.stringify({
+        sourceAccountId: `wallet:real:${userB.user.externalUserId}`,
+        destinationAccountId: accA.account.id,
+        amount: 20,
+        currency: 'USD',
+      }),
+    });
+    assert.equal(hijackDestRes.status, 404);
+
+    // User B tries to pull from User A's wallet into User B's CFD account -> rejected (403)
+    const hijackWalletRes = await fetch(`${appUrl}/api/trading/transfers`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${userB.token}`,
+        'Idempotency-Key': `idem_hijack_w_${generateId().slice(0, 10)}`,
+      },
+      body: JSON.stringify({
+        sourceAccountId: `wallet:real:${userA.user.externalUserId}`,
+        destinationAccountId: accB.account.id,
+        amount: 20,
+        currency: 'USD',
+      }),
+    });
+    assert.equal(hijackWalletRes.status, 403);
+
+    assert.equal((await store.getAccountById(accA.account.id))?.balance, 250);
+    assert.equal((await store.getAccountById(accB.account.id))?.balance, 50);
   });
 });

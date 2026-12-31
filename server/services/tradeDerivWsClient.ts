@@ -213,11 +213,15 @@ class TradeDerivWsClient {
       return false;
     }
 
+    const rawRef = params.accountRef?.trim() || '';
+    const cleanAccountRef =
+      rawRef && rawRef !== extId && !/^TD\d+$/i.test(rawRef) ? rawRef : undefined;
+
     const ttlSec = params.expiresInSeconds ?? params.expiresIn;
     const existing = this.streams.get(extId);
     if (existing) {
       existing.wsUrl = wsUrl;
-      existing.accountRef = params.accountRef ?? existing.accountRef;
+      existing.accountRef = cleanAccountRef ?? existing.accountRef;
       existing.cfdAccountId = params.cfdAccountId ?? existing.cfdAccountId;
       existing.accountNumber = params.accountNumber ?? existing.accountNumber;
       existing.allowInsecureLocal = Boolean(
@@ -240,7 +244,7 @@ class TradeDerivWsClient {
 
     const state: UserStreamState = {
       externalUserId: extId,
-      accountRef: params.accountRef,
+      accountRef: cleanAccountRef,
       cfdAccountId: params.cfdAccountId,
       accountNumber: params.accountNumber,
       wsUrl,
@@ -335,10 +339,11 @@ class TradeDerivWsClient {
 
   private async refreshAndReauth(s: UserStreamState): Promise<void> {
     if (!s.running) return;
+    const validAccountRef = await this.ensureValidAccountRef(s);
     const fresh = await tradeDerivClient.requestStreamToken({
       externalUserId: s.externalUserId,
-      accountRef: s.accountRef,
-      metat5AccountRef: s.accountRef,
+      accountRef: validAccountRef,
+      metat5AccountRef: validAccountRef,
       cfdAccountId: s.cfdAccountId,
       accountNumber: s.accountNumber,
     });
@@ -390,16 +395,60 @@ class TradeDerivWsClient {
     }
   }
 
+  private async ensureValidAccountRef(s: UserStreamState): Promise<string | undefined> {
+    if (s.accountRef && s.accountRef !== s.externalUserId && !/^TD\d+$/i.test(s.accountRef)) {
+      return s.accountRef;
+    }
+    const link = await store.getTradeDerivCfdLinkByExternalUserId(s.externalUserId);
+    const storedRef = link?.metat5AccountRef?.trim();
+    if (storedRef && storedRef !== s.externalUserId && !/^TD\d+$/i.test(storedRef)) {
+      s.accountRef = storedRef;
+      if (link?.cfdAccountId && !s.cfdAccountId) s.cfdAccountId = link.cfdAccountId;
+      return storedRef;
+    }
+    const resolved = await tradeDerivClient.resolveAuthoritativeAccountRefs({
+      externalUserId: s.externalUserId,
+      metat5AccountRef: null,
+      cfdAccountId: s.cfdAccountId ?? link?.cfdAccountId ?? null,
+      accountNumber: s.accountNumber ?? link?.accountNumber ?? null,
+    });
+    if (resolved.ok) {
+      s.accountRef = resolved.metat5AccountRef;
+      if (resolved.cfdAccountId) s.cfdAccountId = resolved.cfdAccountId;
+      if (resolved.accountNumber) s.accountNumber = resolved.accountNumber;
+      if (link) {
+        await store
+          .syncTradeDerivAccountSnapshot({
+            accountId: link.accountId,
+            externalUserId: s.externalUserId,
+            metat5AccountRef: resolved.metat5AccountRef,
+            cfdAccountId: resolved.cfdAccountId ?? null,
+            accountNumber: resolved.accountNumber ?? null,
+            fullName: resolved.snapshot?.fullName ?? null,
+            serverName: resolved.snapshot?.serverName ?? null,
+            serverRegion: resolved.snapshot?.serverRegion ?? null,
+            marginMode: resolved.snapshot?.marginMode ?? null,
+            accountEnv: resolved.snapshot?.accountEnv ?? link.accountEnv,
+            currency: resolved.snapshot?.currency ?? link.currency,
+          })
+          .catch(() => {});
+      }
+      return resolved.metat5AccountRef;
+    }
+    return undefined;
+  }
+
   private async connectStream(s: UserStreamState): Promise<void> {
     if (!s.running || s.connecting || s.ws) return;
 
     // Acquire short-lived stream JWT from TradeDeriv if missing or expiring soon
     const isExpired = s.tokenExpiresAtMs !== null && Date.now() >= s.tokenExpiresAtMs - 10_000;
     if (!s.token || isExpired) {
+      const validAccountRef = await this.ensureValidAccountRef(s);
       const issued = await tradeDerivClient.requestStreamToken({
         externalUserId: s.externalUserId,
-        accountRef: s.accountRef,
-        metat5AccountRef: s.accountRef,
+        accountRef: validAccountRef,
+        metat5AccountRef: validAccountRef,
         cfdAccountId: s.cfdAccountId,
         accountNumber: s.accountNumber,
       });

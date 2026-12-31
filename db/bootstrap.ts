@@ -24,6 +24,8 @@ export const REQUIRED_METAT5_SCHEMA: Record<string, string[]> = {
     'sso_linked_at',
   ],
   sessions: ['id', 'user_id', 'token_jti', 'is_admin_session', 'expires_at', 'revoked_at'],
+  broker_providers: ['id', 'code', 'name', 'company', 'adapter_type'],
+  broker_servers: ['id', 'broker_id', 'server_name', 'region'],
   trading_accounts: [
     'id',
     'user_id',
@@ -101,6 +103,8 @@ export const REQUIRED_METAT5_SCHEMA: Record<string, string[]> = {
     'metat5_account_ref',
     'cfd_account_id',
     'account_env',
+    'server_name',
+    'server_region',
     'currency',
     'authoritative_balance',
     'reserved_margin',
@@ -259,7 +263,14 @@ export async function runDatabaseMigrations(
   const files = fs
     .readdirSync(migrationsDir)
     .filter((f) => f.endsWith('.sql'))
-    .sort();
+    .sort((a, b) => {
+      const na = Number.parseInt(a.split('_')[0], 10);
+      const nb = Number.parseInt(b.split('_')[0], 10);
+      if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) {
+        return na - nb;
+      }
+      return a.localeCompare(b);
+    });
 
   const applied: string[] = [];
   const client = await pool.connect();

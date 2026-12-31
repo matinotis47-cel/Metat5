@@ -229,7 +229,7 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
         },
       };
 
-      const accountRef = account.externalAccountRef || account.accountNumber;
+      const accountRef = account.metat5AccountRef || account.externalAccountRef || account.accountNumber;
       const brokerRes = await tradeDerivClient.createOrder(accountRef, payload, idempotencyKey);
 
       if (!brokerRes.ok) {
@@ -481,7 +481,7 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
           403
         );
       }
-      const accountRef = params.account.externalAccountRef || params.account.accountNumber;
+      const accountRef = params.account.metat5AccountRef || params.account.externalAccountRef || params.account.accountNumber;
       const positionUid = position.externalPositionId || String(position.ticketNumber);
       const idempotencyKey = params.idempotencyKey?.trim() || `mod-${crypto.randomUUID()}`;
       const brokerRes = await tradeDerivClient.modifyPosition(
@@ -551,7 +551,7 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
           403
         );
       }
-      const accountRef = account.externalAccountRef || account.accountNumber;
+      const accountRef = account.metat5AccountRef || account.externalAccountRef || account.accountNumber;
       const positionUid = position.externalPositionId || String(position.ticketNumber);
       const brokerRes = await tradeDerivClient.closePosition(
         accountRef,
@@ -797,7 +797,7 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
           403
         );
       }
-      const accountRef = account.externalAccountRef || account.accountNumber;
+      const accountRef = account.metat5AccountRef || account.externalAccountRef || account.accountNumber;
       const orderUid = order.externalOrderId || String(order.ticketNumber);
       const effectiveIdemKey = idempotencyKey?.trim() || `cnl-${crypto.randomUUID()}`;
       const brokerRes = await tradeDerivClient.cancelOrder(

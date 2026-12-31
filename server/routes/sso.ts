@@ -782,7 +782,7 @@ ssoRouter.post('/exchange', async (req: Request, res: Response) => {
     if (process.env.TRADEDERIV_WS_URL?.trim()) {
       tradeDerivWsClient.ensureUserStream({
         externalUserId: redeemed.identity.externalUserId,
-        accountRef: cfdAccount.metat5AccountRef ?? cfdAccount.externalAccountRef ?? cfdAccount.accountNumber,
+        accountRef: cfdAccount.metat5AccountRef ?? undefined,
         cfdAccountId: cfdAccount.cfdAccountId ?? undefined,
         accountNumber: cfdAccount.accountNumber,
       });
@@ -902,7 +902,7 @@ ssoRouter.post('/redeem', async (req: Request, res: Response) => {
     if (process.env.TRADEDERIV_WS_URL?.trim()) {
       tradeDerivWsClient.ensureUserStream({
         externalUserId: redeemed.identity.externalUserId,
-        accountRef: cfdAccount.metat5AccountRef ?? cfdAccount.externalAccountRef ?? cfdAccount.accountNumber,
+        accountRef: cfdAccount.metat5AccountRef ?? undefined,
         cfdAccountId: cfdAccount.cfdAccountId ?? undefined,
         accountNumber: cfdAccount.accountNumber,
       });

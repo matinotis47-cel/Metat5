@@ -245,8 +245,7 @@ authRouter.post('/login', validateBody(loginSchema), async (req, res) => {
             authRes.accountRef ??
             pa?.accountRef ??
             cfdAccount.metat5AccountRef ??
-            cfdAccount.externalAccountRef ??
-            cfdAccount.accountNumber,
+            undefined,
           cfdAccountId: authRes.cfdAccountId ?? pa?.cfdAccountId ?? cfdAccount.cfdAccountId ?? undefined,
           accountNumber: authRes.accountNumber ?? pa?.accountNumber ?? cfdAccount.accountNumber,
           initialToken: authRes.stream?.token,
