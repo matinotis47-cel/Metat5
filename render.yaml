@@ -34,11 +34,9 @@ services:
       - key: ADMIN_PASSWORD
         sync: false
 
-      # Official Deriv public market data ONLY (prices & charts)
+      # Official Deriv public market data ONLY (prices & charts; no app_id required)
       - key: DERIV_WS_URL
         value: wss://api.derivws.com/trading/v1/options/ws/public
-      - key: ALLOW_LEGACY_DERIV_WS
-        value: "false"
       - key: TWELVEDATA_API_KEY
         sync: false
 
@@ -56,23 +54,25 @@ services:
       - key: METAT5_SSO_TICKET_TTL_SEC
         value: "120"
 
-      # TRADE DERIV server-to-server broker API (HMAC-SHA256)
-      - key: TRADE_DERIV_API_BASE_URL
+      # TRADE DERIV v2 server-to-server broker API (v1= HMAC-SHA256)
+      - key: TRADEDERIV_BASE_URL
         value: https://app.dqianalyser.site
+      - key: TRADEDERIV_WS_URL
+        value: wss://app.dqianalyser.site/ws/metat5
+      - key: TRADEDERIV_AUTH_LOGIN_PATH
+        value: /api/integrations/metat5/auth/verify-credentials
+      - key: TRADEDERIV_STREAM_TOKEN_PATH
+        value: /api/integrations/metat5/stream/token
+      - key: METAT5_HMAC_SECRET
+        sync: false
+      - key: METAT5_SERVICE_KEY_ID
+        value: metat5-primary
       - key: TRADE_DERIV_S2S_SECRET
         sync: false
-      - key: TRADE_DERIV_S2S_KEY_ID
-        value: metat5-primary
       - key: TRADE_DERIV_EXECUTION_MODE
         value: broker_authoritative
       - key: TRADE_DERIV_REJECT_STALE_QUOTES
         value: "true"
-
-      # Unresolved contract paths (leave unset until confirmed by TRADE DERIV)
-      - key: TRADE_DERIV_AUTH_LOGIN_PATH
-        sync: false
-      - key: TRADE_DERIV_EVENTS_PATH
-        sync: false
 
       # Render Free & Neon Free efficiency flags
       - key: ENABLE_BACKGROUND_STRATEGY_ENGINE

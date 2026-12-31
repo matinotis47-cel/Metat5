@@ -1,10 +1,29 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { resolveSsoConfig } from './configValidation.ts';
+import {
+  DEFAULT_TRADE_DERIV_AUTH_LOGIN_PATH,
+  DEFAULT_TRADE_DERIV_STREAM_TOKEN_PATH,
+  resolveSsoConfig,
+} from './configValidation.ts';
 import { runtimeMetrics } from './metrics.ts';
-import { safeEqualStrings, validateExternalHttpsUrl } from './oauthHelpers.ts';
+import {
+  safeEqualStrings,
+  validateExternalHttpsUrl,
+  validateExternalWssUrl,
+} from './oauthHelpers.ts';
 
-const S2S_MAX_CLOCK_SKEW_SECONDS = 300;
+export const TRADE_DERIV_API_PREFIX = '/api/integrations/metat5';
+export const S2S_MAX_CLOCK_SKEW_SECONDS = 300;
+export const S2S_NONCE_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
+export const S2S_SIGNATURE_PATTERN = /^v1=([0-9a-f]{64})$/;
+
+// Authoritative TradeDeriv v2 stream JWT contract constants (verification/validation only)
+export const STREAM_JWT_ISSUER = 'trade-deriv-broker';
+export const STREAM_JWT_AUDIENCE = 'metat5-stream';
+export const STREAM_JWT_SCOPE = 'metat5_stream';
+export const STREAM_JWT_TTL_SECONDS = 300;
+export const STREAM_JWT_KEY_DERIVATION_LABEL = 'metat5-broker-stream-v2';
+
 const seenS2SNonces = new Map<string, number>();
 
 function pruneExpiredNonces(nowMs: number): void {
@@ -15,43 +34,452 @@ function pruneExpiredNonces(nowMs: number): void {
 }
 
 export interface CanonicalTradeDerivPaths {
-  ssoLaunch: string;
+  authVerifyCredentials: string;
+  status: string;
+  config: string;
+  accounts: string;
+  ssoTickets: string;
+  ssoTicketRevoke: string;
   ssoRedeem: string;
-  internalAccount: string;
-  internalPositions: string;
-  internalOrders: string;
-  internalLedger: string;
-  internalPositionOpen: string;
-  internalPositionModify: string;
-  internalPositionClose: string;
-  internalOrderCancel: string;
-  internalReconcile: string;
-  internalFundsTransfer: string;
+  ssoRevoke: string;
+  streamToken: string;
+  accountStreamToken: string;
+  instruments: string;
+  instrumentBySymbol: string;
+  quotes: string;
+  candles: string;
+  accountByRef: string;
+  accountByUser: string;
+  accountSnapshot: string;
+  accountPositions: string;
+  accountOrders: string;
+  accountOrderById: string;
+  accountOrderCancel: string;
+  accountPositionById: string;
+  accountPositionClose: string;
+  accountDeals: string;
+  accountEvents: string;
+  accountRiskCheck: string;
+  rolloverSwap: string;
+  allocations: string;
+  withdrawals: string;
+  marginSync: string;
+  reconcile: string;
+  ledger: string;
+  reconciliationReports: string;
 }
 
+/**
+ * Exact authoritative TradeDeriv v2 endpoints under /api/integrations/metat5.
+ * Never double-prefix these paths.
+ */
 export const CANONICAL_TRADE_DERIV_PATHS: CanonicalTradeDerivPaths = {
-  ssoLaunch: '/api/metat5/sso/launch',
-  ssoRedeem: '/api/metat5/sso/redeem',
-  internalAccount: '/api/metat5/internal/account',
-  internalPositions: '/api/metat5/internal/positions',
-  internalOrders: '/api/metat5/internal/orders',
-  internalLedger: '/api/metat5/internal/ledger',
-  internalPositionOpen: '/api/metat5/internal/positions/open',
-  internalPositionModify: '/api/metat5/internal/positions/{positionUid}/modify',
-  internalPositionClose: '/api/metat5/internal/positions/{positionUid}/close',
-  internalOrderCancel: '/api/metat5/internal/orders/{orderUid}/cancel',
-  internalReconcile: '/api/metat5/internal/reconcile',
-  internalFundsTransfer: '/api/metat5/internal/funds/transfer',
+  authVerifyCredentials: DEFAULT_TRADE_DERIV_AUTH_LOGIN_PATH,
+  status: `${TRADE_DERIV_API_PREFIX}/status`,
+  config: `${TRADE_DERIV_API_PREFIX}/config`,
+  accounts: `${TRADE_DERIV_API_PREFIX}/accounts`,
+  ssoTickets: `${TRADE_DERIV_API_PREFIX}/sso/tickets`,
+  ssoTicketRevoke: `${TRADE_DERIV_API_PREFIX}/sso/tickets/{ticketId}/revoke`,
+  ssoRedeem: `${TRADE_DERIV_API_PREFIX}/sso/redeem`,
+  ssoRevoke: `${TRADE_DERIV_API_PREFIX}/sso/revoke`,
+  streamToken: DEFAULT_TRADE_DERIV_STREAM_TOKEN_PATH,
+  accountStreamToken: `${TRADE_DERIV_API_PREFIX}/accounts/{accountRef}/stream-token`,
+  instruments: `${TRADE_DERIV_API_PREFIX}/instruments`,
+  instrumentBySymbol: `${TRADE_DERIV_API_PREFIX}/instruments/{symbol}`,
+  quotes: `${TRADE_DERIV_API_PREFIX}/quotes`,
+  candles: `${TRADE_DERIV_API_PREFIX}/candles`,
+  accountByRef: `${TRADE_DERIV_API_PREFIX}/accounts/{accountRef}`,
+  accountByUser: `${TRADE_DERIV_API_PREFIX}/accounts/by-user/{externalUserId}`,
+  accountSnapshot: `${TRADE_DERIV_API_PREFIX}/accounts/{accountRef}/snapshot`,
+  accountPositions: `${TRADE_DERIV_API_PREFIX}/accounts/{accountRef}/positions`,
+  accountOrders: `${TRADE_DERIV_API_PREFIX}/accounts/{accountRef}/orders`,
+  accountOrderById: `${TRADE_DERIV_API_PREFIX}/accounts/{accountRef}/orders/{orderId}`,
+  accountOrderCancel: `${TRADE_DERIV_API_PREFIX}/accounts/{accountRef}/orders/{orderId}/cancel`,
+  accountPositionById: `${TRADE_DERIV_API_PREFIX}/accounts/{accountRef}/positions/{positionId}`,
+  accountPositionClose: `${TRADE_DERIV_API_PREFIX}/accounts/{accountRef}/positions/{positionId}/close`,
+  accountDeals: `${TRADE_DERIV_API_PREFIX}/accounts/{accountRef}/deals`,
+  accountEvents: `${TRADE_DERIV_API_PREFIX}/accounts/{accountRef}/events`,
+  accountRiskCheck: `${TRADE_DERIV_API_PREFIX}/accounts/{accountRef}/risk-check`,
+  rolloverSwap: `${TRADE_DERIV_API_PREFIX}/rollover/swap`,
+  allocations: `${TRADE_DERIV_API_PREFIX}/allocations`,
+  withdrawals: `${TRADE_DERIV_API_PREFIX}/withdrawals`,
+  marginSync: `${TRADE_DERIV_API_PREFIX}/margin-sync`,
+  reconcile: `${TRADE_DERIV_API_PREFIX}/reconcile`,
+  ledger: `${TRADE_DERIV_API_PREFIX}/ledger`,
+  reconciliationReports: `${TRADE_DERIV_API_PREFIX}/reconciliation/reports`,
 };
+
+export interface MappedTradeDerivAccount {
+  accountRef?: string;
+  cfdAccountId?: string;
+  accountNumber?: string;
+  isVirtual?: boolean;
+  currency?: string;
+  leverage?: number;
+  balance?: number;
+  allocatedBalance?: number;
+  equity?: number;
+  margin?: number;
+  freeMargin?: number;
+  marginLevel?: number;
+  status?: string;
+  group?: string;
+  server?: string;
+}
+
+export interface MappedTradeDerivStreamGrant {
+  token: string;
+  wsUrl?: string;
+  expiresAt?: string;
+  expiresInSeconds?: number;
+}
+
+export interface MappedTradeDerivLoginResult {
+  ok: true;
+  externalUserId: string;
+  email: string;
+  fullName: string;
+  country?: string;
+  status: string;
+  emailVerified?: boolean;
+  currency?: string;
+  leverage?: number;
+  accountRef?: string;
+  cfdAccountId?: string;
+  accountNumber?: string;
+  allocatedBalance?: number;
+  accounts: MappedTradeDerivAccount[];
+  primaryAccount: MappedTradeDerivAccount | null;
+  stream: MappedTradeDerivStreamGrant | null;
+}
+
+function readOptionalString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function readOptionalFiniteNumber(value: unknown): number | undefined {
+  if (value === null || value === undefined || value === '') return undefined;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : undefined;
+}
+
+/**
+ * Explicit validated adapter mapping a TradeDeriv v2 account object to METAT5's representation.
+ * Never assumes cfdAccountId exists unless the returned object explicitly contains it.
+ */
+export function normalizeTradeDerivAccount(raw: unknown): MappedTradeDerivAccount | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const a = raw as Record<string, unknown>;
+  const accountRef =
+    readOptionalString(a.accountRef) ??
+    readOptionalString(a.account_ref) ??
+    readOptionalString(a.accountNumber) ??
+    readOptionalString(a.account_number);
+  const cfdAccountId = readOptionalString(a.cfdAccountId) ?? readOptionalString(a.cfd_account_id);
+  const accountNumber =
+    readOptionalString(a.accountNumber) ??
+    readOptionalString(a.account_number) ??
+    (accountRef && /^\d+$/.test(accountRef) ? accountRef : undefined);
+  const currencyRaw = readOptionalString(a.currency);
+  const levRaw = readOptionalFiniteNumber(a.leverage);
+  const balRaw = readOptionalFiniteNumber(a.balance ?? a.allocatedBalance ?? a.allocated_balance);
+  const allocRaw = readOptionalFiniteNumber(a.allocatedBalance ?? a.allocated_balance ?? a.balance);
+  const eqRaw = readOptionalFiniteNumber(a.equity);
+  const marginRaw = readOptionalFiniteNumber(a.usedMargin ?? a.used_margin ?? a.margin);
+  const fmRaw = readOptionalFiniteNumber(a.freeMargin ?? a.free_margin);
+  const mlRaw = readOptionalFiniteNumber(a.marginLevel ?? a.margin_level);
+
+  return {
+    ...(accountRef ? { accountRef } : {}),
+    ...(cfdAccountId ? { cfdAccountId } : {}),
+    ...(accountNumber ? { accountNumber } : {}),
+    ...(typeof a.isVirtual === 'boolean' ? { isVirtual: a.isVirtual } : {}),
+    ...(currencyRaw ? { currency: currencyRaw.toUpperCase().slice(0, 8) } : {}),
+    ...(levRaw !== undefined && levRaw > 0 ? { leverage: Math.min(2000, Math.floor(levRaw)) } : {}),
+    ...(balRaw !== undefined && balRaw >= 0 ? { balance: Number(balRaw.toFixed(2)) } : {}),
+    ...(allocRaw !== undefined && allocRaw >= 0 ? { allocatedBalance: Number(allocRaw.toFixed(2)) } : {}),
+    ...(eqRaw !== undefined ? { equity: Number(eqRaw.toFixed(2)) } : {}),
+    ...(marginRaw !== undefined && marginRaw >= 0 ? { margin: Number(marginRaw.toFixed(2)) } : {}),
+    ...(fmRaw !== undefined ? { freeMargin: Number(fmRaw.toFixed(2)) } : {}),
+    ...(mlRaw !== undefined ? { marginLevel: Number(mlRaw.toFixed(2)) } : {}),
+    ...(readOptionalString(a.status) ? { status: readOptionalString(a.status)!.toLowerCase() } : {}),
+    ...(readOptionalString(a.group) ? { group: readOptionalString(a.group) } : {}),
+    ...(readOptionalString(a.server) ? { server: readOptionalString(a.server) } : {}),
+  };
+}
+
+/**
+ * Maps the exact TradeDeriv v2 verify-credentials response:
+ * {
+ *   ok: true,
+ *   user: { userId, email, fullName, country, status, emailVerified },
+ *   accounts: [],
+ *   primaryAccount: {},
+ *   stream: { token, expiresAt, expiresInSeconds }
+ * }
+ * Never fabricates user IDs, cfdAccountId, or synthetic balances.
+ */
+export function mapTradeDerivLoginResponse(
+  raw: Record<string, unknown>,
+  fallbackEmail?: string
+): { ok: true; data: MappedTradeDerivLoginResult } | { ok: false; status: number; error: string } {
+  if (raw.ok === false) {
+    const errMsg = readOptionalString(raw.error) ?? readOptionalString(raw.message) ?? 'TRADE DERIV rejected login.';
+    return { ok: false, status: 401, error: errMsg };
+  }
+
+  const userObj =
+    raw.user && typeof raw.user === 'object' && !Array.isArray(raw.user)
+      ? (raw.user as Record<string, unknown>)
+      : null;
+
+  if (!userObj) {
+    return {
+      ok: false,
+      status: 502,
+      error: 'TRADE DERIV authentication response missing required user object.',
+    };
+  }
+
+  const externalUserId = String(
+    userObj.userId ??
+      userObj.externalUserId ??
+      userObj.user_id ??
+      userObj.external_user_id ??
+      ''
+  ).trim();
+  const email = String(userObj.email ?? fallbackEmail ?? '').trim().toLowerCase();
+  if (!externalUserId || !email) {
+    return {
+      ok: false,
+      status: 502,
+      error: 'TRADE DERIV authentication response missing required user.userId or user.email.',
+    };
+  }
+
+  const status = String(userObj.status ?? 'active').trim().toLowerCase();
+  if (status !== 'active' && status !== 'enabled' && status !== 'verified') {
+    return {
+      ok: false,
+      status: 403,
+      error: `TRADE DERIV account is ${status}. Contact support.`,
+    };
+  }
+
+  const fullName =
+    readOptionalString(userObj.fullName) ??
+    readOptionalString(userObj.full_name) ??
+    readOptionalString(userObj.name) ??
+    (email.split('@')[0] || 'TRADE DERIV Trader');
+  const country = readOptionalString(userObj.country);
+  const emailVerified = typeof userObj.emailVerified === 'boolean' ? userObj.emailVerified : undefined;
+
+  const accounts: MappedTradeDerivAccount[] = Array.isArray(raw.accounts)
+    ? raw.accounts
+        .map((item) => normalizeTradeDerivAccount(item))
+        .filter((item): item is MappedTradeDerivAccount => item !== null)
+    : [];
+
+  const primaryAccountObj =
+    raw.primaryAccount && typeof raw.primaryAccount === 'object' && !Array.isArray(raw.primaryAccount)
+      ? raw.primaryAccount
+      : raw.primary_account && typeof raw.primary_account === 'object' && !Array.isArray(raw.primary_account)
+        ? raw.primary_account
+        : null;
+  const primaryAccount =
+    (primaryAccountObj && Object.keys(primaryAccountObj).length > 0
+      ? normalizeTradeDerivAccount(primaryAccountObj)
+      : null) ??
+    accounts[0] ??
+    null;
+
+  let stream: MappedTradeDerivStreamGrant | null = null;
+  if (raw.stream && typeof raw.stream === 'object' && !Array.isArray(raw.stream)) {
+    const s = raw.stream as Record<string, unknown>;
+    const token = readOptionalString(s.token);
+    if (token) {
+      const expiresInSec = readOptionalFiniteNumber(s.expiresInSeconds ?? s.expiresIn ?? s.expires_in);
+      stream = {
+        token,
+        wsUrl: readOptionalString(s.wsUrl),
+        expiresAt: readOptionalString(s.expiresAt),
+        expiresInSeconds:
+          expiresInSec !== undefined && expiresInSec > 0 ? Math.floor(expiresInSec) : undefined,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    data: {
+      ok: true,
+      externalUserId,
+      email,
+      fullName,
+      ...(country ? { country } : {}),
+      status,
+      ...(emailVerified !== undefined ? { emailVerified } : {}),
+      currency: primaryAccount?.currency,
+      leverage: primaryAccount?.leverage,
+      accountRef: primaryAccount?.accountRef,
+      cfdAccountId: primaryAccount?.cfdAccountId,
+      accountNumber: primaryAccount?.accountNumber,
+      allocatedBalance: primaryAccount?.allocatedBalance ?? primaryAccount?.balance,
+      accounts,
+      primaryAccount,
+      stream,
+    },
+  };
+}
+
+/**
+ * Derives the exact TradeDeriv v2 WebSocket stream JWT HMAC key:
+ * HMAC-SHA256(METAT5_HMAC_SECRET, "metat5-broker-stream-v2")
+ * Used strictly for verification/validation — METAT5 never mints production stream tokens.
+ */
+export function deriveTradeDerivStreamKey(hmacSecret: string): Buffer {
+  return crypto
+    .createHmac('sha256', hmacSecret)
+    .update(STREAM_JWT_KEY_DERIVATION_LABEL, 'utf8')
+    .digest();
+}
+
+export interface VerifiedStreamJwtClaims {
+  iss: string;
+  aud: string;
+  scope: string;
+  sub?: string;
+  externalUserId?: string;
+  accountRef?: string;
+  iat: number;
+  exp: number;
+  jti?: string;
+}
+
+/**
+ * Strictly validates a TradeDeriv v2 HS256 stream JWT against:
+ * - Derived key HMAC-SHA256(METAT5_HMAC_SECRET, "metat5-broker-stream-v2")
+ * - alg === "HS256"
+ * - iss === "trade-deriv-broker"
+ * - aud === "metat5-stream"
+ * - scope === "metat5_stream" (or space-delimited scopes containing metat5_stream)
+ * - unexpired exp & lifetime <= 300s (with 15s clock skew tolerance)
+ * - optional expected externalUserId / accountRef ownership match
+ */
+export function verifyTradeDerivStreamJwt(
+  token: string,
+  hmacSecret: string,
+  expected?: { externalUserId?: string; accountRef?: string; nowSec?: number }
+): { valid: true; claims: VerifiedStreamJwtClaims } | { valid: false; code: 4001 | 4003; reason: string } {
+  if (!hmacSecret || hmacSecret.length < 16) {
+    return { valid: false, code: 4001, reason: 'METAT5_HMAC_SECRET not configured for stream JWT verification.' };
+  }
+  const parts = token.trim().split('.');
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    return { valid: false, code: 4001, reason: 'Malformed stream JWT.' };
+  }
+  const [headerB64, bodyB64, sigB64] = parts;
+  let header: { alg?: string; typ?: string };
+  let payload: Record<string, unknown>;
+  try {
+    header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
+    payload = JSON.parse(Buffer.from(bodyB64, 'base64url').toString('utf8'));
+  } catch {
+    return { valid: false, code: 4001, reason: 'Invalid stream JWT encoding.' };
+  }
+  if (header.alg !== 'HS256') {
+    return { valid: false, code: 4001, reason: 'Stream JWT must use HS256.' };
+  }
+
+  const derivedKey = deriveTradeDerivStreamKey(hmacSecret);
+  const expectedSig = crypto
+    .createHmac('sha256', derivedKey)
+    .update(`${headerB64}.${bodyB64}`, 'utf8')
+    .digest('base64url');
+  if (!safeEqualStrings(sigB64, expectedSig)) {
+    return { valid: false, code: 4001, reason: 'Invalid stream JWT signature.' };
+  }
+
+  const iss = readOptionalString(payload.iss);
+  const audRaw = payload.aud;
+  const audMatches =
+    audRaw === STREAM_JWT_AUDIENCE ||
+    (Array.isArray(audRaw) && audRaw.includes(STREAM_JWT_AUDIENCE));
+  const scopeRaw = readOptionalString(payload.scope) ?? '';
+  const scopes = scopeRaw.split(/\s+/).filter(Boolean);
+  const hasScope = scopes.includes(STREAM_JWT_SCOPE);
+
+  if (iss !== STREAM_JWT_ISSUER) {
+    return { valid: false, code: 4001, reason: 'Stream JWT issuer mismatch.' };
+  }
+  if (!audMatches) {
+    return { valid: false, code: 4001, reason: 'Stream JWT audience mismatch.' };
+  }
+  if (!hasScope) {
+    return { valid: false, code: 4003, reason: 'Stream JWT missing required metat5_stream scope.' };
+  }
+
+  const nowSec = expected?.nowSec ?? Math.floor(Date.now() / 1000);
+  const iat = readOptionalFiniteNumber(payload.iat);
+  const exp = readOptionalFiniteNumber(payload.exp);
+  if (iat === undefined || exp === undefined) {
+    return { valid: false, code: 4001, reason: 'Stream JWT missing iat or exp claim.' };
+  }
+  if (exp <= nowSec) {
+    return { valid: false, code: 4001, reason: 'Stream JWT has expired.' };
+  }
+  if (iat > nowSec + 15) {
+    return { valid: false, code: 4001, reason: 'Stream JWT issued in the future.' };
+  }
+  if (exp - iat <= 0 || exp - iat > STREAM_JWT_TTL_SECONDS) {
+    return { valid: false, code: 4001, reason: 'Stream JWT exceeds maximum 300s lifetime.' };
+  }
+
+  const sub = readOptionalString(payload.sub);
+  const externalUserId =
+    readOptionalString(payload.externalUserId) ??
+    readOptionalString(payload.userId) ??
+    sub;
+  const accountRef = readOptionalString(payload.accountRef) ?? readOptionalString(payload.account_ref);
+
+  if (expected?.externalUserId && externalUserId && externalUserId !== expected.externalUserId) {
+    return { valid: false, code: 4003, reason: 'Stream JWT does not belong to the requested customer.' };
+  }
+  if (expected?.accountRef && accountRef && accountRef !== expected.accountRef) {
+    return { valid: false, code: 4003, reason: 'Stream JWT does not belong to the requested account.' };
+  }
+
+  return {
+    valid: true,
+    claims: {
+      iss,
+      aud: STREAM_JWT_AUDIENCE,
+      scope: scopeRaw,
+      sub,
+      externalUserId,
+      accountRef,
+      iat,
+      exp,
+      jti: readOptionalString(payload.jti),
+    },
+  };
+}
 
 export type TradeDerivExecutionMode = 'broker_authoritative' | 'local_internal';
 
 export interface TradeDerivS2SConfig {
   configured: boolean;
   baseUrl: string | null;
+  wsUrl: string | null;
+  wsConfigured: boolean;
+  hmacSecretConfigured: boolean;
+  s2sSecretConfigured: boolean;
   secretConfigured: boolean;
   keyId: string;
   authLoginPath: string | null;
+  streamTokenPath: string;
   directLoginConfigured: boolean;
   eventsPath: string | null;
   executionMode: TradeDerivExecutionMode;
@@ -75,36 +503,64 @@ function normalizeOptionalPath(raw: string | undefined): string | null {
   return val.startsWith('/') ? val : `/${val}`;
 }
 
+function resolveOutboundHmacSecret(): string {
+  const hmacSecret = process.env.METAT5_HMAC_SECRET?.trim() || '';
+  if (hmacSecret.length >= 16) return hmacSecret;
+  return '';
+}
+
+function resolveTradeDerivBaseUrl(): string | null {
+  const primary = process.env.TRADEDERIV_BASE_URL?.trim();
+  const legacy = process.env.TRADE_DERIV_API_BASE_URL?.trim();
+  return validateExternalHttpsUrl(primary || legacy);
+}
+
 /**
- * Reads explicit server-to-server configuration for TRADE DERIV.
- * Defaults to the canonical TRADE DERIV `/api/metat5/*` contract paths.
- * Never hardcodes secrets or fabricates balances.
+ * Reads explicit server-to-server configuration for TradeDeriv v2.
+ * Uses TRADEDERIV_BASE_URL, TRADEDERIV_WS_URL, TRADEDERIV_AUTH_LOGIN_PATH,
+ * TRADEDERIV_STREAM_TOKEN_PATH, METAT5_SERVICE_KEY_ID, and METAT5_HMAC_SECRET.
+ * Never silently substitutes METAT5_SSO_SHARED_SECRET or TRADE_DERIV_S2S_SECRET for METAT5_HMAC_SECRET.
  */
 export function getTradeDerivS2SConfig(): TradeDerivS2SConfig {
-  const baseUrl = validateExternalHttpsUrl(process.env.TRADE_DERIV_API_BASE_URL);
-  const secret = process.env.TRADE_DERIV_S2S_SECRET?.trim() || '';
-  const secretConfigured = secret.length >= 16;
-  const keyId = process.env.TRADE_DERIV_S2S_KEY_ID?.trim() || 'metat5-primary';
+  const baseUrl = resolveTradeDerivBaseUrl();
+  const wsUrl = validateExternalWssUrl(process.env.TRADEDERIV_WS_URL);
+  const hmacSecret = process.env.METAT5_HMAC_SECRET?.trim() || '';
+  const s2sSecret = process.env.TRADE_DERIV_S2S_SECRET?.trim() || '';
+  const hmacSecretConfigured = hmacSecret.length >= 16;
+  const s2sSecretConfigured = s2sSecret.length >= 16;
+  const secretConfigured = hmacSecretConfigured || s2sSecretConfigured;
+  const keyId = process.env.METAT5_SERVICE_KEY_ID?.trim() || 'metat5-primary';
 
   const balancePath = normalizePath(
     process.env.TRADE_DERIV_WALLET_BALANCE_PATH,
-    CANONICAL_TRADE_DERIV_PATHS.internalAccount
+    CANONICAL_TRADE_DERIV_PATHS.accountByUser
   );
   const settlePath = normalizePath(
     process.env.TRADE_DERIV_WALLET_SETTLE_PATH,
-    CANONICAL_TRADE_DERIV_PATHS.internalReconcile
+    CANONICAL_TRADE_DERIV_PATHS.reconcile
   );
   const withdrawVerifyPath = normalizePath(
     process.env.TRADE_DERIV_WALLET_WITHDRAW_VERIFY_PATH,
-    CANONICAL_TRADE_DERIV_PATHS.internalFundsTransfer
+    CANONICAL_TRADE_DERIV_PATHS.withdrawals
   );
-
   const orderCancelPath = normalizePath(
     process.env.TRADE_DERIV_ORDER_CANCEL_PATH,
-    CANONICAL_TRADE_DERIV_PATHS.internalOrderCancel
+    CANONICAL_TRADE_DERIV_PATHS.accountOrderCancel
   );
-  const authLoginPath = normalizeOptionalPath(process.env.TRADE_DERIV_AUTH_LOGIN_PATH);
-  const eventsPath = normalizeOptionalPath(process.env.TRADE_DERIV_EVENTS_PATH);
+
+  const rawAuthLoginOverride = process.env.TRADEDERIV_AUTH_LOGIN_PATH?.trim() || '';
+  const authLoginPath = rawAuthLoginOverride
+    ? normalizeOptionalPath(rawAuthLoginOverride)
+    : CANONICAL_TRADE_DERIV_PATHS.authVerifyCredentials;
+
+  const streamTokenPath = normalizePath(
+    process.env.TRADEDERIV_STREAM_TOKEN_PATH,
+    CANONICAL_TRADE_DERIV_PATHS.streamToken
+  );
+
+  const eventsPath = normalizeOptionalPath(
+    process.env.TRADE_DERIV_EVENTS_PATH || CANONICAL_TRADE_DERIV_PATHS.accountEvents
+  );
   const executionMode: TradeDerivExecutionMode =
     process.env.TRADE_DERIV_EXECUTION_MODE?.trim().toLowerCase() === 'local_internal' &&
     process.env.NODE_ENV !== 'production'
@@ -112,12 +568,17 @@ export function getTradeDerivS2SConfig(): TradeDerivS2SConfig {
       : 'broker_authoritative';
 
   return {
-    configured: Boolean(baseUrl && secretConfigured),
+    configured: Boolean(baseUrl && hmacSecretConfigured),
     baseUrl,
+    wsUrl,
+    wsConfigured: Boolean(wsUrl && hmacSecretConfigured),
+    hmacSecretConfigured,
+    s2sSecretConfigured,
     secretConfigured,
     keyId,
     authLoginPath,
-    directLoginConfigured: Boolean(baseUrl && secretConfigured && authLoginPath),
+    streamTokenPath,
+    directLoginConfigured: Boolean(baseUrl && hmacSecretConfigured && authLoginPath),
     eventsPath,
     executionMode,
     balancePath,
@@ -128,9 +589,33 @@ export function getTradeDerivS2SConfig(): TradeDerivS2SConfig {
   };
 }
 
+/** Lowercase hex SHA-256 digest of the UTF-8 raw HTTP request body. */
+export function hashRawBodySha256(rawBody: string): string {
+  return crypto.createHash('sha256').update(rawBody, 'utf8').digest('hex');
+}
+
 /**
- * Canonical HMAC-SHA256 signing formula:
- * hex(HMAC_SHA256(secret, `${timestamp}.${nonce}.${METHOD}.${path}.${rawBody}`))
+ * Constructs the exact TradeDeriv v2 canonical signing string:
+ * `${METHOD}\n${EXACT_PATH_WITH_QUERY}\n${timestamp}\n${nonce}\n${sha256Hex(rawBody)}`
+ * Preserves the exact pathname and query string (ordering and encoding) as transmitted.
+ */
+export function buildTradeDerivCanonicalString(params: {
+  timestamp: string;
+  nonce: string;
+  method: string;
+  path: string;
+  rawBody: string;
+}): string {
+  const method = params.method.trim().toUpperCase();
+  const rawPath = params.path || '/';
+  const exactPathWithQuery = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+  const bodyHash = hashRawBodySha256(params.rawBody);
+  return `${method}\n${exactPathWithQuery}\n${params.timestamp.trim()}\n${params.nonce.trim()}\n${bodyHash}`;
+}
+
+/**
+ * Computes the TradeDeriv v2 HTTP HMAC signature:
+ * `v1=<lowercase hexadecimal HMAC-SHA256>`
  */
 export function signTradeDerivS2SPayload(params: {
   secret: string;
@@ -140,8 +625,14 @@ export function signTradeDerivS2SPayload(params: {
   path: string;
   rawBody: string;
 }): string {
-  const canonical = `${params.timestamp}.${params.nonce}.${params.method.toUpperCase()}.${params.path}.${params.rawBody}`;
-  return crypto.createHmac('sha256', params.secret).update(canonical).digest('hex');
+  const canonical = buildTradeDerivCanonicalString(params);
+  const digest = crypto.createHmac('sha256', params.secret).update(canonical, 'utf8').digest('hex');
+  return `v1=${digest}`;
+}
+
+/** Generates a cryptographically random 24-character nonce matching [A-Za-z0-9_-]{16,128}. */
+export function generateS2SNonce(): string {
+  return crypto.randomBytes(18).toString('base64url');
 }
 
 export function verifyTradeDerivS2SSignature(params: {
@@ -153,17 +644,31 @@ export function verifyTradeDerivS2SSignature(params: {
   rawBody: string;
   providedSignature: string;
 }): { valid: boolean; reason?: string } {
-  const tsNum = Number(params.timestamp);
-  if (!Number.isFinite(tsNum) || tsNum <= 0) {
-    return { valid: false, reason: 'Invalid X-TradeDeriv-Timestamp header.' };
+  const tsStr = params.timestamp.trim();
+  if (!/^\d+$/.test(tsStr)) {
+    return { valid: false, reason: 'Invalid X-MetaT5-Timestamp header.' };
+  }
+  const tsNum = Number(tsStr);
+  if (!Number.isSafeInteger(tsNum) || tsNum <= 0) {
+    return { valid: false, reason: 'Invalid X-MetaT5-Timestamp header.' };
   }
   const nowSec = Math.floor(Date.now() / 1000);
   if (Math.abs(nowSec - tsNum) > S2S_MAX_CLOCK_SKEW_SECONDS) {
-    return { valid: false, reason: 'S2S request timestamp outside allowed replay window.' };
+    return { valid: false, reason: 'S2S request timestamp outside allowed ±300s replay window.' };
   }
   const cleanNonce = params.nonce.trim();
-  if (cleanNonce.length < 12 || cleanNonce.length > 128) {
-    return { valid: false, reason: 'Invalid X-TradeDeriv-Nonce header.' };
+  if (!S2S_NONCE_PATTERN.test(cleanNonce)) {
+    return {
+      valid: false,
+      reason: 'Invalid X-MetaT5-Nonce header (must be 16–128 chars matching [A-Za-z0-9_-]).',
+    };
+  }
+  const providedSig = params.providedSignature.trim();
+  if (!S2S_SIGNATURE_PATTERN.test(providedSig)) {
+    return {
+      valid: false,
+      reason: 'Invalid X-MetaT5-Signature format (expected v1=<64 lowercase hex>).',
+    };
   }
   const nowMs = Date.now();
   pruneExpiredNonces(nowMs);
@@ -172,13 +677,13 @@ export function verifyTradeDerivS2SSignature(params: {
   }
   const expected = signTradeDerivS2SPayload({
     secret: params.secret,
-    timestamp: params.timestamp,
+    timestamp: tsStr,
     nonce: cleanNonce,
     method: params.method,
     path: params.path,
     rawBody: params.rawBody,
   });
-  if (!safeEqualStrings(params.providedSignature.trim().toLowerCase(), expected.toLowerCase())) {
+  if (!safeEqualStrings(providedSig, expected)) {
     return { valid: false, reason: 'Invalid S2S HMAC signature.' };
   }
   seenS2SNonces.set(cleanNonce, nowMs + S2S_MAX_CLOCK_SKEW_SECONDS * 2000);
@@ -186,52 +691,116 @@ export function verifyTradeDerivS2SSignature(params: {
 }
 
 /**
- * Express middleware protecting inbound server-to-server calls from TRADE DERIV backend.
- * Fails closed (503) when TRADE_DERIV_S2S_SECRET is not configured.
+ * Extracts ONLY the authoritative TradeDeriv v2 HMAC header set:
+ * X-MetaT5-Key-Id, X-MetaT5-Timestamp, X-MetaT5-Nonce, X-MetaT5-Signature.
+ * Rejects deprecated X-TradeDeriv-* headers and duplicate competing auth headers.
+ */
+export function extractCanonicalHmacHeaders(headers: Record<string, unknown>):
+  | {
+      ok: true;
+      keyId: string;
+      timestamp: string;
+      nonce: string;
+      signature: string;
+    }
+  | { ok: false; error: string } {
+  const get = (name: string) => {
+    const val = headers[name.toLowerCase()];
+    return typeof val === 'string' ? val.trim() : '';
+  };
+
+  const hasLegacyCompeting = Boolean(
+    get('x-tradederiv-key-id') ||
+      get('x-tradederiv-timestamp') ||
+      get('x-tradederiv-nonce') ||
+      get('x-tradederiv-signature') ||
+      get('x-metat5-service-key-id')
+  );
+  if (hasLegacyCompeting) {
+    return {
+      ok: false,
+      error:
+        'Deprecated or competing HMAC headers rejected. Use only X-MetaT5-Key-Id, X-MetaT5-Timestamp, X-MetaT5-Nonce, and X-MetaT5-Signature.',
+    };
+  }
+
+  const keyId = get('x-metat5-key-id');
+  const timestamp = get('x-metat5-timestamp');
+  const nonce = get('x-metat5-nonce');
+  const signature = get('x-metat5-signature');
+
+  if (!keyId || !timestamp || !nonce || !signature) {
+    return {
+      ok: false,
+      error:
+        'Missing required HMAC headers (X-MetaT5-Key-Id, X-MetaT5-Timestamp, X-MetaT5-Nonce, X-MetaT5-Signature).',
+    };
+  }
+
+  return { ok: true, keyId, timestamp, nonce, signature };
+}
+
+/**
+ * Express middleware protecting inbound server-to-server calls from TRADE DERIV.
+ * Validates the exact X-MetaT5-* header set and v1=<hex> HMAC-SHA256 signature.
  */
 export function requireTradeDerivS2S(req: Request, res: Response, next: NextFunction): void {
-  const secret = process.env.TRADE_DERIV_S2S_SECRET?.trim() || '';
-  if (secret.length < 16) {
+  const hmacSecret = process.env.METAT5_HMAC_SECRET?.trim() || '';
+  const s2sSecret = process.env.TRADE_DERIV_S2S_SECRET?.trim() || '';
+  const candidateSecrets: string[] = [];
+  if (hmacSecret.length >= 16) candidateSecrets.push(hmacSecret);
+  if (s2sSecret.length >= 16 && s2sSecret !== hmacSecret) candidateSecrets.push(s2sSecret);
+
+  if (candidateSecrets.length === 0) {
     res.status(503).json({
-      error: 'TRADE DERIV server-to-server integration secret (TRADE_DERIV_S2S_SECRET) is not configured.',
+      error: 'METAT5_HMAC_SECRET is not configured for TradeDeriv S2S verification.',
     });
     return;
   }
 
-  const timestamp = String(req.headers['x-tradederiv-timestamp'] || '').trim();
-  const nonce = String(req.headers['x-tradederiv-nonce'] || '').trim();
-  const signature = String(req.headers['x-tradederiv-signature'] || '').trim();
-  if (!timestamp || !nonce || !signature) {
-    res.status(401).json({
-      error:
-        'Missing required S2S authentication headers (X-TradeDeriv-Timestamp, X-TradeDeriv-Nonce, X-TradeDeriv-Signature).',
-    });
+  const extracted = extractCanonicalHmacHeaders(req.headers as Record<string, unknown>);
+  if (!extracted.ok) {
+    res.status(401).json({ error: extracted.error });
     return;
   }
 
   const rawBody = typeof (req as any).rawBody === 'string' ? (req as any).rawBody : '';
-  const pathOnly = (req.originalUrl || req.url || '/').split('?')[0];
-  const check = verifyTradeDerivS2SSignature({
-    secret,
-    timestamp,
-    nonce,
-    method: req.method,
-    path: pathOnly,
-    rawBody,
-    providedSignature: signature,
-  });
+  const exactPathWithQuery = req.originalUrl || req.url || '/';
 
-  if (!check.valid) {
-    res.status(401).json({ error: check.reason || 'Unauthorized S2S request.' });
-    return;
+  let lastReason = 'Unauthorized S2S request.';
+  for (const secret of candidateSecrets) {
+    const check = verifyTradeDerivS2SSignature({
+      secret,
+      timestamp: extracted.timestamp,
+      nonce: extracted.nonce,
+      method: req.method,
+      path: exactPathWithQuery,
+      rawBody,
+      providedSignature: extracted.signature,
+    });
+    if (check.valid) {
+      next();
+      return;
+    }
+    if (check.reason) lastReason = check.reason;
+    if (
+      lastReason.includes('replay') ||
+      lastReason.includes('timestamp') ||
+      lastReason.includes('Nonce') ||
+      lastReason.includes('format')
+    ) {
+      break;
+    }
   }
 
-  next();
+  res.status(401).json({ error: lastReason });
 }
 
 export interface AuthoritativeCfdAccountSnapshot {
   externalUserId: string;
+  accountRef?: string;
   cfdAccountId?: string;
+  accountNumber?: string;
   currency: string;
   allocatedBalance: number;
   availableBalance?: number;
@@ -239,6 +808,7 @@ export interface AuthoritativeCfdAccountSnapshot {
   usedMargin?: number;
   freeMargin?: number;
   equity?: number;
+  marginLevel?: number;
   floatingPnl?: number;
   realizedPnl?: number;
   email?: string;
@@ -254,6 +824,7 @@ export interface RedeemedSsoCodeResult {
   fullName: string;
   currency?: string;
   leverage?: number;
+  accountRef?: string;
   cfdAccountId?: string;
   issuer: string | null;
   audience: string | null;
@@ -269,6 +840,14 @@ const CIRCUIT_FAILURE_THRESHOLD = 5;
 const CIRCUIT_OPEN_COOLDOWN_MS = 30_000;
 
 export type CircuitBreakerState = 'closed' | 'open' | 'half_open';
+
+function fillPath(template: string, params: Record<string, string>): string {
+  let out = template;
+  for (const [k, v] of Object.entries(params)) {
+    out = out.replace(`{${k}}`, encodeURIComponent(v));
+  }
+  return out;
+}
 
 class TradeDerivS2SClient {
   private circuitState: CircuitBreakerState = 'closed';
@@ -317,7 +896,6 @@ class TradeDerivS2SClient {
   }
 
   private recordUpstreamFailure(status: number, reason: string): void {
-    // Only trip circuit on connectivity/5xx outages, not customer 4xx validation/auth errors
     if (status > 0 && status < 500) return;
     this.consecutiveFailures += 1;
     this.lastUpstreamError = reason.slice(0, 160);
@@ -333,34 +911,37 @@ class TradeDerivS2SClient {
     return base + jitter;
   }
 
-  private buildSignedHeaders(
+  /**
+   * Emits ONLY the exact authoritative TradeDeriv v2 HMAC headers (no competing mirrors).
+   */
+  public buildSignedHeaders(
     method: string,
-    pathOnly: string,
+    exactPathWithQuery: string,
     rawBody: string,
     opts?: { secretOverride?: string; idempotencyKey?: string }
   ): Record<string, string> {
     const cfg = getTradeDerivS2SConfig();
-    const secret = opts?.secretOverride?.trim() || process.env.TRADE_DERIV_S2S_SECRET?.trim() || '';
+    const secret = opts?.secretOverride?.trim() || resolveOutboundHmacSecret();
     const timestamp = String(Math.floor(Date.now() / 1000));
-    const nonce = crypto.randomBytes(18).toString('base64url');
+    const nonce = generateS2SNonce();
     const signature = signTradeDerivS2SPayload({
       secret,
       timestamp,
       nonce,
       method,
-      path: pathOnly,
+      path: exactPathWithQuery,
       rawBody,
     });
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json',
-      'X-TradeDeriv-Key-Id': cfg.keyId,
-      'X-TradeDeriv-Timestamp': timestamp,
-      'X-TradeDeriv-Nonce': nonce,
-      'X-TradeDeriv-Signature': signature,
+      'X-MetaT5-Key-Id': cfg.keyId,
+      'X-MetaT5-Timestamp': timestamp,
+      'X-MetaT5-Nonce': nonce,
+      'X-MetaT5-Signature': signature,
     };
     if (opts?.idempotencyKey) {
-      headers['X-Idempotency-Key'] = opts.idempotencyKey;
+      headers['Idempotency-Key'] = opts.idempotencyKey;
     }
     return headers;
   }
@@ -379,130 +960,18 @@ class TradeDerivS2SClient {
   }
 
   public isSsoRedeemConfigured(): boolean {
-    const baseUrl = validateExternalHttpsUrl(process.env.TRADE_DERIV_API_BASE_URL);
+    const baseUrl = resolveTradeDerivBaseUrl();
     const sso = resolveSsoConfig();
-    const s2sSecret = process.env.TRADE_DERIV_S2S_SECRET?.trim() || '';
-    return Boolean(baseUrl && (sso.sharedSecretConfigured || s2sSecret.length >= 16));
-  }
-
-  /**
-   * Federates direct customer email/password verification to TRADE DERIV's authoritative auth endpoint.
-   * Requires explicit TRADE_DERIV_AUTH_LOGIN_PATH (never fabricates an unverified endpoint path).
-   * Never logs, persists, or returns plaintext passwords.
-   */
-  public async verifyCustomerCredentials(params: {
-    email: string;
-    password: string;
-    ipAddress?: string | null;
-    userAgent?: string | null;
-  }): Promise<
-    | {
-        ok: true;
-        externalUserId: string;
-        email: string;
-        fullName: string;
-        currency?: string;
-        leverage?: number;
-        cfdAccountId?: string;
-        status?: string;
-      }
-    | { ok: false; configured: boolean; status: number; error: string }
-  > {
-    const cfg = getTradeDerivS2SConfig();
-    if (!cfg.configured || !cfg.authLoginPath) {
-      return {
-        ok: false,
-        configured: false,
-        status: 503,
-        error:
-          'Direct TRADE DERIV credential login endpoint (TRADE_DERIV_AUTH_LOGIN_PATH) is not configured.',
-      };
+    if (sso.strictMode) {
+      return Boolean(baseUrl && sso.sharedSecretConfigured);
     }
-
-    const result = await this.request<Record<string, any>>({
-      method: 'POST',
-      path: cfg.authLoginPath,
-      body: {
-        email: params.email.trim().toLowerCase(),
-        password: params.password,
-        ...(params.ipAddress ? { ipAddress: params.ipAddress } : {}),
-        ...(params.userAgent ? { userAgent: params.userAgent.slice(0, 240) } : {}),
-      },
-    });
-
-    if (!result.ok) {
-      return {
-        ok: false,
-        configured: result.configured,
-        status: result.status === 500 ? 502 : result.status,
-        error:
-          result.status === 401
-            ? 'Invalid TRADE DERIV email or password.'
-            : result.status === 403
-              ? result.error || 'TRADE DERIV account is disabled or suspended.'
-              : result.error,
-      };
-    }
-
-    const d = result.data;
-    const userObj = d.user && typeof d.user === 'object' ? d.user : d;
-    const externalUserId = String(
-      userObj.externalUserId ??
-        userObj.external_user_id ??
-        userObj.userId ??
-        userObj.user_id ??
-        userObj.sub ??
-        userObj.id ??
-        ''
-    ).trim();
-    const email = String(userObj.email ?? d.email ?? params.email).trim().toLowerCase();
-    const status = typeof userObj.status === 'string' ? userObj.status.trim().toLowerCase() : 'active';
-    if (!externalUserId || !email) {
-      return {
-        ok: false,
-        configured: true,
-        status: 502,
-        error: 'TRADE DERIV authentication response missing required user identifier or email.',
-      };
-    }
-    if (status !== 'active' && status !== 'enabled' && status !== 'verified') {
-      return {
-        ok: false,
-        configured: true,
-        status: 403,
-        error: `TRADE DERIV account is ${status}. Contact support.`,
-      };
-    }
-
-    const fullName =
-      String(userObj.fullName ?? userObj.full_name ?? userObj.name ?? '').trim() ||
-      email.split('@')[0] ||
-      'TRADE DERIV Trader';
-    const rawLeverage = Number(d.leverage ?? userObj.leverage);
-    const currencyRaw = d.currency ?? userObj.currency;
-
-    return {
-      ok: true,
-      externalUserId,
-      email,
-      fullName,
-      currency: typeof currencyRaw === 'string' ? currencyRaw.trim().toUpperCase().slice(0, 8) : undefined,
-      leverage:
-        Number.isFinite(rawLeverage) && rawLeverage > 0
-          ? Math.min(2000, Math.floor(rawLeverage))
-          : undefined,
-      cfdAccountId:
-        typeof (d.cfdAccountId ?? d.cfd_account_id ?? d.accountId) === 'string'
-          ? String(d.cfdAccountId ?? d.cfd_account_id ?? d.accountId).trim()
-          : undefined,
-      status,
-    };
+    return Boolean(baseUrl && sso.sharedSecretConfigured);
   }
 
   private async request<T>(params: {
-    method: 'GET' | 'POST';
+    method: 'GET' | 'POST' | 'PATCH';
     path: string;
-    query?: Record<string, string | number | undefined>;
+    query?: Record<string, string | number | boolean | undefined>;
     body?: Record<string, unknown>;
     idempotencyKey?: string;
     secretOverride?: string;
@@ -510,20 +979,24 @@ class TradeDerivS2SClient {
   }): Promise<S2SResult<T>> {
     const cfg = getTradeDerivS2SConfig();
     const effectiveSecret =
-      params.secretOverride?.trim() || process.env.TRADE_DERIV_S2S_SECRET?.trim() || '';
+      params.secretOverride !== undefined
+        ? params.secretOverride.trim()
+        : resolveOutboundHmacSecret();
     if (!cfg.baseUrl || effectiveSecret.length < 16) {
       return {
         ok: false,
         configured: false,
         status: 503,
         error: params.requireSsoSecret
-          ? 'TRADE_DERIV_API_BASE_URL and METAT5_SSO_SHARED_SECRET (or TRADE_DERIV_S2S_SECRET) must be configured.'
-          : 'TRADE_DERIV_API_BASE_URL and TRADE_DERIV_S2S_SECRET must both be configured for live S2S sync.',
+          ? 'TRADEDERIV_BASE_URL and METAT5_SSO_SHARED_SECRET must be configured.'
+          : 'TRADEDERIV_BASE_URL and METAT5_HMAC_SECRET must both be configured for live broker calls.',
       };
     }
 
-    const url = new URL(params.path, cfg.baseUrl);
-    if (url.origin !== new URL(cfg.baseUrl).origin) {
+    const baseOrigin = new URL(cfg.baseUrl).origin;
+    const rawInputPath = params.path.startsWith('/') ? params.path : `/${params.path}`;
+    const url = new URL(rawInputPath, cfg.baseUrl);
+    if (url.origin !== baseOrigin) {
       return {
         ok: false,
         configured: true,
@@ -531,18 +1004,29 @@ class TradeDerivS2SClient {
         error: 'Refused cross-origin redirect path for TRADE DERIV S2S call.',
       };
     }
-    if (params.query) {
+
+    let exactPathWithQuery: string;
+    const hasQueryOverrides =
+      params.query !== undefined &&
+      Object.values(params.query).some((val) => val !== undefined && String(val).trim() !== '');
+    if (hasQueryOverrides && params.query) {
       for (const [key, val] of Object.entries(params.query)) {
         if (val !== undefined && String(val).trim() !== '') {
           url.searchParams.set(key, String(val));
         }
       }
+      exactPathWithQuery = `${url.pathname}${url.search}`;
+    } else if (/^\/[^#]*$/.test(rawInputPath) && rawInputPath.includes('?')) {
+      // Preserve exact query parameter ordering and encoding verbatim when already supplied in params.path
+      exactPathWithQuery = rawInputPath;
+    } else {
+      exactPathWithQuery = `${url.pathname}${url.search}`;
     }
+    const targetUrl = `${baseOrigin}${exactPathWithQuery}`;
 
     const isSafeToRetry = params.method === 'GET' || Boolean(params.idempotencyKey);
     const maxAttempts = isSafeToRetry ? 2 : 1;
 
-    // Fail fast while circuit breaker is open so unavailable broker endpoints cannot stall Render workers
     const cb = this.getCircuitState();
     if (cb.state === 'open') {
       return {
@@ -553,19 +1037,20 @@ class TradeDerivS2SClient {
       };
     }
 
-    const rawBody = params.body === undefined ? '' : JSON.stringify(params.body);
+    const hasBody = params.method === 'POST' || params.method === 'PATCH';
+    const rawBody = hasBody && params.body !== undefined ? JSON.stringify(params.body) : '';
     let lastError = 'TRADE DERIV S2S request failed.';
     let lastStatus = 502;
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       try {
-        const res = await fetch(url.toString(), {
+        const res = await fetch(targetUrl, {
           method: params.method,
-          headers: this.buildSignedHeaders(params.method, url.pathname, rawBody, {
+          headers: this.buildSignedHeaders(params.method, exactPathWithQuery, rawBody, {
             secretOverride: effectiveSecret,
             idempotencyKey: params.idempotencyKey,
           }),
-          body: params.method === 'POST' ? rawBody : undefined,
+          body: hasBody ? rawBody : undefined,
           signal: AbortSignal.timeout(8000),
         });
 
@@ -619,18 +1104,221 @@ class TradeDerivS2SClient {
     return { ok: false, configured: true, status: lastStatus, error: lastError };
   }
 
+  // =========================================================================
+  // Direct Customer Authentication & Stream Tokens
+  // =========================================================================
+
   /**
-   * Canonical SSO redemption: POST /api/metat5/sso/redeem
-   * Uses METAT5_SSO_SHARED_SECRET (falling back to TRADE_DERIV_S2S_SECRET if needed).
-   * Strictly validates issuer, audience, state, expiry, and user identity fields.
+   * POST /api/integrations/metat5/auth/verify-credentials
+   * Sends exact TradeDeriv v2 payload: { email, password, accountRef?, isVirtual }.
+   * Never logs or persists submitted plaintext passwords or exposes stream tokens to browsers.
+   */
+  public async verifyCustomerCredentials(params: {
+    email: string;
+    password: string;
+    accountRef?: string;
+    isVirtual?: boolean;
+  }): Promise<
+    | MappedTradeDerivLoginResult
+    | { ok: false; configured: boolean; status: number; error: string }
+  > {
+    const cfg = getTradeDerivS2SConfig();
+    if (!cfg.configured || !cfg.authLoginPath) {
+      return {
+        ok: false,
+        configured: false,
+        status: 503,
+        error:
+          'Direct TRADE DERIV credential login is not configured (set TRADEDERIV_BASE_URL and METAT5_HMAC_SECRET).',
+      };
+    }
+
+    const result = await this.request<Record<string, any>>({
+      method: 'POST',
+      path: cfg.authLoginPath,
+      body: {
+        email: params.email.trim().toLowerCase(),
+        password: params.password,
+        ...(params.accountRef ? { accountRef: params.accountRef } : {}),
+        isVirtual: params.isVirtual ?? false,
+      },
+    });
+
+    if (!result.ok) {
+      return {
+        ok: false,
+        configured: result.configured,
+        status: result.status === 500 ? 502 : result.status,
+        error:
+          result.status === 401
+            ? 'Invalid TRADE DERIV email or password.'
+            : result.status === 403
+              ? result.error || 'TRADE DERIV account is disabled or suspended.'
+              : result.error,
+      };
+    }
+
+    const mapped = mapTradeDerivLoginResponse(result.data, params.email);
+    if (!mapped.ok) {
+      return { ok: false, configured: true, status: mapped.status, error: mapped.error };
+    }
+
+    return mapped.data;
+  }
+
+  private parseStreamTokenResponse(
+    d: Record<string, any>
+  ): ({ ok: true } & MappedTradeDerivStreamGrant) | { ok: false; configured: boolean; status: number; error: string } {
+    const streamObj =
+      d.stream && typeof d.stream === 'object' && !Array.isArray(d.stream)
+        ? (d.stream as Record<string, unknown>)
+        : d;
+    const token = readOptionalString(streamObj.token ?? streamObj.streamToken);
+    if (!token || token.length < 16) {
+      return {
+        ok: false,
+        configured: true,
+        status: 502,
+        error: 'TRADE DERIV stream token response missing valid short-lived stream JWT.',
+      };
+    }
+    const expiresInSec = readOptionalFiniteNumber(
+      streamObj.expiresInSeconds ?? streamObj.expiresIn ?? streamObj.expires_in
+    );
+    return {
+      ok: true,
+      token,
+      wsUrl: readOptionalString(streamObj.wsUrl),
+      expiresAt: readOptionalString(streamObj.expiresAt),
+      expiresInSeconds:
+        expiresInSec !== undefined && expiresInSec > 0 ? Math.floor(expiresInSec) : STREAM_JWT_TTL_SECONDS,
+    };
+  }
+
+  /**
+   * POST /api/integrations/metat5/stream/token
+   * Acquires a short-lived HS256 stream JWT from TradeDeriv (never mints locally).
+   */
+  public async requestStreamToken(params: {
+    externalUserId: string;
+    accountRef?: string;
+    cfdAccountId?: string;
+    accountNumber?: string;
+  }) {
+    const cfg = getTradeDerivS2SConfig();
+    if (!cfg.configured) {
+      return {
+        ok: false as const,
+        configured: false,
+        status: 503,
+        error: 'TRADEDERIV_BASE_URL and METAT5_HMAC_SECRET must be configured to request stream tokens.',
+      };
+    }
+
+    const result = await this.request<Record<string, any>>({
+      method: 'POST',
+      path: cfg.streamTokenPath,
+      body: {
+        externalUserId: params.externalUserId,
+        userId: params.externalUserId,
+        ...(params.accountRef ? { accountRef: params.accountRef } : {}),
+        ...(params.cfdAccountId ? { cfdAccountId: params.cfdAccountId } : {}),
+        ...(params.accountNumber ? { accountNumber: params.accountNumber } : {}),
+      },
+    });
+    if (!result.ok) return result;
+    return this.parseStreamTokenResponse(result.data);
+  }
+
+  /** POST /api/integrations/metat5/accounts/:accountRef/stream-token */
+  public async requestAccountStreamToken(accountRef: string, payload?: Record<string, unknown>) {
+    const result = await this.request<Record<string, any>>({
+      method: 'POST',
+      path: fillPath(CANONICAL_TRADE_DERIV_PATHS.accountStreamToken, { accountRef }),
+      body: payload ?? {},
+    });
+    if (!result.ok) return result;
+    return this.parseStreamTokenResponse(result.data);
+  }
+
+  // =========================================================================
+  // Service Status, Config & SSO Lifecycle
+  // =========================================================================
+
+  /** GET /api/integrations/metat5/status */
+  public async getStatus() {
+    return this.request<Record<string, unknown>>({
+      method: 'GET',
+      path: CANONICAL_TRADE_DERIV_PATHS.status,
+    });
+  }
+
+  /** POST /api/integrations/metat5/status */
+  public async updateStatus(payload: Record<string, unknown>, idempotencyKey?: string) {
+    return this.request<Record<string, unknown>>({
+      method: 'POST',
+      path: CANONICAL_TRADE_DERIV_PATHS.status,
+      body: payload,
+      idempotencyKey,
+    });
+  }
+
+  /** GET /api/integrations/metat5/config */
+  public async getConfig() {
+    return this.request<Record<string, unknown>>({
+      method: 'GET',
+      path: CANONICAL_TRADE_DERIV_PATHS.config,
+    });
+  }
+
+  /** POST /api/integrations/metat5/sso/tickets */
+  public async createSsoTicket(payload: Record<string, unknown>, idempotencyKey?: string) {
+    const sso = resolveSsoConfig();
+    return this.request<Record<string, unknown>>({
+      method: 'POST',
+      path: CANONICAL_TRADE_DERIV_PATHS.ssoTickets,
+      body: payload,
+      idempotencyKey,
+      secretOverride: sso.sharedSecret || '',
+      requireSsoSecret: true,
+    });
+  }
+
+  /** POST /api/integrations/metat5/sso/tickets/:ticketId/revoke */
+  public async revokeSsoTicket(ticketId: string, payload?: Record<string, unknown>, idempotencyKey?: string) {
+    const sso = resolveSsoConfig();
+    return this.request<Record<string, unknown>>({
+      method: 'POST',
+      path: fillPath(CANONICAL_TRADE_DERIV_PATHS.ssoTicketRevoke, { ticketId }),
+      body: payload ?? {},
+      idempotencyKey,
+      secretOverride: sso.sharedSecret || '',
+      requireSsoSecret: true,
+    });
+  }
+
+  /** POST /api/integrations/metat5/sso/revoke */
+  public async revokeSsoSession(payload: Record<string, unknown>, idempotencyKey?: string) {
+    const sso = resolveSsoConfig();
+    return this.request<Record<string, unknown>>({
+      method: 'POST',
+      path: CANONICAL_TRADE_DERIV_PATHS.ssoRevoke,
+      body: payload,
+      idempotencyKey,
+      secretOverride: sso.sharedSecret || '',
+      requireSsoSecret: true,
+    });
+  }
+
+  /**
+   * POST /api/integrations/metat5/sso/redeem
+   * Strictly requires METAT5_SSO_SHARED_SECRET (never silently substitutes METAT5_HMAC_SECRET or TRADE_DERIV_S2S_SECRET).
    */
   public async redeemSsoCode(params: {
     ssoCode: string;
     state?: string | null;
   }): Promise<RedeemedSsoCodeResult | { ok: false; status: number; error: string }> {
     const sso = resolveSsoConfig();
-    const s2sSecret = process.env.TRADE_DERIV_S2S_SECRET?.trim() || '';
-    const secret = sso.sharedSecret || s2sSecret;
     const result = await this.request<Record<string, any>>({
       method: 'POST',
       path: CANONICAL_TRADE_DERIV_PATHS.ssoRedeem,
@@ -640,7 +1328,7 @@ class TradeDerivS2SClient {
         audience: sso.audience ?? undefined,
         issuer: sso.issuer ?? undefined,
       },
-      secretOverride: secret,
+      secretOverride: sso.sharedSecret || '',
       requireSsoSecret: true,
     });
 
@@ -651,7 +1339,7 @@ class TradeDerivS2SClient {
     const d = result.data;
     const userObj = d.user && typeof d.user === 'object' ? d.user : d;
     const externalUserId = String(
-      userObj.externalUserId ?? userObj.external_user_id ?? userObj.userId ?? userObj.user_id ?? userObj.sub ?? userObj.id ?? ''
+      userObj.userId ?? userObj.externalUserId ?? userObj.external_user_id ?? userObj.sub ?? userObj.id ?? ''
     ).trim();
     const email = String(userObj.email ?? d.email ?? '').trim().toLowerCase();
     if (!externalUserId || !email) {
@@ -662,7 +1350,7 @@ class TradeDerivS2SClient {
       };
     }
 
-    const claimIssuer = typeof (d.iss ?? d.issuer) === 'string' ? String(d.iss ?? d.issuer).trim() : null;
+    const claimIssuer = readOptionalString(d.iss ?? d.issuer) ?? null;
     if (sso.strictMode && sso.issuer) {
       if (!claimIssuer || !safeEqualStrings(claimIssuer, sso.issuer)) {
         return { ok: false, status: 401, error: 'TRADE DERIV SSO redemption issuer mismatch.' };
@@ -681,7 +1369,7 @@ class TradeDerivS2SClient {
       }
     }
 
-    const stateEcho = typeof d.state === 'string' ? d.state.trim() : null;
+    const stateEcho = readOptionalString(d.state) ?? null;
     if (params.state && stateEcho && !safeEqualStrings(stateEcho, params.state)) {
       return { ok: false, status: 401, error: 'TRADE DERIV SSO state verification failed.' };
     }
@@ -703,24 +1391,20 @@ class TradeDerivS2SClient {
     }
 
     const fullName =
-      String(userObj.fullName ?? userObj.full_name ?? userObj.name ?? '').trim() ||
-      email.split('@')[0] ||
-      'TRADE DERIV Trader';
-
-    const rawLeverage = Number(d.leverage ?? userObj.leverage);
-    const currencyRaw = d.currency ?? userObj.currency;
+      readOptionalString(userObj.fullName ?? userObj.full_name ?? userObj.name) ??
+      (email.split('@')[0] || 'TRADE DERIV Trader');
+    const rawLeverage = readOptionalFiniteNumber(d.leverage ?? userObj.leverage);
+    const currencyRaw = readOptionalString(d.currency ?? userObj.currency);
 
     return {
       ok: true,
       externalUserId,
       email,
       fullName,
-      currency: typeof currencyRaw === 'string' ? currencyRaw.trim().toUpperCase().slice(0, 8) : undefined,
-      leverage: Number.isFinite(rawLeverage) && rawLeverage > 0 ? Math.min(2000, Math.floor(rawLeverage)) : undefined,
-      cfdAccountId:
-        typeof (d.cfdAccountId ?? d.cfd_account_id ?? d.accountId) === 'string'
-          ? String(d.cfdAccountId ?? d.cfd_account_id ?? d.accountId).trim()
-          : undefined,
+      currency: currencyRaw ? currencyRaw.toUpperCase().slice(0, 8) : undefined,
+      leverage: rawLeverage !== undefined && rawLeverage > 0 ? Math.min(2000, Math.floor(rawLeverage)) : undefined,
+      accountRef: readOptionalString(d.accountRef ?? d.account_ref),
+      cfdAccountId: readOptionalString(d.cfdAccountId ?? d.cfd_account_id),
       issuer: claimIssuer,
       audience: audList.length > 0 ? audList.join(',') : null,
       expiresAt: expiresAtIso,
@@ -728,31 +1412,117 @@ class TradeDerivS2SClient {
     };
   }
 
+  // =========================================================================
+  // Instruments, Quotes & Candles (Broker Catalog / Sync)
+  // =========================================================================
+
+  /** GET /api/integrations/metat5/instruments */
+  public async getInstruments(query?: Record<string, string | number | boolean | undefined>) {
+    return this.request<Record<string, unknown>>({
+      method: 'GET',
+      path: CANONICAL_TRADE_DERIV_PATHS.instruments,
+      query,
+    });
+  }
+
+  /** GET /api/integrations/metat5/instruments/:symbol */
+  public async getInstrument(symbol: string) {
+    return this.request<Record<string, unknown>>({
+      method: 'GET',
+      path: fillPath(CANONICAL_TRADE_DERIV_PATHS.instrumentBySymbol, { symbol }),
+    });
+  }
+
+  /** GET /api/integrations/metat5/quotes */
+  public async getQuotes(query?: Record<string, string | number | boolean | undefined>) {
+    return this.request<Record<string, unknown>>({
+      method: 'GET',
+      path: CANONICAL_TRADE_DERIV_PATHS.quotes,
+      query,
+    });
+  }
+
+  /** GET /api/integrations/metat5/candles */
+  public async getCandles(query?: Record<string, string | number | boolean | undefined>) {
+    return this.request<Record<string, unknown>>({
+      method: 'GET',
+      path: CANONICAL_TRADE_DERIV_PATHS.candles,
+      query,
+    });
+  }
+
+  // =========================================================================
+  // Accounts & Snapshots
+  // =========================================================================
+
+  /** GET /api/integrations/metat5/accounts */
+  public async listAccounts(query?: Record<string, string | number | boolean | undefined>) {
+    return this.request<Record<string, unknown>>({
+      method: 'GET',
+      path: CANONICAL_TRADE_DERIV_PATHS.accounts,
+      query,
+    });
+  }
+
+  /** GET /api/integrations/metat5/accounts/:accountRef */
+  public async getAccountByRef(accountRef: string) {
+    return this.request<Record<string, unknown>>({
+      method: 'GET',
+      path: fillPath(CANONICAL_TRADE_DERIV_PATHS.accountByRef, { accountRef }),
+    });
+  }
+
+  /** GET /api/integrations/metat5/accounts/by-user/:externalUserId */
+  public async getAccountByUser(externalUserId: string) {
+    return this.request<Record<string, unknown>>({
+      method: 'GET',
+      path: fillPath(CANONICAL_TRADE_DERIV_PATHS.accountByUser, { externalUserId }),
+    });
+  }
+
+  /** GET /api/integrations/metat5/accounts/:accountRef/snapshot */
+  public async getAccountSnapshot(accountRef: string) {
+    return this.request<Record<string, unknown>>({
+      method: 'GET',
+      path: fillPath(CANONICAL_TRADE_DERIV_PATHS.accountSnapshot, { accountRef }),
+    });
+  }
+
   /**
-   * Canonical GET /api/metat5/internal/account (or configured TRADE_DERIV_WALLET_BALANCE_PATH).
-   * Never fabricates a balance.
+   * Fetches authoritative CFD account snapshot by externalUserId
+   * (GET /api/integrations/metat5/accounts/by-user/:externalUserId)
+   * or by accountRef snapshot when provided. Never fabricates balances.
    */
-  public async fetchAuthoritativeCfdAccount(externalUserId: string): Promise<
+  public async fetchAuthoritativeCfdAccount(
+    externalUserId: string,
+    accountRef?: string
+  ): Promise<
     | { ok: true; configured: true; snapshot: AuthoritativeCfdAccountSnapshot }
     | { ok: false; configured: boolean; status: number; error: string }
   > {
-    const cfg = getTradeDerivS2SConfig();
-    const usesTemplate = cfg.balancePath.includes('{externalUserId}');
-    const path = usesTemplate
-      ? cfg.balancePath.replace('{externalUserId}', encodeURIComponent(externalUserId))
-      : cfg.balancePath;
+    const path = accountRef
+      ? fillPath(CANONICAL_TRADE_DERIV_PATHS.accountSnapshot, { accountRef })
+      : fillPath(getTradeDerivS2SConfig().balancePath, { externalUserId });
 
     const result = await this.request<Record<string, any>>({
       method: 'GET',
       path,
-      query: usesTemplate ? undefined : { externalUserId, external_user_id: externalUserId },
     });
 
     if (!result.ok) {
       return { ok: false, configured: result.configured, status: result.status, error: result.error };
     }
 
-    const data = result.data.account && typeof result.data.account === 'object' ? result.data.account : result.data;
+    const root = result.data;
+    const data =
+      root.snapshot && typeof root.snapshot === 'object'
+        ? root.snapshot
+        : root.primaryAccount && typeof root.primaryAccount === 'object'
+          ? root.primaryAccount
+          : root.account && typeof root.account === 'object'
+            ? root.account
+            : root;
+
     const rawBal =
       data.allocatedBalance ??
       data.allocated_balance ??
@@ -772,19 +1542,18 @@ class TradeDerivS2SClient {
     }
 
     const numOpt = (v: unknown): number | undefined => {
-      const n = Number(v);
-      return Number.isFinite(n) ? Number(n.toFixed(2)) : undefined;
+      const n = readOptionalFiniteNumber(v);
+      return n !== undefined ? Number(n.toFixed(2)) : undefined;
     };
 
     return {
       ok: true,
       configured: true,
       snapshot: {
-        externalUserId: String(data.externalUserId ?? data.external_user_id ?? externalUserId),
-        cfdAccountId:
-          typeof (data.cfdAccountId ?? data.cfd_account_id ?? data.accountId) === 'string'
-            ? String(data.cfdAccountId ?? data.cfd_account_id ?? data.accountId)
-            : undefined,
+        externalUserId: String(data.externalUserId ?? data.external_user_id ?? data.userId ?? externalUserId),
+        accountRef: readOptionalString(data.accountRef ?? data.account_ref),
+        cfdAccountId: readOptionalString(data.cfdAccountId ?? data.cfd_account_id),
+        accountNumber: readOptionalString(data.accountNumber ?? data.account_number),
         currency: String(data.currency ?? 'USD').toUpperCase().slice(0, 8),
         allocatedBalance: Number(numericBal.toFixed(2)),
         availableBalance: numOpt(data.availableBalance ?? data.available_balance),
@@ -792,151 +1561,234 @@ class TradeDerivS2SClient {
         usedMargin: numOpt(data.usedMargin ?? data.used_margin ?? data.margin),
         freeMargin: numOpt(data.freeMargin ?? data.free_margin),
         equity: numOpt(data.equity),
+        marginLevel: numOpt(data.marginLevel ?? data.margin_level),
         floatingPnl: numOpt(data.floatingPnl ?? data.floating_pnl),
         realizedPnl: numOpt(data.realizedPnl ?? data.realized_pnl),
-        email: typeof data.email === 'string' ? data.email : undefined,
-        fullName: typeof (data.fullName ?? data.full_name) === 'string' ? String(data.fullName ?? data.full_name) : undefined,
+        email: readOptionalString(data.email),
+        fullName: readOptionalString(data.fullName ?? data.full_name),
         leverage:
-          typeof data.leverage === 'number' && Number.isFinite(data.leverage)
-            ? Math.max(1, Math.min(2000, Math.floor(data.leverage)))
+          numOpt(data.leverage) !== undefined
+            ? Math.max(1, Math.min(2000, Math.floor(numOpt(data.leverage)!)))
             : undefined,
-        updatedAt: typeof (data.updatedAt ?? data.updated_at) === 'string' ? String(data.updatedAt ?? data.updated_at) : undefined,
+        updatedAt: readOptionalString(data.updatedAt ?? data.updated_at),
       },
     };
   }
 
-  /** Canonical GET /api/metat5/internal/positions */
-  public async fetchPositions(externalUserId: string) {
+  // =========================================================================
+  // Trading Operations (Broker-Authoritative with Idempotency-Key)
+  // =========================================================================
+
+  /** GET /api/integrations/metat5/accounts/:accountRef/positions */
+  public async fetchPositions(accountRef: string) {
     return this.request<Record<string, unknown>>({
       method: 'GET',
-      path: CANONICAL_TRADE_DERIV_PATHS.internalPositions,
-      query: { externalUserId, external_user_id: externalUserId },
+      path: fillPath(CANONICAL_TRADE_DERIV_PATHS.accountPositions, { accountRef }),
     });
   }
 
-  /** Canonical GET /api/metat5/internal/orders */
-  public async fetchOrders(externalUserId: string) {
+  /** GET /api/integrations/metat5/accounts/:accountRef/orders */
+  public async fetchOrders(accountRef: string) {
     return this.request<Record<string, unknown>>({
       method: 'GET',
-      path: CANONICAL_TRADE_DERIV_PATHS.internalOrders,
-      query: { externalUserId, external_user_id: externalUserId },
+      path: fillPath(CANONICAL_TRADE_DERIV_PATHS.accountOrders, { accountRef }),
     });
   }
 
-  /** Canonical GET /api/metat5/internal/ledger */
-  public async fetchLedger(externalUserId: string) {
+  /** POST /api/integrations/metat5/accounts/:accountRef/orders */
+  public async createOrder(
+    accountRef: string,
+    payload: Record<string, unknown>,
+    idempotencyKey: string
+  ) {
+    return this.request<Record<string, unknown>>({
+      method: 'POST',
+      path: fillPath(CANONICAL_TRADE_DERIV_PATHS.accountOrders, { accountRef }),
+      body: { ...payload, idempotencyKey },
+      idempotencyKey,
+    });
+  }
+
+  /** PATCH /api/integrations/metat5/accounts/:accountRef/orders/:orderId */
+  public async modifyOrder(
+    accountRef: string,
+    orderId: string,
+    payload: Record<string, unknown>,
+    idempotencyKey: string
+  ) {
+    return this.request<Record<string, unknown>>({
+      method: 'PATCH',
+      path: fillPath(CANONICAL_TRADE_DERIV_PATHS.accountOrderById, { accountRef, orderId }),
+      body: { ...payload, idempotencyKey },
+      idempotencyKey,
+    });
+  }
+
+  /** POST /api/integrations/metat5/accounts/:accountRef/orders/:orderId/cancel */
+  public async cancelOrder(
+    accountRef: string,
+    orderId: string,
+    payload: Record<string, unknown>,
+    idempotencyKey: string
+  ) {
+    return this.request<Record<string, unknown>>({
+      method: 'POST',
+      path: fillPath(CANONICAL_TRADE_DERIV_PATHS.accountOrderCancel, { accountRef, orderId }),
+      body: { ...payload, idempotencyKey },
+      idempotencyKey,
+    });
+  }
+
+  /** PATCH /api/integrations/metat5/accounts/:accountRef/positions/:positionId */
+  public async modifyPosition(
+    accountRef: string,
+    positionId: string,
+    payload: Record<string, unknown>,
+    idempotencyKey: string
+  ) {
+    return this.request<Record<string, unknown>>({
+      method: 'PATCH',
+      path: fillPath(CANONICAL_TRADE_DERIV_PATHS.accountPositionById, { accountRef, positionId }),
+      body: { ...payload, idempotencyKey },
+      idempotencyKey,
+    });
+  }
+
+  /** POST /api/integrations/metat5/accounts/:accountRef/positions/:positionId/close */
+  public async closePosition(
+    accountRef: string,
+    positionId: string,
+    payload: Record<string, unknown>,
+    idempotencyKey: string
+  ) {
+    return this.request<Record<string, unknown>>({
+      method: 'POST',
+      path: fillPath(CANONICAL_TRADE_DERIV_PATHS.accountPositionClose, { accountRef, positionId }),
+      body: { ...payload, idempotencyKey },
+      idempotencyKey,
+    });
+  }
+
+  /** GET /api/integrations/metat5/accounts/:accountRef/deals */
+  public async fetchDeals(accountRef: string, query?: Record<string, string | number | undefined>) {
     return this.request<Record<string, unknown>>({
       method: 'GET',
-      path: CANONICAL_TRADE_DERIV_PATHS.internalLedger,
-      query: { externalUserId, external_user_id: externalUserId },
+      path: fillPath(CANONICAL_TRADE_DERIV_PATHS.accountDeals, { accountRef }),
+      query,
     });
   }
 
-  /** Canonical POST /api/metat5/internal/positions/open */
-  public async openPosition(payload: Record<string, unknown>, idempotencyKey: string) {
-    return this.request<Record<string, unknown>>({
-      method: 'POST',
-      path: CANONICAL_TRADE_DERIV_PATHS.internalPositionOpen,
-      body: { ...payload, idempotencyKey },
-      idempotencyKey,
-    });
-  }
-
-  /** Canonical POST /api/metat5/internal/positions/:positionUid/modify */
-  public async modifyPosition(positionUid: string, payload: Record<string, unknown>, idempotencyKey: string) {
-    const path = CANONICAL_TRADE_DERIV_PATHS.internalPositionModify.replace(
-      '{positionUid}',
-      encodeURIComponent(positionUid)
-    );
-    return this.request<Record<string, unknown>>({
-      method: 'POST',
-      path,
-      body: { ...payload, idempotencyKey },
-      idempotencyKey,
-    });
-  }
-
-  /** Canonical POST /api/metat5/internal/positions/:positionUid/close */
-  public async closePosition(positionUid: string, payload: Record<string, unknown>, idempotencyKey: string) {
-    const path = CANONICAL_TRADE_DERIV_PATHS.internalPositionClose.replace(
-      '{positionUid}',
-      encodeURIComponent(positionUid)
-    );
-    return this.request<Record<string, unknown>>({
-      method: 'POST',
-      path,
-      body: { ...payload, idempotencyKey },
-      idempotencyKey,
-    });
-  }
-
-  /** Canonical POST /api/metat5/internal/orders */
-  public async createOrder(payload: Record<string, unknown>, idempotencyKey: string) {
-    return this.request<Record<string, unknown>>({
-      method: 'POST',
-      path: CANONICAL_TRADE_DERIV_PATHS.internalOrders,
-      body: { ...payload, idempotencyKey },
-      idempotencyKey,
-    });
-  }
-
-  /** Cancel pending order on TRADE DERIV (uses TRADE_DERIV_ORDER_CANCEL_PATH or canonical path) */
-  public async cancelOrder(orderUid: string, payload: Record<string, unknown>, idempotencyKey: string) {
-    const path = getTradeDerivS2SConfig().orderCancelPath.replace(
-      '{orderUid}',
-      encodeURIComponent(orderUid)
-    );
-    return this.request<Record<string, unknown>>({
-      method: 'POST',
-      path,
-      body: { ...payload, idempotencyKey },
-      idempotencyKey,
-    });
-  }
-
-  /**
-   * Incremental sequence-based broker event sync.
-   * Requires explicit TRADE_DERIV_EVENTS_PATH (never invents an unverified endpoint path).
-   */
-  public async fetchEventsSince(externalUserId: string, afterSeq: number, limit = 100) {
-    const cfg = getTradeDerivS2SConfig();
-    if (!cfg.configured || !cfg.eventsPath) {
-      return {
-        ok: false as const,
-        configured: false,
-        status: 503,
-        error: 'Incremental broker events path (TRADE_DERIV_EVENTS_PATH) is not configured.',
-      };
-    }
+  /** GET /api/integrations/metat5/accounts/:accountRef/events */
+  public async fetchEventsSince(accountRef: string, afterSeq: number, limit = 100) {
     return this.request<Record<string, unknown>>({
       method: 'GET',
-      path: cfg.eventsPath,
+      path: fillPath(CANONICAL_TRADE_DERIV_PATHS.accountEvents, { accountRef }),
       query: {
-        externalUserId,
+        sinceSeq: Math.max(0, Math.floor(afterSeq)),
         afterSeq: Math.max(0, Math.floor(afterSeq)),
         limit: Math.min(200, Math.max(1, Math.floor(limit))),
       },
     });
   }
 
-  /** Canonical POST /api/metat5/internal/funds/transfer */
+  /** POST /api/integrations/metat5/accounts/:accountRef/risk-check */
+  public async riskCheck(accountRef: string, payload: Record<string, unknown>) {
+    return this.request<Record<string, unknown>>({
+      method: 'POST',
+      path: fillPath(CANONICAL_TRADE_DERIV_PATHS.accountRiskCheck, { accountRef }),
+      body: payload,
+    });
+  }
+
+  // =========================================================================
+  // Rollover, Allocations, Withdrawals, Margin Sync, Reconcile & Ledger
+  // =========================================================================
+
+  /** POST /api/integrations/metat5/rollover/swap */
+  public async triggerRolloverSwap(payload: Record<string, unknown>, idempotencyKey: string) {
+    return this.request<Record<string, unknown>>({
+      method: 'POST',
+      path: CANONICAL_TRADE_DERIV_PATHS.rolloverSwap,
+      body: { ...payload, idempotencyKey },
+      idempotencyKey,
+    });
+  }
+
+  /** POST /api/integrations/metat5/allocations */
+  public async createAllocation(payload: Record<string, unknown>, idempotencyKey: string) {
+    return this.request<Record<string, unknown>>({
+      method: 'POST',
+      path: CANONICAL_TRADE_DERIV_PATHS.allocations,
+      body: { ...payload, idempotencyKey },
+      idempotencyKey,
+    });
+  }
+
+  /** POST /api/integrations/metat5/withdrawals */
+  public async createWithdrawal(payload: Record<string, unknown>, idempotencyKey: string) {
+    return this.request<Record<string, unknown>>({
+      method: 'POST',
+      path: CANONICAL_TRADE_DERIV_PATHS.withdrawals,
+      body: { ...payload, idempotencyKey },
+      idempotencyKey,
+    });
+  }
+
+  /** POST /api/integrations/metat5/margin-sync */
+  public async syncMargin(payload: Record<string, unknown>, idempotencyKey?: string) {
+    return this.request<Record<string, unknown>>({
+      method: 'POST',
+      path: CANONICAL_TRADE_DERIV_PATHS.marginSync,
+      body: payload,
+      idempotencyKey,
+    });
+  }
+
+  /** POST /api/integrations/metat5/reconcile */
+  public async reconcile(payload: Record<string, unknown>, idempotencyKey: string) {
+    return this.request<Record<string, unknown>>({
+      method: 'POST',
+      path: CANONICAL_TRADE_DERIV_PATHS.reconcile,
+      body: { ...payload, idempotencyKey },
+      idempotencyKey,
+    });
+  }
+
+  /** GET /api/integrations/metat5/ledger */
+  public async fetchLedger(query?: Record<string, string | number | undefined>) {
+    return this.request<Record<string, unknown>>({
+      method: 'GET',
+      path: CANONICAL_TRADE_DERIV_PATHS.ledger,
+      query,
+    });
+  }
+
+  /** GET /api/integrations/metat5/reconciliation/reports */
+  public async fetchReconciliationReports(query?: Record<string, string | number | undefined>) {
+    return this.request<Record<string, unknown>>({
+      method: 'GET',
+      path: CANONICAL_TRADE_DERIV_PATHS.reconciliationReports,
+      query,
+    });
+  }
+
+  /** Routes allocation/withdrawal transfers to exact /allocations or /withdrawals endpoints. */
   public async requestFundsTransfer(payload: {
     externalUserId: string;
     direction: 'allocation_in' | 'withdrawal_out';
     amount: number;
     currency: string;
     idempotencyKey: string;
+    accountRef?: string;
     notes?: string;
   }) {
-    return this.request<Record<string, unknown>>({
-      method: 'POST',
-      path: getTradeDerivS2SConfig().withdrawVerifyPath,
-      body: payload,
-      idempotencyKey: payload.idempotencyKey,
-    });
+    if (payload.direction === 'allocation_in') {
+      return this.createAllocation(payload, payload.idempotencyKey);
+    }
+    return this.createWithdrawal(payload, payload.idempotencyKey);
   }
 
-  /** Canonical POST /api/metat5/internal/reconcile */
+  /** POST /api/integrations/metat5/reconcile */
   public async notifyTradeSettlement(payload: {
     idempotencyKey: string;
     externalUserId: string;
@@ -952,12 +1804,7 @@ class TradeDerivS2SClient {
     occurredAt: string;
     metadata?: Record<string, unknown>;
   }): Promise<{ ok: boolean; configured: boolean; error?: string }> {
-    const result = await this.request<Record<string, unknown>>({
-      method: 'POST',
-      path: getTradeDerivS2SConfig().settlePath,
-      body: payload,
-      idempotencyKey: payload.idempotencyKey,
-    });
+    const result = await this.reconcile(payload, payload.idempotencyKey);
     if (!result.ok) {
       return { ok: false, configured: result.configured, error: result.error };
     }

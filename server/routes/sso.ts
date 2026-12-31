@@ -13,6 +13,7 @@ import {
   isSecureRequest,
   parseCookies,
   renderOAuthCallbackHtml,
+  resolveSessionCookieAttributes,
   safeEqualStrings,
   serializeCookie,
   sha256Hex,
@@ -23,6 +24,7 @@ import { resolveSsoConfig } from '../services/configValidation.ts';
 import { generateId, hashPassword, signToken, verifyToken } from '../services/crypto.ts';
 import { store } from '../services/store.ts';
 import { tradeDerivClient } from '../services/tradeDerivClient.ts';
+import { tradeDerivWsClient } from '../services/tradeDerivWsClient.ts';
 import { tradeDerivCfdAdapter } from '../brokers/tradeDerivCfdAdapter.ts';
 
 export const ssoRouter = Router();
@@ -571,8 +573,7 @@ ssoRouter.get('/url', (req: Request, res: Response) => {
         maxAgeSeconds: 600,
         path: '/auth/callback',
         httpOnly: true,
-        secure: isSecureRequest(req),
-        sameSite: isSecureRequest(req) ? 'None' : 'Lax',
+        ...resolveSessionCookieAttributes(req),
       })
     );
     res.setHeader('Cache-Control', 'no-store');
@@ -602,8 +603,7 @@ ssoRouter.get('/login', (req: Request, res: Response) => {
         maxAgeSeconds: 600,
         path: '/auth/callback',
         httpOnly: true,
-        secure: isSecureRequest(req),
-        sameSite: isSecureRequest(req) ? 'None' : 'Lax',
+        ...resolveSessionCookieAttributes(req),
       })
     );
     res.redirect(302, url);
@@ -624,7 +624,7 @@ ssoRouter.get('/session', async (req: Request, res: Response) => {
 
   const payload = verifyToken(cookieToken);
   if (!payload) {
-    clearCookie(res, OAUTH_SESSION_COOKIE, '/', isSecureRequest(req));
+    clearCookie(res, OAUTH_SESSION_COOKIE, '/', isSecureRequest(req), req);
     res.json({ authenticated: false, token: null, user: null });
     return;
   }
@@ -634,14 +634,14 @@ ssoRouter.get('/session', async (req: Request, res: Response) => {
     const nowMs = Date.now();
     const expiresMs = session ? new Date(session.expiresAt).getTime() : 0;
     if (!session || session.revokedAt || expiresMs <= nowMs) {
-      clearCookie(res, OAUTH_SESSION_COOKIE, '/', isSecureRequest(req));
+      clearCookie(res, OAUTH_SESSION_COOKIE, '/', isSecureRequest(req), req);
       res.json({ authenticated: false, token: null, user: null });
       return;
     }
 
     const user = await store.getUserById(payload.sub);
     if (!user || user.status !== 'active') {
-      clearCookie(res, OAUTH_SESSION_COOKIE, '/', isSecureRequest(req));
+      clearCookie(res, OAUTH_SESSION_COOKIE, '/', isSecureRequest(req), req);
       res.json({ authenticated: false, token: null, user: null });
       return;
     }
@@ -662,15 +662,13 @@ ssoRouter.get('/session', async (req: Request, res: Response) => {
         },
         SESSION_TTL_SECONDS
       );
-      const secure = isSecureRequest(req);
       appendSetCookie(
         res,
         serializeCookie(OAUTH_SESSION_COOKIE, activeToken, {
           maxAgeSeconds: SESSION_TTL_SECONDS,
           path: '/',
           httpOnly: true,
-          secure,
-          sameSite: secure ? 'None' : 'Lax',
+          ...resolveSessionCookieAttributes(req),
         })
       );
     }
@@ -706,8 +704,14 @@ ssoRouter.post('/logout', async (req: Request, res: Response) => {
     if (payload?.jti) {
       await store.revokeSession(payload.jti);
     }
+    if (payload?.sub) {
+      const user = await store.getUserById(payload.sub);
+      if (user?.externalUserId) {
+        tradeDerivWsClient.stopUserStream(user.externalUserId);
+      }
+    }
   }
-  clearCookie(res, OAUTH_SESSION_COOKIE, '/', isSecureRequest(req));
+  clearCookie(res, OAUTH_SESSION_COOKIE, '/', isSecureRequest(req), req);
   res.json({ ok: true });
 });
 
@@ -737,6 +741,13 @@ ssoRouter.post('/exchange', async (req: Request, res: Response) => {
       ipAddress: req.ip ?? null,
       userAgent: req.headers['user-agent'] ?? null,
     });
+    if (process.env.TRADEDERIV_WS_URL?.trim()) {
+      tradeDerivWsClient.ensureUserStream({
+        externalUserId: redeemed.identity.externalUserId,
+        accountRef: cfdAccount.externalAccountRef ?? cfdAccount.accountNumber,
+        accountNumber: cfdAccount.accountNumber,
+      });
+    }
     const adminSettings = await store.getAdminSettings();
     appendSetCookie(
       res,
@@ -744,8 +755,7 @@ ssoRouter.post('/exchange', async (req: Request, res: Response) => {
         maxAgeSeconds: SESSION_TTL_SECONDS,
         path: '/',
         httpOnly: true,
-        secure: isSecureRequest(req),
-        sameSite: isSecureRequest(req) ? 'None' : 'Lax',
+        ...resolveSessionCookieAttributes(req),
       })
     );
     res.status(200).json({
@@ -819,7 +829,7 @@ async function redeemTradeDerivSsoCodeAtomic(params: {
   };
 }
 
-// Redeems incoming TRADE DERIV single-use sso_code + state via canonical POST /api/metat5/sso/redeem
+// Redeems incoming TRADE DERIV single-use sso_code + state via canonical POST /api/integrations/metat5/sso/redeem
 ssoRouter.post('/redeem', async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Referrer-Policy', 'no-referrer');
@@ -850,16 +860,21 @@ ssoRouter.post('/redeem', async (req: Request, res: Response) => {
       ipAddress: req.ip ?? null,
       userAgent: req.headers['user-agent'] ?? null,
     });
+    if (process.env.TRADEDERIV_WS_URL?.trim()) {
+      tradeDerivWsClient.ensureUserStream({
+        externalUserId: redeemed.identity.externalUserId,
+        accountRef: cfdAccount.externalAccountRef ?? cfdAccount.accountNumber,
+        accountNumber: cfdAccount.accountNumber,
+      });
+    }
     const adminSettings = await store.getAdminSettings();
-    const secure = isSecureRequest(req);
     appendSetCookie(
       res,
       serializeCookie(OAUTH_SESSION_COOKIE, token, {
         maxAgeSeconds: SESSION_TTL_SECONDS,
         path: '/',
         httpOnly: true,
-        secure,
-        sameSite: secure ? 'None' : 'Lax',
+        ...resolveSessionCookieAttributes(req),
       })
     );
     res.status(200).json({
@@ -907,15 +922,13 @@ ssoRouter.get('/handoff', async (req: Request, res: Response) => {
       ipAddress: req.ip ?? null,
       userAgent: req.headers['user-agent'] ?? null,
     });
-    const secure = isSecureRequest(req);
     appendSetCookie(
       res,
       serializeCookie(OAUTH_SESSION_COOKIE, token, {
         maxAgeSeconds: SESSION_TTL_SECONDS,
         path: '/',
         httpOnly: true,
-        secure,
-        sameSite: secure ? 'None' : 'Lax',
+        ...resolveSessionCookieAttributes(req),
       })
     );
     res.redirect(302, returnTo);
@@ -936,11 +949,11 @@ ssoRouter.get('/handoff', async (req: Request, res: Response) => {
 export async function handleOAuthCallback(req: Request, res: Response): Promise<void> {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Referrer-Policy', 'no-referrer');
-  const secure = isSecureRequest(req);
+  const cookieAttrs = resolveSessionCookieAttributes(req);
   const cookies = parseCookies(req.headers.cookie);
   const stateCookie = cookies[OAUTH_STATE_COOKIE];
 
-  clearCookie(res, OAUTH_STATE_COOKIE, '/auth/callback', secure);
+  clearCookie(res, OAUTH_STATE_COOKIE, '/auth/callback', cookieAttrs.secure, req);
 
   const errorParam = typeof req.query.error === 'string' ? req.query.error : '';
   if (errorParam) {
@@ -988,8 +1001,7 @@ export async function handleOAuthCallback(req: Request, res: Response): Promise<
         maxAgeSeconds: SESSION_TTL_SECONDS,
         path: '/',
         httpOnly: true,
-        secure,
-        sameSite: secure ? 'None' : 'Lax',
+        ...cookieAttrs,
       })
     );
     res.status(200).send(renderOAuthCallbackHtml({ ok: true, provider: identity.provider }));

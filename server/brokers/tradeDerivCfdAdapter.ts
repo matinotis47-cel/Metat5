@@ -197,7 +197,7 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
     if (!isLocalInternal) {
       if (!tradeDerivClient.isConfigured()) {
         throw new BrokerExecutionError(
-          'TRADE DERIV broker integration is not configured (TRADE_DERIV_API_BASE_URL and TRADE_DERIV_S2S_SECRET are required). Order execution is disabled.',
+          'TRADE DERIV broker integration is not configured (TRADEDERIV_BASE_URL and METAT5_HMAC_SECRET are required). Order execution is disabled.',
           503
         );
       }
@@ -229,10 +229,8 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
         },
       };
 
-      const brokerRes =
-        type === 'market'
-          ? await tradeDerivClient.openPosition(payload, idempotencyKey)
-          : await tradeDerivClient.createOrder(payload, idempotencyKey);
+      const accountRef = account.externalAccountRef || account.accountNumber;
+      const brokerRes = await tradeDerivClient.createOrder(accountRef, payload, idempotencyKey);
 
       if (!brokerRes.ok) {
         throw new BrokerExecutionError(
@@ -483,9 +481,11 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
           403
         );
       }
+      const accountRef = params.account.externalAccountRef || params.account.accountNumber;
       const positionUid = position.externalPositionId || String(position.ticketNumber);
       const idempotencyKey = params.idempotencyKey?.trim() || `mod-${crypto.randomUUID()}`;
       const brokerRes = await tradeDerivClient.modifyPosition(
+        accountRef,
         positionUid,
         {
           externalUserId: params.account.tradeDerivUserId,
@@ -551,8 +551,10 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
           403
         );
       }
+      const accountRef = account.externalAccountRef || account.accountNumber;
       const positionUid = position.externalPositionId || String(position.ticketNumber);
       const brokerRes = await tradeDerivClient.closePosition(
+        accountRef,
         positionUid,
         {
           externalUserId: account.tradeDerivUserId,
@@ -795,9 +797,11 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
           403
         );
       }
+      const accountRef = account.externalAccountRef || account.accountNumber;
       const orderUid = order.externalOrderId || String(order.ticketNumber);
       const effectiveIdemKey = idempotencyKey?.trim() || `cnl-${crypto.randomUUID()}`;
       const brokerRes = await tradeDerivClient.cancelOrder(
+        accountRef,
         orderUid,
         {
           externalUserId: account.tradeDerivUserId,

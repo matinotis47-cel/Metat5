@@ -8,10 +8,12 @@ import {
   appendSetCookie,
   clearCookie,
   isSecureRequest,
+  resolveSessionCookieAttributes,
   serializeCookie,
 } from '../services/oauthHelpers.ts';
 import { store } from '../services/store.ts';
 import { tradeDerivClient } from '../services/tradeDerivClient.ts';
+import { tradeDerivWsClient } from '../services/tradeDerivWsClient.ts';
 import { provisionSsoUserAndSession } from './sso.ts';
 
 export const authRouter = Router();
@@ -25,6 +27,8 @@ const registerSchema = z.object({
 const loginSchema = z.object({
   email: z.string().email().max(255),
   password: z.string().min(1).max(128),
+  accountRef: z.string().min(1).max(128).optional(),
+  isVirtual: z.boolean().optional(),
 });
 
 const prefsSchema = z.object({
@@ -147,15 +151,14 @@ authRouter.post('/register', validateBody(registerSchema), async (req, res) => {
       { sub: user.id, email: user.email, role: user.roleName, jti, isAdmin: false },
       60 * 60 * 24
     );
-    const secure = isSecureRequest(req);
+    const cookieAttrs = resolveSessionCookieAttributes(req);
     appendSetCookie(
       res,
       serializeCookie(OAUTH_SESSION_COOKIE, token, {
         maxAgeSeconds: 60 * 60 * 24,
         path: '/',
         httpOnly: true,
-        secure,
-        sameSite: secure ? 'None' : 'Lax',
+        ...cookieAttrs,
       })
     );
     res.status(201).json({ token, user: sanitizeUser(user) });
@@ -176,16 +179,16 @@ authRouter.post('/register', validateBody(registerSchema), async (req, res) => {
 
 authRouter.post('/login', validateBody(loginSchema), async (req, res) => {
   try {
-    const { email, password } = req.body as z.infer<typeof loginSchema>;
+    const { email, password, accountRef, isVirtual } = req.body as z.infer<typeof loginSchema>;
 
-    // Authoritative broker-federated login when TRADE_DERIV_AUTH_LOGIN_PATH is configured.
+    // Authoritative broker-federated login when TRADEDERIV_AUTH_LOGIN_PATH is configured.
     // Never stores TRADE DERIV passwords and never falls back to local password DB on failure.
     if (tradeDerivClient.isDirectLoginConfigured()) {
       const authRes = await tradeDerivClient.verifyCustomerCredentials({
         email,
         password,
-        ipAddress: req.ip ?? null,
-        userAgent: req.headers['user-agent'] ?? null,
+        ...(accountRef ? { accountRef } : {}),
+        isVirtual: isVirtual ?? false,
       });
 
       if (!authRes.ok) {
@@ -215,17 +218,30 @@ authRouter.post('/login', validateBody(loginSchema), async (req, res) => {
         userAgent: req.headers['user-agent'] ?? null,
       });
 
-      const secure = isSecureRequest(req);
+      const cookieAttrs = resolveSessionCookieAttributes(req);
       appendSetCookie(
         res,
         serializeCookie(OAUTH_SESSION_COOKIE, token, {
           maxAgeSeconds: 60 * 60 * 24,
           path: '/',
           httpOnly: true,
-          secure,
-          sameSite: secure ? 'None' : 'Lax',
+          ...cookieAttrs,
         })
       );
+
+      // Open account-scoped broker event stream server-side (never expose stream JWT to browser)
+      if (authRes.stream?.token || process.env.TRADEDERIV_WS_URL?.trim()) {
+        tradeDerivWsClient.ensureUserStream({
+          externalUserId: authRes.externalUserId,
+          accountRef: authRes.accountRef ?? cfdAccount.externalAccountRef ?? cfdAccount.accountNumber,
+          cfdAccountId: authRes.cfdAccountId,
+          accountNumber: authRes.accountNumber ?? cfdAccount.accountNumber,
+          initialToken: authRes.stream?.token,
+          expiresAt: authRes.stream?.expiresAt,
+          expiresInSeconds: authRes.stream?.expiresInSeconds,
+          wsUrl: authRes.stream?.wsUrl,
+        });
+      }
 
       const adminSettings = await store.getAdminSettings();
       res.json({
@@ -251,7 +267,7 @@ authRouter.post('/login', validateBody(loginSchema), async (req, res) => {
       });
       res.status(503).json({
         error:
-          'Direct credential login federation to TRADE DERIV is not configured (TRADE_DERIV_AUTH_LOGIN_PATH is unset). Please sign in via TRADE DERIV SSO.',
+          'Direct credential login federation to TRADE DERIV is not configured (set TRADEDERIV_BASE_URL and METAT5_HMAC_SECRET). Please sign in via TRADE DERIV SSO.',
       });
       return;
     }
@@ -316,15 +332,14 @@ authRouter.post('/login', validateBody(loginSchema), async (req, res) => {
       { sub: user.id, email: user.email, role: user.roleName, jti, isAdmin: false },
       60 * 60 * 24
     );
-    const secure = isSecureRequest(req);
+    const cookieAttrs = resolveSessionCookieAttributes(req);
     appendSetCookie(
       res,
       serializeCookie(OAUTH_SESSION_COOKIE, token, {
         maxAgeSeconds: 60 * 60 * 24,
         path: '/',
         httpOnly: true,
-        secure,
-        sameSite: secure ? 'None' : 'Lax',
+        ...cookieAttrs,
       })
     );
     res.json({ token, user: sanitizeUser(user) });
@@ -338,7 +353,13 @@ authRouter.post('/logout', requireAuth, async (req: AuthenticatedRequest, res) =
   if (req.auth?.jti) {
     await store.revokeSession(req.auth.jti);
   }
-  clearCookie(res, OAUTH_SESSION_COOKIE, '/', isSecureRequest(req));
+  if (req.auth?.sub) {
+    const user = await store.getUserById(req.auth.sub);
+    if (user?.externalUserId) {
+      tradeDerivWsClient.stopUserStream(user.externalUserId);
+    }
+  }
+  clearCookie(res, OAUTH_SESSION_COOKIE, '/', isSecureRequest(req), req);
   res.json({ ok: true });
 });
 

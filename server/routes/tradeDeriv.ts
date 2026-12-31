@@ -7,6 +7,7 @@ import {
   requireTradeDerivS2S,
   tradeDerivClient,
 } from '../services/tradeDerivClient.ts';
+import { tradeDerivWsClient } from '../services/tradeDerivWsClient.ts';
 import { wsHub } from '../ws/socketServer.ts';
 
 export const tradeDerivRouter = Router();
@@ -47,9 +48,30 @@ tradeDerivRouter.get('/status', (_req, res: Response) => {
     marketDataSource: 'deriv_public_ws_only',
     s2sInboundConfigured: cfg.secretConfigured,
     s2sOutboundConfigured: cfg.configured,
+    hmacConfigured: cfg.hmacSecretConfigured,
+    serviceKeyId: cfg.keyId,
     directBrokerLoginConfigured: cfg.directLoginConfigured,
+    authLoginPath: cfg.authLoginPath,
+    streamTokenPath: cfg.streamTokenPath,
+    hmacHeaderSpec: {
+      headers: ['X-MetaT5-Key-Id', 'X-MetaT5-Timestamp', 'X-MetaT5-Nonce', 'X-MetaT5-Signature'],
+      idempotencyHeader: 'Idempotency-Key',
+      canonicalString: '${METHOD}\\n${EXACT_PATH_WITH_QUERY}\\n${timestamp}\\n${nonce}\\n${sha256Hex(rawBody)}',
+      signatureFormat: 'v1=<lowercase-hex-hmac-sha256>',
+      noncePattern: '^[A-Za-z0-9_-]{16,128}$',
+      maxClockSkewSeconds: 300,
+    },
+    wsAuthProtocol: 'stream_jwt_first_frame',
+    wsStreamJwtSpec: {
+      issuer: 'trade-deriv-broker',
+      audience: 'metat5-stream',
+      scope: 'metat5_stream',
+      ttlSeconds: 300,
+      firstFrame: { type: 'auth', token: '<short-lived-stream-token>', sinceSeq: 0 },
+    },
     eventsPathConfigured: Boolean(cfg.eventsPath),
     executionMode: cfg.executionMode,
+    tradeDerivWs: tradeDerivWsClient.getStatus(),
     circuitBreaker: tradeDerivClient.getCircuitState(),
     endpoints: {
       ssoRedeem: '/api/auth/sso/redeem',

@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import WebSocket from 'ws';
+import WebSocket, { WebSocketServer } from 'ws';
 import {
   calculatePositionProfitUsd,
   calculateRequiredMarginUsd,
@@ -60,16 +60,37 @@ import {
   parseCookies,
   renderOAuthCallbackHtml,
   validateExternalHttpsUrl,
+  validateExternalWssUrl,
   verifyStateToken,
 } from '../server/services/oauthHelpers.ts';
 import { MAX_SSO_TICKET_TTL_SECONDS, sanitizeSafeReturnPath } from '../server/routes/sso.ts';
-import { validateIntegrationConfig } from '../server/services/configValidation.ts';
+import {
+  DEFAULT_TRADE_DERIV_AUTH_LOGIN_PATH,
+  validateIntegrationConfig,
+} from '../server/services/configValidation.ts';
 import {
   CANONICAL_TRADE_DERIV_PATHS,
+  S2S_NONCE_PATTERN,
+  S2S_SIGNATURE_PATTERN,
+  STREAM_JWT_AUDIENCE,
+  STREAM_JWT_ISSUER,
+  STREAM_JWT_SCOPE,
+  buildTradeDerivCanonicalString,
+  deriveTradeDerivStreamKey,
+  extractCanonicalHmacHeaders,
+  hashRawBodySha256,
+  mapTradeDerivLoginResponse,
   signTradeDerivS2SPayload,
   tradeDerivClient,
+  verifyTradeDerivS2SSignature,
+  verifyTradeDerivStreamJwt,
 } from '../server/services/tradeDerivClient.ts';
+import { tradeDerivWsClient } from '../server/services/tradeDerivWsClient.ts';
 import { wsHub } from '../server/ws/socketServer.ts';
+import {
+  REQUIRED_METAT5_SCHEMA,
+  evaluateSchemaColumns,
+} from '../db/bootstrap.ts';
 import {
   getDirectMigrationUrl,
   getNeonPoolStats,
@@ -2388,6 +2409,9 @@ test('Strategy Intelligence governance: real-account gate, promotion blocking, p
   const stratCode = `SI_STRAT_${generateId().slice(0, 6).toUpperCase()}`;
   const app = createApp();
   const server = app.listen(0);
+  // Prevent Node's default 5s keepAliveTimeout from closing pooled loopback sockets during >5s monitor runs
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
   const addr = server.address();
   const port = typeof addr === 'object' && addr ? addr.port : 0;
 
@@ -3898,9 +3922,10 @@ test('TRADE DERIV CFD integration: zero Deriv OAuth, migration 0012, S2S HMAC au
       method,
       headers: {
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-        'X-TradeDeriv-Timestamp': timestamp,
-        'X-TradeDeriv-Nonce': nonce,
-        'X-TradeDeriv-Signature': signature,
+        'X-MetaT5-Key-Id': 'metat5-primary',
+        'X-MetaT5-Timestamp': timestamp,
+        'X-MetaT5-Nonce': nonce,
+        'X-MetaT5-Signature': signature,
       },
       body: body !== undefined ? rawBody : undefined,
     });
@@ -4219,7 +4244,9 @@ test('Canonical TRADE DERIV /api/metat5/* contract: METAT5_* env config, sso_cod
     METAT5_SSO_AUDIENCE: process.env.METAT5_SSO_AUDIENCE,
     METAT5_SSO_SHARED_SECRET: process.env.METAT5_SSO_SHARED_SECRET,
     METAT5_SSO_TICKET_TTL_SEC: process.env.METAT5_SSO_TICKET_TTL_SEC,
+    TRADEDERIV_BASE_URL: process.env.TRADEDERIV_BASE_URL,
     TRADE_DERIV_API_BASE_URL: process.env.TRADE_DERIV_API_BASE_URL,
+    METAT5_HMAC_SECRET: process.env.METAT5_HMAC_SECRET,
     TRADE_DERIV_S2S_SECRET: process.env.TRADE_DERIV_S2S_SECRET,
     STRICT_SSO_VALIDATION: process.env.STRICT_SSO_VALIDATION,
   };
@@ -4229,20 +4256,23 @@ test('Canonical TRADE DERIV /api/metat5/* contract: METAT5_* env config, sso_cod
 
   // Check config validator flags missing vars cleanly without exposing secrets
   delete process.env.METAT5_SSO_SHARED_SECRET;
+  delete process.env.METAT5_HMAC_SECRET;
   delete process.env.TRADE_DERIV_S2S_SECRET;
+  delete process.env.TRADEDERIV_BASE_URL;
   delete process.env.TRADE_DERIV_API_BASE_URL;
   const missingReport = validateIntegrationConfig();
   assert.equal(missingReport.ok, false);
   assert.ok(missingReport.missingRequired.includes('METAT5_SSO_SHARED_SECRET'));
-  assert.ok(missingReport.missingRequired.includes('TRADE_DERIV_S2S_SECRET'));
-  assert.ok(missingReport.missingRequired.includes('TRADE_DERIV_API_BASE_URL'));
+  assert.ok(missingReport.missingRequired.includes('METAT5_HMAC_SECRET'));
+  assert.ok(missingReport.missingRequired.includes('TRADEDERIV_BASE_URL'));
 
   process.env.METAT5_URL = 'https://metat5.onrender.com';
   process.env.METAT5_SSO_ISSUER = 'https://app.dqianalyser.site';
   process.env.METAT5_SSO_AUDIENCE = 'https://metat5.onrender.com';
   process.env.METAT5_SSO_SHARED_SECRET = ssoSharedSecret;
   process.env.METAT5_SSO_TICKET_TTL_SEC = '120';
-  process.env.TRADE_DERIV_API_BASE_URL = 'https://app.dqianalyser.site';
+  process.env.TRADEDERIV_BASE_URL = 'https://app.dqianalyser.site';
+  process.env.METAT5_HMAC_SECRET = s2sSecret;
   process.env.TRADE_DERIV_S2S_SECRET = s2sSecret;
   process.env.STRICT_SSO_VALIDATION = 'true';
 
@@ -4306,7 +4336,7 @@ test('Canonical TRADE DERIV /api/metat5/* contract: METAT5_* env config, sso_cod
         });
       }
 
-      if (parsed.pathname === CANONICAL_TRADE_DERIV_PATHS.internalAccount) {
+      if (parsed.pathname.startsWith('/api/integrations/metat5/accounts/by-user/')) {
         return new Response(
           JSON.stringify({
             account: {
@@ -4359,13 +4389,15 @@ test('Canonical TRADE DERIV /api/metat5/* contract: METAT5_* env config, sso_cod
     assert.ok(redeemCall);
     const expectedRedeemSig = signTradeDerivS2SPayload({
       secret: ssoSharedSecret,
-      timestamp: redeemCall.headers['x-tradederiv-timestamp'],
-      nonce: redeemCall.headers['x-tradederiv-nonce'],
+      timestamp: redeemCall.headers['x-metat5-timestamp'],
+      nonce: redeemCall.headers['x-metat5-nonce'],
       method: 'POST',
       path: CANONICAL_TRADE_DERIV_PATHS.ssoRedeem,
       rawBody: redeemCall.rawBody,
     });
-    assert.equal(redeemCall.headers['x-tradederiv-signature'], expectedRedeemSig);
+    assert.equal(redeemCall.headers['x-metat5-signature'], expectedRedeemSig);
+    assert.equal(redeemCall.headers['x-tradederiv-signature'], undefined);
+    assert.equal(redeemCall.headers['x-metat5-service-key-id'], undefined);
 
     // 3. Replaying the same sso_code MUST return 401
     const replayRes = await originalFetch(`${baseUrl}/api/auth/sso/redeem`, {
@@ -4418,20 +4450,20 @@ test('Canonical TRADE DERIV /api/metat5/* contract: METAT5_* env config, sso_cod
     assert.equal(hoffRes.headers.get('referrer-policy'), 'no-referrer');
     assert.ok((hoffRes.headers.get('set-cookie') || '').includes('HttpOnly'));
 
-    // 6. Verify canonical /api/metat5/internal/* S2S client calls & HMAC + X-Idempotency-Key headers
+    // 6. Verify canonical /api/integrations/metat5/* S2S client calls & v1= HMAC + Idempotency-Key headers
+    process.env.METAT5_HMAC_SECRET = s2sSecret;
     const accRes = await tradeDerivClient.fetchAuthoritativeCfdAccount('td-ext-123');
     assert.equal(accRes.ok, true);
     if (accRes.ok) {
       assert.equal(accRes.snapshot.allocatedBalance, 1250.5);
       assert.equal(accRes.snapshot.freeMargin, 1150.5);
     }
-    await tradeDerivClient.fetchPositions('td-ext-123');
-    await tradeDerivClient.fetchOrders('td-ext-123');
-    await tradeDerivClient.fetchLedger('td-ext-123');
-    await tradeDerivClient.openPosition({ symbol: 'EURUSD', volume: 0.1 }, 'idem-open-1');
-    await tradeDerivClient.modifyPosition('pos-uid-1', { stopLoss: 1.09 }, 'idem-mod-1');
-    await tradeDerivClient.closePosition('pos-uid-1', { volume: 0.05 }, 'idem-cls-1');
-    await tradeDerivClient.createOrder({ symbol: 'EURUSD', type: 'buy_limit' }, 'idem-ord-1');
+    await tradeDerivClient.fetchPositions('9001234');
+    await tradeDerivClient.fetchOrders('9001234');
+    await tradeDerivClient.fetchLedger({ externalUserId: 'td-ext-123' });
+    await tradeDerivClient.createOrder('9001234', { symbol: 'EURUSD', volume: 0.1 }, 'idem-open-1');
+    await tradeDerivClient.modifyPosition('9001234', 'pos-uid-1', { stopLoss: 1.09 }, 'idem-mod-1');
+    await tradeDerivClient.closePosition('9001234', 'pos-uid-1', { volume: 0.05 }, 'idem-cls-1');
     await tradeDerivClient.requestFundsTransfer({
       externalUserId: 'td-ext-123',
       direction: 'allocation_in',
@@ -4440,18 +4472,25 @@ test('Canonical TRADE DERIV /api/metat5/* contract: METAT5_* env config, sso_cod
       idempotencyKey: 'idem-xfer-1',
     });
 
-    const openCall = capturedUpstream.find((c) => c.path === CANONICAL_TRADE_DERIV_PATHS.internalPositionOpen);
+    const openCall = capturedUpstream.find((c) => c.path === '/api/integrations/metat5/accounts/9001234/orders' && c.method === 'POST');
     assert.ok(openCall);
-    assert.equal(openCall.headers['x-idempotency-key'], 'idem-open-1');
+    assert.equal(openCall.headers['idempotency-key'], 'idem-open-1');
+    assert.equal(openCall.headers['x-tradederiv-signature'], undefined);
     const expectedS2sSig = signTradeDerivS2SPayload({
       secret: s2sSecret,
-      timestamp: openCall.headers['x-tradederiv-timestamp'],
-      nonce: openCall.headers['x-tradederiv-nonce'],
+      timestamp: openCall.headers['x-metat5-timestamp'],
+      nonce: openCall.headers['x-metat5-nonce'],
       method: 'POST',
-      path: CANONICAL_TRADE_DERIV_PATHS.internalPositionOpen,
+      path: '/api/integrations/metat5/accounts/9001234/orders',
       rawBody: openCall.rawBody,
     });
-    assert.equal(openCall.headers['x-tradederiv-signature'], expectedS2sSig);
+    assert.equal(openCall.headers['x-metat5-signature'], expectedS2sSig);
+    assert.match(openCall.headers['x-metat5-signature'], S2S_SIGNATURE_PATTERN);
+    assert.match(openCall.headers['x-metat5-nonce'], S2S_NONCE_PATTERN);
+
+    const modCall = capturedUpstream.find((c) => c.path === '/api/integrations/metat5/accounts/9001234/positions/pos-uid-1' && c.method === 'PATCH');
+    assert.ok(modCall);
+    assert.equal(modCall.headers['idempotency-key'], 'idem-mod-1');
 
     // 7. Never fabricate success when authoritative upstream returns HTTP 500
     mockUpstreamStatus = 500;
@@ -4469,8 +4508,8 @@ test('Canonical TRADE DERIV /api/metat5/* contract: METAT5_* env config, sso_cod
     assert.equal(statusRes.status, 200);
     const statusJson = (await statusRes.json()) as any;
     assert.equal(statusJson.endpoints.ssoRedeem, '/api/auth/sso/redeem');
-    assert.equal(statusJson.canonicalTradeDerivPaths.ssoRedeem, '/api/metat5/sso/redeem');
-    assert.equal(statusJson.canonicalTradeDerivPaths.internalFundsTransfer, '/api/metat5/internal/funds/transfer');
+    assert.equal(statusJson.canonicalTradeDerivPaths.ssoRedeem, '/api/integrations/metat5/sso/redeem');
+    assert.equal(statusJson.canonicalTradeDerivPaths.streamToken, '/api/integrations/metat5/stream/token');
   } finally {
     globalThis.fetch = originalFetch;
     server.close();
@@ -4487,8 +4526,11 @@ test('Direct TRADE DERIV login federation, broker-authoritative execution, stale
     METAT5_SSO_ISSUER: process.env.METAT5_SSO_ISSUER,
     METAT5_SSO_AUDIENCE: process.env.METAT5_SSO_AUDIENCE,
     METAT5_SSO_SHARED_SECRET: process.env.METAT5_SSO_SHARED_SECRET,
+    TRADEDERIV_BASE_URL: process.env.TRADEDERIV_BASE_URL,
     TRADE_DERIV_API_BASE_URL: process.env.TRADE_DERIV_API_BASE_URL,
+    METAT5_HMAC_SECRET: process.env.METAT5_HMAC_SECRET,
     TRADE_DERIV_S2S_SECRET: process.env.TRADE_DERIV_S2S_SECRET,
+    TRADEDERIV_AUTH_LOGIN_PATH: process.env.TRADEDERIV_AUTH_LOGIN_PATH,
     TRADE_DERIV_AUTH_LOGIN_PATH: process.env.TRADE_DERIV_AUTH_LOGIN_PATH,
     TRADE_DERIV_EXECUTION_MODE: process.env.TRADE_DERIV_EXECUTION_MODE,
     TRADE_DERIV_REJECT_STALE_QUOTES: process.env.TRADE_DERIV_REJECT_STALE_QUOTES,
@@ -4502,19 +4544,28 @@ test('Direct TRADE DERIV login federation, broker-authoritative execution, stale
   process.env.METAT5_SSO_ISSUER = 'https://app.dqianalyser.site';
   process.env.METAT5_SSO_AUDIENCE = 'https://metat5.onrender.com';
   process.env.METAT5_SSO_SHARED_SECRET = ssoSecret;
-  process.env.TRADE_DERIV_API_BASE_URL = 'https://app.dqianalyser.site';
+  process.env.TRADEDERIV_BASE_URL = 'https://app.dqianalyser.site';
+  process.env.METAT5_HMAC_SECRET = s2sSecret;
   process.env.TRADE_DERIV_S2S_SECRET = s2sSecret;
   process.env.TRADE_DERIV_EXECUTION_MODE = 'broker_authoritative';
   process.env.TRADE_DERIV_REJECT_STALE_QUOTES = 'true';
 
-  // Confirm default unset TRADE_DERIV_AUTH_LOGIN_PATH reports directBrokerLoginConfigured = false
+  // Confirm default unset TRADE_DERIV_AUTH_LOGIN_PATH now uses confirmed canonical path
   delete process.env.TRADE_DERIV_AUTH_LOGIN_PATH;
-  assert.equal(tradeDerivClient.isDirectLoginConfigured(), false);
-  const unsetReport = validateIntegrationConfig();
-  assert.equal(unsetReport.configured.directBrokerLogin, false);
-  assert.equal(unsetReport.executionMode, 'broker_authoritative');
+  delete process.env.TRADEDERIV_AUTH_LOGIN_PATH;
+  assert.equal(tradeDerivClient.isDirectLoginConfigured(), true);
+  const defaultReport = validateIntegrationConfig();
+  assert.equal(defaultReport.configured.directBrokerLogin, true);
+  assert.equal(defaultReport.authLoginPath, DEFAULT_TRADE_DERIV_AUTH_LOGIN_PATH);
+  assert.equal(defaultReport.executionMode, 'broker_authoritative');
 
-  process.env.TRADE_DERIV_AUTH_LOGIN_PATH = loginPath;
+  // Malformed override fails closed
+  process.env.TRADEDERIV_AUTH_LOGIN_PATH = 'https://evil.example/login';
+  assert.equal(tradeDerivClient.isDirectLoginConfigured(), false);
+  const badPathReport = validateIntegrationConfig();
+  assert.equal(badPathReport.configured.directBrokerLogin, false);
+
+  process.env.TRADEDERIV_AUTH_LOGIN_PATH = loginPath;
   assert.equal(tradeDerivClient.isDirectLoginConfigured(), true);
   assert.equal(tradeDerivClient.isBrokerAuthoritativeExecutionEnabled(), true);
 
@@ -4582,7 +4633,7 @@ test('Direct TRADE DERIV login federation, broker-authoritative execution, stale
         );
       }
 
-      if (parsed.pathname === CANONICAL_TRADE_DERIV_PATHS.internalAccount) {
+      if (parsed.pathname.startsWith('/api/integrations/metat5/accounts/by-user/')) {
         return new Response(
           JSON.stringify({
             account: {
@@ -4598,7 +4649,7 @@ test('Direct TRADE DERIV login federation, broker-authoritative execution, stale
         );
       }
 
-      if (parsed.pathname === CANONICAL_TRADE_DERIV_PATHS.internalPositionOpen) {
+      if (parsed.pathname.endsWith('/orders') && method === 'POST') {
         if (mockOpenMode === 'error500') {
           return new Response(JSON.stringify({ error: 'Execution engine down' }), { status: 500 });
         }
@@ -4621,7 +4672,7 @@ test('Direct TRADE DERIV login federation, broker-authoritative execution, stale
         );
       }
 
-      if (parsed.pathname.endsWith('/modify')) {
+      if (parsed.pathname.includes('/positions/') && method === 'PATCH') {
         if (!mockModifyOk) {
           return new Response(JSON.stringify({ error: 'SL/TP rejected by broker' }), { status: 422 });
         }
@@ -4736,7 +4787,7 @@ test('Direct TRADE DERIV login federation, broker-authoritative execution, stale
 
     // 5. Stale quote (>60s) rejects market order before contacting broker
     mockOpenMode = 'fill';
-    const openCallsBeforeStale = upstreamCalls.filter((c) => c.path === CANONICAL_TRADE_DERIV_PATHS.internalPositionOpen).length;
+    const openCallsBeforeStale = upstreamCalls.filter((c) => c.path.endsWith('/orders') && c.method === 'POST').length;
     if (liveQuoteRef) liveQuoteRef.timestamp = new Date(Date.now() - 120_000).toISOString();
     const staleRes = await originalFetch(`${baseUrl}/api/trading/orders`, {
       method: 'POST',
@@ -4747,12 +4798,12 @@ test('Direct TRADE DERIV login federation, broker-authoritative execution, stale
     const staleJson = (await staleRes.json()) as any;
     assert.ok(String(staleJson.error || '').toLowerCase().includes('stale'));
     assert.equal(
-      upstreamCalls.filter((c) => c.path === CANONICAL_TRADE_DERIV_PATHS.internalPositionOpen).length,
+      upstreamCalls.filter((c) => c.path.endsWith('/orders') && c.method === 'POST').length,
       openCallsBeforeStale
     );
     if (liveQuoteRef) liveQuoteRef.timestamp = new Date().toISOString();
 
-    // 6. Broker-confirmed open sends X-Idempotency-Key & stores broker positionUid
+    // 6. Broker-confirmed open sends Idempotency-Key & stores broker positionUid
     const openRes = await originalFetch(`${baseUrl}/api/trading/orders`, {
       method: 'POST',
       headers: {
@@ -4767,8 +4818,8 @@ test('Direct TRADE DERIV login federation, broker-authoritative execution, stale
     assert.equal(openJson.position.externalPositionId, 'td-pos-uid-9001');
     const lastOpenCall = [...upstreamCalls]
       .reverse()
-      .find((c) => c.path === CANONICAL_TRADE_DERIV_PATHS.internalPositionOpen);
-    assert.equal(lastOpenCall?.headers['x-idempotency-key'], 'idem-open-auth-1');
+      .find((c) => c.path.endsWith('/orders') && c.method === 'POST');
+    assert.equal(lastOpenCall?.headers['idempotency-key'], 'idem-open-auth-1');
 
     const posId = openJson.position.id as string;
 
@@ -4794,9 +4845,9 @@ test('Direct TRADE DERIV login federation, broker-authoritative execution, stale
     assert.equal(modOk.status, 200);
     const modCall = [...upstreamCalls]
       .reverse()
-      .find((c) => c.path.includes('/td-pos-uid-9001/modify'));
+      .find((c) => c.path.includes('/positions/td-pos-uid-9001') && c.method === 'PATCH');
     assert.ok(modCall);
-    assert.equal(modCall.headers['x-idempotency-key'], 'idem-mod-auth-1');
+    assert.equal(modCall.headers['idempotency-key'], 'idem-mod-auth-1');
 
     // 8. Broker-authoritative close rejects cleanly on upstream 500 without deleting position, then supports partial + full close
     mockCloseMode = 'error500';
@@ -4887,7 +4938,9 @@ test('Render Free & Neon Free optimizations: pool separation, dead red.derivws.c
     DIRECT_URL: process.env.DIRECT_URL,
     DERIV_WS_URL: process.env.DERIV_WS_URL,
     ALLOW_LEGACY_DERIV_WS: process.env.ALLOW_LEGACY_DERIV_WS,
+    TRADEDERIV_BASE_URL: process.env.TRADEDERIV_BASE_URL,
     TRADE_DERIV_API_BASE_URL: process.env.TRADE_DERIV_API_BASE_URL,
+    METAT5_HMAC_SECRET: process.env.METAT5_HMAC_SECRET,
     TRADE_DERIV_S2S_SECRET: process.env.TRADE_DERIV_S2S_SECRET,
     TRADE_DERIV_EXECUTION_MODE: process.env.TRADE_DERIV_EXECUTION_MODE,
     TRADE_DERIV_EVENTS_PATH: process.env.TRADE_DERIV_EVENTS_PATH,
@@ -4919,26 +4972,28 @@ test('Render Free & Neon Free optimizations: pool separation, dead red.derivws.c
   assert.equal(idleStatus.streamingActive, false);
 
   // 4. Verify TRADE DERIV circuit breaker opens after 5 consecutive 5xx outages and fails fast
-  process.env.TRADE_DERIV_API_BASE_URL = 'https://app.dqianalyser.site';
+  process.env.TRADEDERIV_BASE_URL = 'https://app.dqianalyser.site';
+  process.env.METAT5_HMAC_SECRET = 'circuit-breaker-s2s-secret-32chars!';
   process.env.TRADE_DERIV_S2S_SECRET = 'circuit-breaker-s2s-secret-32chars!';
   process.env.TRADE_DERIV_EXECUTION_MODE = 'broker_authoritative';
   delete process.env.TRADE_DERIV_EVENTS_PATH;
   tradeDerivClient.resetCircuitBreaker();
 
-  // Unset TRADE_DERIV_EVENTS_PATH refuses to invent an endpoint path
-  const unsetEv = await tradeDerivClient.fetchEventsSince('td-u1', 0);
-  assert.equal(unsetEv.ok, false);
-  assert.equal(unsetEv.configured, false);
-
   const originalFetch = globalThis.fetch;
   let upstreamHitCount = 0;
   let cancelShouldFail = true;
 
+  // Canonical v2 events endpoint is always configured at /api/integrations/metat5/accounts/:accountRef/events
+  let eventsPathCalled = '';
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     if (urlStr.startsWith('https://app.dqianalyser.site/')) {
       upstreamHitCount += 1;
       const parsed = new URL(urlStr);
+      if (parsed.pathname.endsWith('/events')) {
+        eventsPathCalled = parsed.pathname;
+        return new Response(JSON.stringify({ error: 'Broker unavailable' }), { status: 503 });
+      }
       if (parsed.pathname.endsWith('/cancel')) {
         return cancelShouldFail
           ? new Response(JSON.stringify({ error: 'Cancel rejected by broker' }), { status: 422 })
@@ -4948,6 +5003,11 @@ test('Render Free & Neon Free optimizations: pool separation, dead red.derivws.c
     }
     return originalFetch(input, init);
   }) as typeof fetch;
+
+  const evRes = await tradeDerivClient.fetchEventsSince('td-u1', 0);
+  assert.equal(evRes.ok, false);
+  assert.equal(evRes.configured, true);
+  assert.equal(eventsPathCalled, '/api/integrations/metat5/accounts/td-u1/events');
 
   const trader = await store.createUser({
     email: `opt-trader-${generateId().slice(0, 6)}@test.local`,
@@ -5144,8 +5204,11 @@ test('Render Free & Neon Free optimizations: pool separation, dead red.derivws.c
 test('Session persistence, sliding renewal, fail-closed TradeDeriv broker authority, error status forwarding & Deriv v1 appId cleanup', async () => {
   const savedEnv = {
     NODE_ENV: process.env.NODE_ENV,
+    TRADEDERIV_BASE_URL: process.env.TRADEDERIV_BASE_URL,
     TRADE_DERIV_API_BASE_URL: process.env.TRADE_DERIV_API_BASE_URL,
+    METAT5_HMAC_SECRET: process.env.METAT5_HMAC_SECRET,
     TRADE_DERIV_S2S_SECRET: process.env.TRADE_DERIV_S2S_SECRET,
+    TRADEDERIV_AUTH_LOGIN_PATH: process.env.TRADEDERIV_AUTH_LOGIN_PATH,
     TRADE_DERIV_AUTH_LOGIN_PATH: process.env.TRADE_DERIV_AUTH_LOGIN_PATH,
     TRADE_DERIV_EXECUTION_MODE: process.env.TRADE_DERIV_EXECUTION_MODE,
     DERIV_WS_URL: process.env.DERIV_WS_URL,
@@ -5156,8 +5219,11 @@ test('Session persistence, sliding renewal, fail-closed TradeDeriv broker author
   };
 
   delete process.env.TRADE_DERIV_EXECUTION_MODE;
+  delete process.env.TRADEDERIV_BASE_URL;
   delete process.env.TRADE_DERIV_API_BASE_URL;
+  delete process.env.METAT5_HMAC_SECRET;
   delete process.env.TRADE_DERIV_S2S_SECRET;
+  delete process.env.TRADEDERIV_AUTH_LOGIN_PATH;
   delete process.env.TRADE_DERIV_AUTH_LOGIN_PATH;
   process.env.DERIV_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws/public';
   delete process.env.ALLOW_LEGACY_DERIV_WS;
@@ -5182,8 +5248,9 @@ test('Session persistence, sliding renewal, fail-closed TradeDeriv broker author
     process.env.DERIV_WS_URL = 'wss://red.derivws.com/websockets/v3?app_id=1089';
     const prodReport = validateIntegrationConfig();
     assert.equal(prodReport.executionMode, 'broker_authoritative');
-    assert.ok(prodReport.missingRequired.includes('TRADE_DERIV_S2S_SECRET'));
-    assert.ok(prodReport.actionableDiagnostics.some((d) => d.key === 'TRADE_DERIV_S2S_SECRET'));
+    assert.ok(prodReport.missingRequired.includes('TRADEDERIV_BASE_URL'));
+    assert.ok(prodReport.missingRequired.includes('METAT5_HMAC_SECRET'));
+    assert.ok(prodReport.actionableDiagnostics.some((d) => d.key === 'METAT5_HMAC_SECRET'));
     assert.ok(prodReport.warnings.some((w) => w.includes('TRADE_DERIV_AUTH_LOGIN_PATH')));
     assert.ok(prodReport.warnings.some((w) => w.includes('red.derivws.com')));
     assert.ok(prodReport.warnings.some((w) => w.includes('local_internal')));
@@ -5195,13 +5262,14 @@ test('Session persistence, sliding renewal, fail-closed TradeDeriv broker author
     delete process.env.TRADE_DERIV_AUTH_LOGIN_PATH;
     process.env.DERIV_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws/public';
 
-    // 3. Direct registration & login issue HttpOnly session cookie (with Partitioned under HTTPS proxy)
+    // 3. Direct registration & login issue HttpOnly; Secure; SameSite=Lax on first-party production HTTPS
     const email = `persist-${crypto.randomBytes(4).toString('hex')}@test.local`;
     const regRes = await fetch(`${baseUrl}/api/auth/register`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'metat5.onrender.com',
       },
       body: JSON.stringify({ email, fullName: 'Persist Trader', password: 'Password123!' }),
     });
@@ -5210,8 +5278,9 @@ test('Session persistence, sliding renewal, fail-closed TradeDeriv broker author
     assert.ok(regCookie.includes('oauth_session='));
     assert.ok(regCookie.includes('HttpOnly'));
     assert.ok(regCookie.includes('Secure'));
-    assert.ok(regCookie.includes('SameSite=None'));
-    assert.ok(regCookie.includes('Partitioned'));
+    assert.ok(regCookie.includes('SameSite=Lax'));
+    assert.equal(regCookie.includes('SameSite=None'), false);
+    assert.equal(regCookie.includes('Partitioned'), false);
     const regCookiePair = regCookie.split(';')[0];
 
     const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
@@ -5346,7 +5415,9 @@ test('Session persistence, sliding renewal, fail-closed TradeDeriv broker author
     assert.equal((await store.listOrdersByAccount(tdAcc.id)).length, 0);
 
     // 7. sso_code reservation released on 503 outage (retry succeeds), rejected on 401 replay
+    process.env.TRADEDERIV_BASE_URL = 'https://app.dqianalyser.site';
     process.env.TRADE_DERIV_API_BASE_URL = 'https://app.dqianalyser.site';
+    process.env.METAT5_HMAC_SECRET = 'test-s2s-secret-minimum-32-chars!!';
     process.env.TRADE_DERIV_S2S_SECRET = 'test-s2s-secret-minimum-32-chars!!';
     process.env.METAT5_SSO_ISSUER = 'https://app.dqianalyser.site';
     process.env.METAT5_SSO_AUDIENCE = 'https://metat5.onrender.com';
@@ -5363,7 +5434,7 @@ test('Session persistence, sliding renewal, fail-closed TradeDeriv broker author
       if (urlStr.startsWith('https://app.dqianalyser.site/')) {
         const parsed = new URL(urlStr);
         const hdrs = new Headers(init?.headers);
-        if (parsed.pathname === '/api/metat5/sso/redeem') {
+        if (parsed.pathname === '/api/integrations/metat5/sso/redeem') {
           redeemCalls += 1;
           if (redeemCalls === 1) {
             return new Response(JSON.stringify({ error: 'Temporary outage' }), { status: 503 });
@@ -5380,7 +5451,7 @@ test('Session persistence, sliding renewal, fail-closed TradeDeriv broker author
             { status: 200 }
           );
         }
-        if (parsed.pathname === '/api/metat5/internal/account') {
+        if (parsed.pathname.startsWith('/api/integrations/metat5/accounts/by-user/')) {
           return new Response(
             JSON.stringify({
               externalUserId: tdExtId,
@@ -5391,13 +5462,13 @@ test('Session persistence, sliding renewal, fail-closed TradeDeriv broker author
             { status: 200 }
           );
         }
-        if (parsed.pathname === '/api/metat5/internal/positions/open') {
+        if (parsed.pathname.endsWith('/orders') && (init?.method || 'GET').toUpperCase() === 'POST') {
           return new Response(JSON.stringify({ error: 'Duplicate idempotency conflict' }), {
             status: forceOrderStatus,
           });
         }
         if (parsed.pathname.endsWith('/cancel')) {
-          capturedCancelIdem = hdrs.get('x-idempotency-key') || '';
+          capturedCancelIdem = hdrs.get('idempotency-key') || '';
           return new Response(JSON.stringify({ ok: true, status: 'cancelled' }), { status: 200 });
         }
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
@@ -5512,3 +5583,936 @@ test('Session persistence, sliding renewal, fail-closed TradeDeriv broker author
     }
   }
 });
+
+test('39. Confirmed contract: schema compat check, distinct secrets, canonical verify-credentials & authenticated /ws/metat5 stream', async () => {
+  const envKeys = [
+    'NODE_ENV',
+    'STRICT_SSO_VALIDATION',
+    'TRADEDERIV_BASE_URL',
+    'TRADE_DERIV_API_BASE_URL',
+    'TRADEDERIV_WS_URL',
+    'TRADEDERIV_AUTH_LOGIN_PATH',
+    'TRADE_DERIV_AUTH_LOGIN_PATH',
+    'METAT5_HMAC_SECRET',
+    'METAT5_SERVICE_KEY_ID',
+    'TRADE_DERIV_S2S_SECRET',
+    'METAT5_SSO_SHARED_SECRET',
+    'METAT5_SSO_ISSUER',
+    'METAT5_SSO_AUDIENCE',
+    'METAT5_URL',
+  ] as const;
+  const saved: Record<string, string | undefined> = {};
+  for (const k of envKeys) saved[k] = process.env[k];
+
+  const hmacSecret = 'distinct-hmac-secret-value-00112233!';
+  const ssoSecret = 'distinct-sso-secret-value-44556677!';
+  const s2sSecret = 'distinct-s2s-secret-value-889900aa!';
+  const serviceKeyId = 'metat5-prod-key-01';
+
+  // 1. Migration 0013 is strictly additive & idempotent (never drops tables or stubs metat5_sso_tickets)
+  const migSql = fs.readFileSync(
+    path.resolve(process.cwd(), 'db/migrations/0013_schema_compat_and_broker_sync.sql'),
+    'utf8'
+  );
+  assert.doesNotMatch(migSql, /\bDROP\s+TABLE\b/i);
+  assert.doesNotMatch(migSql, /\bTRUNCATE\b/i);
+  assert.doesNotMatch(migSql, /CREATE\s+TABLE[^(]*metat5_sso_tickets/i);
+  assert.match(migSql, /CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+sso_consumed_tickets/i);
+
+  // Pure schema compatibility check catches missing columns/tables cleanly
+  const present = new Map<string, Set<string>>();
+  for (const [table, cols] of Object.entries(REQUIRED_METAT5_SCHEMA)) {
+    present.set(table, new Set(cols));
+  }
+  assert.equal(evaluateSchemaColumns(present).ok, true);
+  present.get('trade_deriv_cfd_links')!.delete('last_broker_event_seq');
+  const badSchema = evaluateSchemaColumns(present);
+  assert.equal(badSchema.ok, false);
+  assert.ok(
+    badSchema.missingColumns.some(
+      (c) => c.table === 'trade_deriv_cfd_links' && c.column === 'last_broker_event_seq'
+    )
+  );
+
+  // 2. WSS SSRF validation rejects insecure, credentialed, query-secret, and loopback URLs
+  assert.equal(validateExternalWssUrl('ws://app.dqianalyser.site/ws/metat5'), null);
+  assert.equal(validateExternalWssUrl('wss://user:pass@app.dqianalyser.site/ws/metat5'), null);
+  assert.equal(validateExternalWssUrl('wss://app.dqianalyser.site/ws/metat5?secret=abc'), null);
+  assert.equal(validateExternalWssUrl('wss://127.0.0.1:8080/ws/metat5'), null);
+  assert.equal(
+    validateExternalWssUrl('wss://app.dqianalyser.site/ws/metat5'),
+    'wss://app.dqianalyser.site/ws/metat5'
+  );
+
+  // 3. Env var conflict warnings & distinct secret checks
+  process.env.TRADEDERIV_BASE_URL = 'https://app.dqianalyser.site';
+  process.env.TRADE_DERIV_API_BASE_URL = 'https://legacy.example.com';
+  process.env.TRADEDERIV_WS_URL = 'wss://app.dqianalyser.site/ws/metat5';
+  delete process.env.TRADEDERIV_AUTH_LOGIN_PATH;
+  delete process.env.TRADE_DERIV_AUTH_LOGIN_PATH;
+  process.env.METAT5_HMAC_SECRET = hmacSecret;
+  process.env.METAT5_SERVICE_KEY_ID = serviceKeyId;
+  process.env.METAT5_SSO_SHARED_SECRET = hmacSecret; // deliberate collision
+  process.env.TRADE_DERIV_S2S_SECRET = s2sSecret;
+  process.env.METAT5_SSO_ISSUER = 'https://app.dqianalyser.site';
+  process.env.METAT5_SSO_AUDIENCE = 'https://metat5.onrender.com';
+  process.env.METAT5_URL = 'https://metat5.onrender.com';
+
+  const clashReport = validateIntegrationConfig();
+  assert.equal(clashReport.secretSeparation.hmacDistinctFromSso, false);
+  assert.equal(clashReport.secretSeparation.hmacDistinctFromS2s, true);
+  assert.ok(clashReport.warnings.some((w) => w.includes('TRADE_DERIV_API_BASE_URL')));
+  assert.ok(clashReport.warnings.some((w) => w.includes('share the same value')));
+  assert.equal(clashReport.authLoginPath, '/api/integrations/metat5/auth/verify-credentials');
+
+  // Fix collision to distinct secrets
+  delete process.env.TRADE_DERIV_API_BASE_URL;
+  process.env.METAT5_SSO_SHARED_SECRET = ssoSecret;
+  const cleanReport = validateIntegrationConfig();
+  assert.equal(cleanReport.secretSeparation.hmacDistinctFromSso, true);
+  assert.equal(cleanReport.secretSeparation.hmacDistinctFromS2s, true);
+  assert.equal(cleanReport.secretSeparation.ssoDistinctFromS2s, true);
+
+  // 4. Strict SSO mode refuses to reuse TRADE_DERIV_S2S_SECRET when METAT5_SSO_SHARED_SECRET is unset
+  process.env.STRICT_SSO_VALIDATION = 'true';
+  delete process.env.METAT5_SSO_SHARED_SECRET;
+  assert.equal(tradeDerivClient.isSsoRedeemConfigured(), false);
+  const ssoBlocked = await tradeDerivClient.redeemSsoCode({ ssoCode: 'code-xyz-123' });
+  assert.equal(ssoBlocked.ok, false);
+  if (!ssoBlocked.ok) assert.equal(ssoBlocked.status, 503);
+  process.env.METAT5_SSO_SHARED_SECRET = ssoSecret;
+  delete process.env.STRICT_SSO_VALIDATION;
+
+  // 5. Direct login via canonical POST /api/integrations/metat5/auth/verify-credentials + no duplicates
+  const extUserA = `td-ws-a-${crypto.randomBytes(4).toString('hex')}`;
+  const emailA = `${extUserA}@dqianalyser.test`;
+  const userA = await store.createUser({
+    email: emailA,
+    fullName: 'WS Trader A',
+    passwordHash: 'unusable-federated-hash',
+    roleName: 'trader',
+    status: 'active',
+    authProvider: 'trade_deriv_oidc',
+    externalUserId: extUserA,
+    externalEmail: emailA,
+  });
+  const { account: accA } = await store.ensureTradeDerivCfdAccountForUser({
+    userId: userA.id,
+    externalUserId: extUserA,
+    displayName: userA.fullName,
+    currency: 'USD',
+  });
+
+  const userB = await store.createUser({
+    email: `ws-b-${crypto.randomBytes(4).toString('hex')}@dqianalyser.test`,
+    fullName: 'WS Trader B',
+    passwordHash: hashPassword('PasswordB!99'),
+    roleName: 'trader',
+    status: 'active',
+  });
+  const sessionA = signToken({ sub: userA.id, email: userA.email, role: 'trader', isAdmin: false, jti: generateId() });
+  const sessionB = signToken({ sub: userB.id, email: userB.email, role: 'trader', isAdmin: false, jti: generateId() });
+  const pA = verifyToken(sessionA)!;
+  const pB = verifyToken(sessionB)!;
+  await store.createSession({ userId: userA.id, tokenJti: pA.jti, isAdminSession: false, ipAddress: null, userAgent: null, expiresAt: new Date(Date.now() + 3600_000).toISOString() });
+  await store.createSession({ userId: userB.id, tokenJti: pB.jti, isAdminSession: false, ipAddress: null, userAgent: null, expiresAt: new Date(Date.now() + 3600_000).toISOString() });
+
+  const app = createApp();
+  const server = app.listen(0);
+  wsHub.attach(server);
+  const appPort = (server.address() as { port: number }).port;
+  const appBase = `http://127.0.0.1:${appPort}`;
+
+  const originalFetch = globalThis.fetch;
+  let capturedVerifyHeaders: Record<string, string> = {};
+  let capturedVerifyPath = '';
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.startsWith('https://app.dqianalyser.site/')) {
+      const parsed = new URL(urlStr);
+      if (parsed.pathname === '/api/integrations/metat5/auth/verify-credentials') {
+        capturedVerifyPath = parsed.pathname;
+        capturedVerifyHeaders = {};
+        for (const [k, v] of Object.entries((init?.headers ?? {}) as Record<string, string>)) {
+          capturedVerifyHeaders[k.toLowerCase()] = String(v);
+        }
+        return new Response(
+          JSON.stringify({
+            user: {
+              externalUserId: extUserA,
+              email: emailA,
+              fullName: 'WS Trader A',
+              status: 'active',
+            },
+            currency: 'USD',
+            leverage: 100,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (parsed.pathname.startsWith('/api/integrations/metat5/accounts/by-user/')) {
+        return new Response(
+          JSON.stringify({
+            account: { externalUserId: extUserA, currency: 'USD', allocatedBalance: 1200, equity: 1200, freeMargin: 1200 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  // 6. Local mock /ws/metat5 server verifying auth + per-user routing
+  let rejectedInvalidUpgrade = false;
+  const mockBrokerWss = new WebSocketServer({
+    port: 0,
+    path: '/ws/metat5',
+    verifyClient: (info, cb) => {
+      const hdrs = info.req.headers;
+      const keyId = String(hdrs['x-metat5-key-id'] || '');
+      if (keyId !== serviceKeyId) {
+        rejectedInvalidUpgrade = true;
+        cb(false, 401, 'Unauthorized');
+        return;
+      }
+      cb(true);
+    },
+  });
+  await new Promise<void>((resolve) => mockBrokerWss.once('listening', () => resolve()));
+  const brokerWsPort = (mockBrokerWss.address() as { port: number }).port;
+
+  let clientSocketA: WebSocket | null = null;
+  let clientSocketB: WebSocket | null = null;
+
+  try {
+    const loginRes = await originalFetch(`${appBase}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: emailA, password: 'BrokerPassword!2026' }),
+    });
+    assert.equal(loginRes.status, 200);
+    assert.equal(capturedVerifyPath, '/api/integrations/metat5/auth/verify-credentials');
+    assert.equal(capturedVerifyHeaders['x-metat5-key-id'], serviceKeyId);
+    assert.match(capturedVerifyHeaders['x-metat5-signature'], S2S_SIGNATURE_PATTERN);
+    assert.equal(capturedVerifyHeaders['x-tradederiv-signature'], undefined);
+    assert.equal(capturedVerifyHeaders['x-metat5-service-key-id'], undefined);
+    const loginJson = (await loginRes.json()) as any;
+    assert.equal(loginJson.user.id, userA.id); // reused existing TradeDeriv user, zero duplicate
+
+    // Connect bad client without HMAC -> rejected 401
+    await new Promise<void>((resolve) => {
+      const bad = new WebSocket(`ws://127.0.0.1:${brokerWsPort}/ws/metat5`);
+      bad.on('error', () => resolve());
+      bad.on('unexpected-response', () => resolve());
+    });
+    assert.equal(rejectedInvalidUpgrade, true);
+
+    // Connect browser WS clients A and B
+    const receivedA: any[] = [];
+    const receivedB: any[] = [];
+    clientSocketA = new WebSocket(`ws://127.0.0.1:${appPort}/ws?token=${encodeURIComponent(sessionA)}`);
+    clientSocketB = new WebSocket(`ws://127.0.0.1:${appPort}/ws?token=${encodeURIComponent(sessionB)}`);
+    clientSocketA.on('message', (d) => receivedA.push(JSON.parse(d.toString())));
+    clientSocketB.on('message', (d) => receivedB.push(JSON.parse(d.toString())));
+    await Promise.all([
+      new Promise<void>((res) => clientSocketA!.once('open', () => res())),
+      new Promise<void>((res) => clientSocketB!.once('open', () => res())),
+    ]);
+
+    // Connect authenticated tradeDerivWsClient to mock /ws/metat5 via short-lived stream JWT first frame
+    // Note: mockBrokerWss above checks upgrade headers; for Test 39 we also verify via direct handleRawMessage
+    // and Test 40 runs the full end-to-end stream JWT first-frame WebSocket handshake.
+    const started = tradeDerivWsClient.ensureUserStream({
+      externalUserId: extUserA,
+      initialToken: 'short-lived-hs256-stream-jwt-token-test-39',
+      expiresIn: 300,
+      urlOverride: undefined as never,
+      wsUrl: `ws://127.0.0.1:${brokerWsPort}/ws/metat5`,
+      allowInsecureLocal: true,
+    } as any);
+    assert.equal(started, true);
+    assert.equal(tradeDerivWsClient.getStatus().authProtocol, 'stream_jwt_first_frame');
+
+    // Verify event processing, duplicate suppression, cross-account/unlinked rejection & user isolation
+    const r1 = await tradeDerivWsClient.handleRawMessage(
+      JSON.stringify({
+        type: 'account:update',
+        eventId: 'evt-td-001',
+        seq: 42,
+        externalUserId: extUserA,
+        account: { allocatedBalance: 3456.78, equity: 3456.78, freeMargin: 3456.78 },
+      }),
+      extUserA
+    );
+    assert.equal(r1.accepted, true);
+    const rDup = await tradeDerivWsClient.handleRawMessage(
+      JSON.stringify({
+        type: 'account:update',
+        eventId: 'evt-td-001',
+        seq: 42,
+        externalUserId: extUserA,
+        account: { allocatedBalance: 9999.99 },
+      }),
+      extUserA
+    );
+    assert.equal(rDup.reason, 'duplicate_ignored');
+    const rCross = await tradeDerivWsClient.handleRawMessage(
+      JSON.stringify({
+        type: 'account:update',
+        eventId: 'evt-td-cross',
+        seq: 43,
+        externalUserId: 'unknown-external-user-999',
+        account: { allocatedBalance: 500 },
+      }),
+      extUserA
+    );
+    assert.equal(rCross.accepted, false);
+    assert.equal(rCross.reason, 'cross_account_event_rejected');
+
+    await new Promise((r) => setTimeout(r, 100));
+
+    const updatedAccA = await store.getAccountById(accA.id);
+    assert.equal(updatedAccA?.balance, 3456.78);
+    assert.ok(
+      receivedA.some((m) => m.type === 'trade:update' && m.source === 'trade_deriv_ws' && m.accountId === accA.id)
+    );
+    assert.equal(
+      receivedB.some((m) => m.type === 'trade:update' && m.accountId === accA.id),
+      false
+    );
+    const wsStatus = tradeDerivWsClient.getStatus();
+    assert.equal(wsStatus.lastEventSeq, 42);
+    assert.ok(wsStatus.rejectedEventsCount >= 1);
+  } finally {
+    tradeDerivWsClient.stop();
+    clientSocketA?.terminate();
+    clientSocketB?.terminate();
+    mockBrokerWss.close();
+    wsHub.close();
+    globalThis.fetch = originalFetch;
+    server.close();
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test('40. TradeDeriv v2 authoritative contract: v1= HMAC headers, stream JWT verification, 4001/4003, resync & session survival', async () => {
+  const saved = {
+    TRADEDERIV_BASE_URL: process.env.TRADEDERIV_BASE_URL,
+    TRADEDERIV_WS_URL: process.env.TRADEDERIV_WS_URL,
+    TRADEDERIV_AUTH_LOGIN_PATH: process.env.TRADEDERIV_AUTH_LOGIN_PATH,
+    TRADEDERIV_STREAM_TOKEN_PATH: process.env.TRADEDERIV_STREAM_TOKEN_PATH,
+    METAT5_HMAC_SECRET: process.env.METAT5_HMAC_SECRET,
+    METAT5_SERVICE_KEY_ID: process.env.METAT5_SERVICE_KEY_ID,
+    TRADE_DERIV_S2S_SECRET: process.env.TRADE_DERIV_S2S_SECRET,
+  };
+
+  const hmacSecret = 'audit-canonical-hmac-secret-32chars!';
+  const s2sSecret = 'audit-distinct-s2s-secret-32chars!!';
+  const keyId = 'metat5-audit-key-1';
+
+  process.env.TRADEDERIV_BASE_URL = 'https://app.dqianalyser.site';
+  process.env.METAT5_HMAC_SECRET = hmacSecret;
+  process.env.METAT5_SERVICE_KEY_ID = keyId;
+  process.env.TRADE_DERIV_S2S_SECRET = s2sSecret;
+  delete process.env.TRADEDERIV_AUTH_LOGIN_PATH;
+  delete process.env.TRADEDERIV_STREAM_TOKEN_PATH;
+
+  // Helper strictly for test mock issuer simulating TradeDeriv's stream JWT signer
+  const mintMockTradeDerivStreamJwt = (claims: Record<string, unknown>, secret = hmacSecret) => {
+    const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+    const body = Buffer.from(JSON.stringify(claims)).toString('base64url');
+    const key = deriveTradeDerivStreamKey(secret);
+    const sig = crypto.createHmac('sha256', key).update(`${header}.${body}`, 'utf8').digest('base64url');
+    return `${header}.${body}.${sig}`;
+  };
+
+  // 1. Direct login mapper handles exact TradeDeriv v2 schema WITHOUT assuming cfdAccountId exists
+  const mappedRes = mapTradeDerivLoginResponse({
+    ok: true,
+    user: {
+      userId: 'td-uid-777',
+      email: 'AuditTrader@Example.com',
+      fullName: 'Audit Trader',
+      country: 'US',
+      status: 'active',
+      emailVerified: true,
+    },
+    accounts: [
+      { accountNumber: '9001122', currency: 'usd', leverage: 200, balance: 1500.5, isVirtual: false },
+    ],
+    primaryAccount: { accountNumber: '9001122', currency: 'USD', leverage: 200, balance: 1500.5, isVirtual: false },
+    stream: {
+      token: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZC11aWQtNzc3In0.sig',
+      expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      expiresInSeconds: 300,
+    },
+  });
+  assert.equal(mappedRes.ok, true);
+  if (mappedRes.ok) {
+    assert.equal(mappedRes.data.externalUserId, 'td-uid-777');
+    assert.equal(mappedRes.data.email, 'audittrader@example.com');
+    assert.equal(mappedRes.data.country, 'US');
+    assert.equal(mappedRes.data.emailVerified, true);
+    assert.equal(mappedRes.data.cfdAccountId, undefined); // never fabricated when omitted
+    assert.equal(mappedRes.data.accountNumber, '9001122');
+    assert.equal(mappedRes.data.accountRef, '9001122');
+    assert.equal(mappedRes.data.allocatedBalance, 1500.5);
+    assert.equal(mappedRes.data.stream?.expiresInSeconds, 300);
+  }
+
+  // 2. Canonical v1= HMAC signature & raw-body SHA-256 verification + strict rejection of competing headers
+  const goodTs = String(Math.floor(Date.now() / 1000));
+  const goodNonce = crypto.randomBytes(18).toString('base64url');
+  const rawBody = '{"ok":true}';
+  const expectedPathWithQuery = '/api/trade-deriv//allocations?z=1&a=two%20words';
+  const expectedCanonical = `POST\n${expectedPathWithQuery}\n${goodTs}\n${goodNonce}\n${hashRawBodySha256(rawBody)}`;
+  assert.equal(
+    buildTradeDerivCanonicalString({
+      timestamp: goodTs,
+      nonce: goodNonce,
+      method: 'post',
+      path: expectedPathWithQuery,
+      rawBody,
+    }),
+    expectedCanonical
+  );
+  const goodSig = signTradeDerivS2SPayload({
+    secret: hmacSecret,
+    timestamp: goodTs,
+    nonce: goodNonce,
+    method: 'POST',
+    path: expectedPathWithQuery,
+    rawBody,
+  });
+  assert.match(goodSig, S2S_SIGNATURE_PATTERN);
+  assert.equal(
+    goodSig,
+    `v1=${crypto.createHmac('sha256', hmacSecret).update(expectedCanonical, 'utf8').digest('hex')}`
+  );
+
+  // Accepts ONLY X-MetaT5-* headers; rejects legacy X-TradeDeriv-* and X-MetaT5-Service-Key-Id
+  assert.equal(
+    extractCanonicalHmacHeaders({
+      'x-metat5-key-id': keyId,
+      'x-metat5-timestamp': goodTs,
+      'x-metat5-nonce': goodNonce,
+      'x-metat5-signature': goodSig,
+    }).ok,
+    true
+  );
+  assert.equal(
+    extractCanonicalHmacHeaders({
+      'x-tradederiv-key-id': keyId,
+      'x-tradederiv-timestamp': goodTs,
+      'x-tradederiv-nonce': goodNonce,
+      'x-tradederiv-signature': goodSig,
+    }).ok,
+    false
+  );
+  assert.equal(
+    extractCanonicalHmacHeaders({
+      'x-metat5-key-id': keyId,
+      'x-metat5-service-key-id': keyId,
+      'x-metat5-timestamp': goodTs,
+      'x-metat5-nonce': goodNonce,
+      'x-metat5-signature': goodSig,
+    }).ok,
+    false
+  );
+
+  // 3. Stream JWT verification: accepts valid derived-key JWT, rejects expired, forged, wrong scope, cross-account
+  const nowSec = Math.floor(Date.now() / 1000);
+  const validStreamJwt = mintMockTradeDerivStreamJwt({
+    iss: STREAM_JWT_ISSUER,
+    aud: STREAM_JWT_AUDIENCE,
+    scope: STREAM_JWT_SCOPE,
+    sub: 'td-owner-1',
+    accountRef: '9007777',
+    iat: nowSec,
+    exp: nowSec + 300,
+  });
+  assert.equal(
+    verifyTradeDerivStreamJwt(validStreamJwt, hmacSecret, {
+      externalUserId: 'td-owner-1',
+      accountRef: '9007777',
+      nowSec,
+    }).valid,
+    true
+  );
+  // Expired
+  const expiredJwt = mintMockTradeDerivStreamJwt({
+    iss: STREAM_JWT_ISSUER,
+    aud: STREAM_JWT_AUDIENCE,
+    scope: STREAM_JWT_SCOPE,
+    sub: 'td-owner-1',
+    iat: nowSec - 400,
+    exp: nowSec - 100,
+  });
+  assert.equal(verifyTradeDerivStreamJwt(expiredJwt, hmacSecret, { nowSec }).valid, false);
+  // Forged key
+  const forgedJwt = mintMockTradeDerivStreamJwt(
+    {
+      iss: STREAM_JWT_ISSUER,
+      aud: STREAM_JWT_AUDIENCE,
+      scope: STREAM_JWT_SCOPE,
+      sub: 'td-owner-1',
+      iat: nowSec,
+      exp: nowSec + 300,
+    },
+    'wrong-hmac-secret-forged-token-12345'
+  );
+  assert.equal(verifyTradeDerivStreamJwt(forgedJwt, hmacSecret, { nowSec }).valid, false);
+  // Wrong scope
+  const badScopeJwt = mintMockTradeDerivStreamJwt({
+    iss: STREAM_JWT_ISSUER,
+    aud: STREAM_JWT_AUDIENCE,
+    scope: 'other_scope',
+    sub: 'td-owner-1',
+    iat: nowSec,
+    exp: nowSec + 300,
+  });
+  const badScopeRes = verifyTradeDerivStreamJwt(badScopeJwt, hmacSecret, { nowSec });
+  assert.equal(badScopeRes.valid, false);
+  if (!badScopeRes.valid) assert.equal(badScopeRes.code, 4003);
+  // Account ownership violation
+  const ownershipRes = verifyTradeDerivStreamJwt(validStreamJwt, hmacSecret, {
+    externalUserId: 'td-other-user',
+    accountRef: '9007777',
+    nowSec,
+  });
+  assert.equal(ownershipRes.valid, false);
+  if (!ownershipRes.valid) assert.equal(ownershipRes.code, 4003);
+
+  // 4. End-to-end: login, stream/token issuance, first-frame auth { type, token, sinceSeq }, resync & session survival
+  const app = createApp();
+  const server = app.listen(0);
+  const appPort = (server.address() as { port: number }).port;
+  const appBase = `http://127.0.0.1:${appPort}`;
+
+  const originalFetch = globalThis.fetch;
+  let capturedVerifyHeaders: Record<string, string> = {};
+  let capturedVerifyBody: Record<string, any> = {};
+  let capturedStreamTokenHeaders: Record<string, string> = {};
+  let streamTokenRequests = 0;
+
+  const extId = `td-audit-${crypto.randomBytes(4).toString('hex')}`;
+  const auditEmail = `${extId}@dqianalyser.test`;
+  const linkedUser = await store.createUser({
+    email: auditEmail,
+    fullName: 'Stream Audit Trader',
+    passwordHash: 'unusable-federated-hash',
+    roleName: 'trader',
+    status: 'active',
+    authProvider: 'trade_deriv_oidc',
+    externalUserId: extId,
+    externalEmail: auditEmail,
+  });
+  const linkedAccount = await store.ensureTradeDerivCfdAccountForUser({
+    userId: linkedUser.id,
+    externalUserId: extId,
+    displayName: linkedUser.fullName,
+    currency: 'USD',
+  });
+
+  const liveStreamToken = mintMockTradeDerivStreamJwt({
+    iss: STREAM_JWT_ISSUER,
+    aud: STREAM_JWT_AUDIENCE,
+    scope: STREAM_JWT_SCOPE,
+    sub: extId,
+    accountRef: linkedAccount.account.accountNumber,
+    iat: nowSec,
+    exp: nowSec + 300,
+  });
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.startsWith('https://app.dqianalyser.site/')) {
+      const parsed = new URL(urlStr);
+      const hdrs: Record<string, string> = {};
+      for (const [k, v] of Object.entries((init?.headers ?? {}) as Record<string, string>)) {
+        hdrs[k.toLowerCase()] = String(v);
+      }
+      if (parsed.pathname === '/api/integrations/metat5/auth/verify-credentials') {
+        capturedVerifyHeaders = hdrs;
+        capturedVerifyBody = init?.body ? JSON.parse(String(init.body)) : {};
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            user: {
+              userId: extId,
+              email: auditEmail,
+              fullName: 'Stream Audit Trader',
+              status: 'active',
+              emailVerified: true,
+            },
+            accounts: [{ accountNumber: linkedAccount.account.accountNumber, currency: 'USD', leverage: 100, balance: 750 }],
+            primaryAccount: { accountNumber: linkedAccount.account.accountNumber, currency: 'USD', leverage: 100, balance: 750 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (parsed.pathname === '/api/integrations/metat5/stream/token') {
+        streamTokenRequests += 1;
+        capturedStreamTokenHeaders = hdrs;
+        return new Response(
+          JSON.stringify({
+            token: liveStreamToken,
+            expiresAt: new Date(Date.now() + 300_000).toISOString(),
+            expiresInSeconds: 300,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (parsed.pathname.startsWith('/api/integrations/metat5/accounts/by-user/')) {
+        return new Response(
+          JSON.stringify({
+            account: { externalUserId: extId, currency: 'USD', allocatedBalance: 750, equity: 750, freeMargin: 750 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  let capturedUpgradeUrl = '';
+  const capturedAuthFrames: any[] = [];
+  const streamWss = new WebSocketServer({ port: 0, path: '/ws/metat5' });
+  await new Promise<void>((resolve) => streamWss.once('listening', () => resolve()));
+  const streamPort = (streamWss.address() as { port: number }).port;
+
+  try {
+    // /api/trade-deriv/status exposes exact TradeDeriv v2 spec
+    const statusRes = await originalFetch(`${appBase}/api/trade-deriv/status`);
+    const statusJson = (await statusRes.json()) as any;
+    assert.equal(statusJson.wsAuthProtocol, 'stream_jwt_first_frame');
+    assert.equal(statusJson.streamTokenPath, '/api/integrations/metat5/stream/token');
+    assert.equal(statusJson.hmacHeaderSpec.signatureFormat, 'v1=<lowercase-hex-hmac-sha256>');
+    assert.deepEqual(statusJson.hmacHeaderSpec.headers, [
+      'X-MetaT5-Key-Id',
+      'X-MetaT5-Timestamp',
+      'X-MetaT5-Nonce',
+      'X-MetaT5-Signature',
+    ]);
+
+    // Inbound S2S route accepts exact X-MetaT5-* v1= signature
+    const tsIn = String(Math.floor(Date.now() / 1000));
+    const nonceIn = crypto.randomBytes(18).toString('base64url');
+    const pathIn = `/api/trade-deriv/accounts/${encodeURIComponent(extId)}`;
+    const sigIn = signTradeDerivS2SPayload({
+      secret: hmacSecret,
+      timestamp: tsIn,
+      nonce: nonceIn,
+      method: 'GET',
+      path: pathIn,
+      rawBody: '',
+    });
+    const acctRes = await originalFetch(`${appBase}${pathIn}`, {
+      headers: {
+        'X-MetaT5-Key-Id': keyId,
+        'X-MetaT5-Timestamp': tsIn,
+        'X-MetaT5-Nonce': nonceIn,
+        'X-MetaT5-Signature': sigIn,
+      },
+    });
+    assert.equal(acctRes.status, 200);
+
+    // Direct login sends exact request body, emits ONLY X-MetaT5-* headers, never exposes stream JWT
+    const loginRes = await originalFetch(`${appBase}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: auditEmail, password: 'BrokerPassword!2026', isVirtual: false }),
+    });
+    assert.equal(loginRes.status, 200);
+    const setCookie = loginRes.headers.get('set-cookie') || '';
+    const sessionCookie = setCookie.split(';')[0];
+    const loginJson = (await loginRes.json()) as any;
+    assert.equal(loginJson.user.id, linkedUser.id);
+    assert.equal(loginJson.stream, undefined);
+    assert.equal(capturedVerifyBody.isVirtual, false);
+    assert.equal(capturedVerifyHeaders['x-metat5-key-id'], keyId);
+    assert.match(capturedVerifyHeaders['x-metat5-signature'], S2S_SIGNATURE_PATTERN);
+    assert.equal(capturedVerifyHeaders['x-tradederiv-signature'], undefined);
+    assert.equal(capturedVerifyHeaders['x-metat5-service-key-id'], undefined);
+
+    // First-frame WS handshake: zero query params, exact { type: 'auth', token, sinceSeq }
+    const connPromise = new Promise<WebSocket>((resolve) => {
+      streamWss.once('connection', (sock, req) => {
+        capturedUpgradeUrl = req.url || '';
+        sock.on('message', (d) => {
+          const msg = JSON.parse(d.toString());
+          if (msg.type === 'auth') {
+            capturedAuthFrames.push(msg);
+            sock.send(JSON.stringify({ type: 'auth_ok' }));
+          }
+        });
+        resolve(sock);
+      });
+    });
+
+    const ok = tradeDerivWsClient.ensureUserStream({
+      externalUserId: extId,
+      accountRef: linkedAccount.account.accountNumber,
+      accountNumber: linkedAccount.account.accountNumber,
+      wsUrl: `ws://127.0.0.1:${streamPort}/ws/metat5`,
+      allowInsecureLocal: true,
+    });
+    assert.equal(ok, true);
+    const sock = await connPromise;
+    await new Promise((r) => setTimeout(r, 150));
+
+    assert.equal(streamTokenRequests, 1);
+    assert.equal(capturedStreamTokenHeaders['x-metat5-key-id'], keyId);
+    assert.match(capturedStreamTokenHeaders['x-metat5-signature'], S2S_SIGNATURE_PATTERN);
+    assert.equal(capturedUpgradeUrl, '/ws/metat5');
+    assert.equal(capturedAuthFrames[0]?.type, 'auth');
+    assert.equal(capturedAuthFrames[0]?.token, liveStreamToken);
+    assert.equal(capturedAuthFrames[0]?.sinceSeq, 0);
+    assert.equal(tradeDerivWsClient.getStatus().authenticatedUserStreams, 1);
+
+    // Event seq 100 updates linked balance
+    sock.send(
+      JSON.stringify({
+        type: 'account:update',
+        eventId: 'evt-audit-100',
+        seq: 100,
+        externalUserId: extId,
+        account: { allocatedBalance: 888.88, equity: 888.88, freeMargin: 888.88 },
+      })
+    );
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(tradeDerivWsClient.getStatus().lastEventSeq, 100);
+    const updatedAcct = await store.getAccountById(linkedAccount.account.id);
+    assert.equal(updatedAcct?.balance, 888.88);
+
+    // Close code 4003 (forbidden / ownership violation) halts reconnect loop cleanly
+    sock.close(4003, 'forbidden');
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(tradeDerivWsClient.getStatus().activeUserStreams, 0);
+    assert.ok(String(tradeDerivWsClient.getStatus().lastError || '').includes('4003'));
+
+    // Customer login session cookie survives WS outage & page reload hydration
+    const sessionRes = await originalFetch(`${appBase}/api/auth/sso/session`, {
+      headers: { Cookie: sessionCookie },
+    });
+    assert.equal(sessionRes.status, 200);
+    const sessionJson = (await sessionRes.json()) as any;
+    assert.equal(sessionJson.authenticated, true);
+    assert.equal(sessionJson.user.id, linkedUser.id);
+  } finally {
+    tradeDerivWsClient.stop();
+    streamWss.close();
+    globalThis.fetch = originalFetch;
+    server.close();
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test('41. TradeDeriv v2 final compatibility: METHOD-first canonical signing, exact query & raw body hash, canonical headers & production vs preview cookies', async () => {
+  const saved = {
+    TRADEDERIV_BASE_URL: process.env.TRADEDERIV_BASE_URL,
+    METAT5_HMAC_SECRET: process.env.METAT5_HMAC_SECRET,
+    METAT5_SERVICE_KEY_ID: process.env.METAT5_SERVICE_KEY_ID,
+    METAT5_SSO_SHARED_SECRET: process.env.METAT5_SSO_SHARED_SECRET,
+    METAT5_URL: process.env.METAT5_URL,
+    APP_URL: process.env.APP_URL,
+    NODE_ENV: process.env.NODE_ENV,
+  };
+
+  const hmacSecret = 'final-compat-hmac-secret-minimum-32chars!';
+  const keyId = 'metat5-compat-key';
+  process.env.TRADEDERIV_BASE_URL = 'https://app.dqianalyser.site';
+  process.env.METAT5_HMAC_SECRET = hmacSecret;
+  process.env.METAT5_SERVICE_KEY_ID = keyId;
+  delete process.env.METAT5_SSO_SHARED_SECRET;
+  delete process.env.METAT5_URL;
+  delete process.env.APP_URL;
+
+  const originalFetch = globalThis.fetch;
+  const app = createApp();
+  const server = app.listen(0);
+  const port = (server.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1–4. Canonical signing string: METHOD first, exact query order/encoding, exact raw body SHA-256, independent HMAC check
+    const ts = '1767180000';
+    const nonce = 'Nonce_Check-1234567890';
+    const pathWithQuery = '/api/integrations/metat5/candles?symbol=EUR%2FUSD&timeframe=M5&z=last&a=first';
+    const nonCanonicalRawBody = '{ "b": 2,  "a": "hello world" }';
+    const reconstructedJson = JSON.stringify(JSON.parse(nonCanonicalRawBody));
+    assert.notEqual(nonCanonicalRawBody, reconstructedJson);
+
+    const actualCanonical = buildTradeDerivCanonicalString({
+      timestamp: ts,
+      nonce,
+      method: 'post',
+      path: pathWithQuery,
+      rawBody: nonCanonicalRawBody,
+    });
+    const independentBodyHash = crypto.createHash('sha256').update(nonCanonicalRawBody, 'utf8').digest('hex');
+    const independentCanonical = `POST\n${pathWithQuery}\n${ts}\n${nonce}\n${independentBodyHash}`;
+    assert.equal(actualCanonical, independentCanonical);
+    assert.equal(actualCanonical.startsWith('POST\n'), true);
+
+    const actualSig = signTradeDerivS2SPayload({
+      secret: hmacSecret,
+      timestamp: ts,
+      nonce,
+      method: 'POST',
+      path: pathWithQuery,
+      rawBody: nonCanonicalRawBody,
+    });
+    const independentSig = `v1=${crypto.createHmac('sha256', hmacSecret).update(independentCanonical, 'utf8').digest('hex')}`;
+    assert.equal(actualSig, independentSig);
+
+    // Changing raw whitespace changes the signature (proves raw body is hashed, never reconstructed JSON)
+    const reconstructedSig = signTradeDerivS2SPayload({
+      secret: hmacSecret,
+      timestamp: ts,
+      nonce,
+      method: 'POST',
+      path: pathWithQuery,
+      rawBody: reconstructedJson,
+    });
+    assert.notEqual(actualSig, reconstructedSig);
+
+    // 5. Outbound request via tradeDerivClient sends exact 4 X-MetaT5-* headers and signs exact transmitted URL with query
+    let capturedUrl = '';
+    let capturedHeaders: Record<string, string> = {};
+    let capturedRawBody = '';
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      capturedUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      capturedRawBody = typeof init?.body === 'string' ? init.body : '';
+      capturedHeaders = {};
+      if (init?.headers && typeof init.headers === 'object') {
+        for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
+          capturedHeaders[k.toLowerCase()] = String(v);
+        }
+      }
+      return new Response(JSON.stringify({ ok: true, events: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const eventsRes = await tradeDerivClient.fetchEventsSince('acct-99', 42, 50);
+    assert.equal(eventsRes.ok, true);
+    const parsedOut = new URL(capturedUrl);
+    const transmittedPathWithQuery = `${parsedOut.pathname}${parsedOut.search}`;
+    assert.ok(transmittedPathWithQuery.includes('sinceSeq=42'));
+    assert.ok(transmittedPathWithQuery.includes('limit=50'));
+
+    const expectedOutboundCanonical = `GET\n${transmittedPathWithQuery}\n${capturedHeaders['x-metat5-timestamp']}\n${capturedHeaders['x-metat5-nonce']}\n${crypto.createHash('sha256').update(capturedRawBody, 'utf8').digest('hex')}`;
+    const expectedOutboundSig = `v1=${crypto.createHmac('sha256', hmacSecret).update(expectedOutboundCanonical, 'utf8').digest('hex')}`;
+    assert.equal(capturedHeaders['x-metat5-key-id'], keyId);
+    assert.equal(capturedHeaders['x-metat5-signature'], expectedOutboundSig);
+    assert.equal(capturedHeaders['x-tradederiv-signature'], undefined);
+    assert.equal(capturedHeaders['x-tradederiv-key-id'], undefined);
+    assert.equal(capturedHeaders['x-tradederiv-timestamp'], undefined);
+    assert.equal(capturedHeaders['x-tradederiv-nonce'], undefined);
+    assert.equal(capturedHeaders['x-metat5-service-key-id'], undefined);
+
+    // SSO ticket creation strictly fails closed when METAT5_SSO_SHARED_SECRET is unset (no fallback to METAT5_HMAC_SECRET)
+    const missingSsoTicket = await tradeDerivClient.createSsoTicket({ externalUserId: 'td-1' });
+    assert.equal(missingSsoTicket.ok, false);
+    assert.equal(missingSsoTicket.configured, false);
+
+    // Restore fetch & unset broker env for local Express cookie issuance/clear checks
+    globalThis.fetch = originalFetch;
+    delete process.env.TRADEDERIV_BASE_URL;
+    delete process.env.METAT5_HMAC_SECRET;
+
+    // 6. First-party production HTTPS cookie uses HttpOnly; Secure; SameSite=Lax (no None/Partitioned)
+    const prodEmail = `prod-cookie-${crypto.randomBytes(4).toString('hex')}@test.local`;
+    const prodReg = await originalFetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'metat5.onrender.com',
+      },
+      body: JSON.stringify({ email: prodEmail, fullName: 'Prod Cookie User', password: 'Password123!' }),
+    });
+    assert.equal(prodReg.status, 201);
+    const prodSetCookie = prodReg.headers.get('set-cookie') || '';
+    assert.ok(prodSetCookie.includes('oauth_session='));
+    assert.ok(prodSetCookie.includes('HttpOnly'));
+    assert.ok(prodSetCookie.includes('Secure'));
+    assert.ok(prodSetCookie.includes('SameSite=Lax'));
+    assert.equal(prodSetCookie.includes('SameSite=None'), false);
+    assert.equal(prodSetCookie.includes('Partitioned'), false);
+    const prodToken = ((await prodReg.json()) as any).token as string;
+    const prodCookiePair = prodSetCookie.split(';')[0];
+
+    // 7. AI Studio preview iframe HTTPS cookie uses HttpOnly; Secure; SameSite=None; Partitioned
+    const previewLogin = await originalFetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'ais-dev-jmauiioe5oahp5dqu2behn-174686036045.europe-west2.run.app',
+      },
+      body: JSON.stringify({ email: prodEmail, password: 'Password123!' }),
+    });
+    assert.equal(previewLogin.status, 200);
+    const previewSetCookie = previewLogin.headers.get('set-cookie') || '';
+    assert.ok(previewSetCookie.includes('oauth_session='));
+    assert.ok(previewSetCookie.includes('HttpOnly'));
+    assert.ok(previewSetCookie.includes('Secure'));
+    assert.ok(previewSetCookie.includes('SameSite=None'));
+    assert.ok(previewSetCookie.includes('Partitioned'));
+    const previewCookiePair = previewSetCookie.split(';')[0];
+
+    // 8. Logout clears both secure cookie variants (SameSite=Lax and SameSite=None; Partitioned) with Max-Age=0
+    const logoutRes = await originalFetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${prodToken}`,
+        Cookie: prodCookiePair,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'metat5.onrender.com',
+      },
+    });
+    assert.equal(logoutRes.status, 200);
+    const clearedCookies = logoutRes.headers.getSetCookie();
+    assert.ok(clearedCookies.some((c) => c.includes('oauth_session=;') && c.includes('Max-Age=0') && c.includes('SameSite=Lax')));
+    assert.ok(
+      clearedCookies.some(
+        (c) =>
+          c.includes('oauth_session=;') &&
+          c.includes('Max-Age=0') &&
+          c.includes('SameSite=None') &&
+          c.includes('Partitioned')
+      )
+    );
+
+    const ssoLogoutRes = await originalFetch(`${baseUrl}/api/auth/sso/logout`, {
+      method: 'POST',
+      headers: {
+        Origin: `http://127.0.0.1:${port}`,
+        Cookie: previewCookiePair,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'ais-dev-jmauiioe5oahp5dqu2behn-174686036045.europe-west2.run.app',
+      },
+    });
+    assert.equal(ssoLogoutRes.status, 200);
+    const ssoCleared = ssoLogoutRes.headers.getSetCookie();
+    assert.ok(ssoCleared.some((c) => c.includes('oauth_session=;') && c.includes('Max-Age=0') && c.includes('SameSite=None') && c.includes('Partitioned')));
+    assert.ok(ssoCleared.some((c) => c.includes('oauth_session=;') && c.includes('Max-Age=0') && c.includes('SameSite=Lax')));
+  } finally {
+    globalThis.fetch = originalFetch;
+    server.close();
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+

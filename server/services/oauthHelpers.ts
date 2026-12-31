@@ -55,6 +55,61 @@ export function isSecureRequest(req: Request): boolean {
   return false;
 }
 
+const AI_STUDIO_PREVIEW_HOST_RE = /^(?:ais-dev|ais-pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i;
+
+/**
+ * Detects AI Studio preview iframe requests (*.run.app) so cross-site partitioned cookies
+ * are scoped strictly to embedded preview environments and never used in first-party production.
+ */
+export function isAiStudioPreviewIframeRequest(req: Request): boolean {
+  const hostCandidates = [
+    String(req.headers['x-forwarded-host'] || '').split(',')[0].trim(),
+    String(req.headers.host || '').trim(),
+  ].filter(Boolean);
+  for (const rawHost of hostCandidates) {
+    const hostname = rawHost.split(':')[0].toLowerCase();
+    if (AI_STUDIO_PREVIEW_HOST_RE.test(hostname)) return true;
+  }
+
+  for (const rawUrl of [req.headers.origin, req.headers.referer]) {
+    const val = String(rawUrl || '').trim();
+    if (!val) continue;
+    try {
+      if (AI_STUDIO_PREVIEW_HOST_RE.test(new URL(val).hostname.toLowerCase())) {
+        return true;
+      }
+    } catch {
+      // Ignore malformed header values
+    }
+  }
+
+  if (process.env.AI_STUDIO_PREVIEW_IFRAME === 'true' && process.env.NODE_ENV !== 'production') {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Resolves exact session cookie attributes for the current deployment context:
+ * - First-party production HTTPS: HttpOnly; Secure; SameSite=Lax
+ * - AI Studio preview iframe HTTPS: HttpOnly; Secure; SameSite=None; Partitioned
+ * - Local plain HTTP dev/test: HttpOnly; SameSite=Lax
+ */
+export function resolveSessionCookieAttributes(req: Request): {
+  secure: boolean;
+  sameSite: 'None' | 'Lax';
+  partitioned: boolean;
+} {
+  const secure = isSecureRequest(req);
+  if (!secure) {
+    return { secure: false, sameSite: 'Lax', partitioned: false };
+  }
+  if (isAiStudioPreviewIframeRequest(req)) {
+    return { secure: true, sameSite: 'None', partitioned: true };
+  }
+  return { secure: true, sameSite: 'Lax', partitioned: false };
+}
+
 export function serializeCookie(
   name: string,
   value: string,
@@ -64,6 +119,7 @@ export function serializeCookie(
     httpOnly?: boolean;
     secure?: boolean;
     sameSite?: 'None' | 'Lax' | 'Strict';
+    partitioned?: boolean;
   }
 ): string {
   const parts = [`${name}=${encodeURIComponent(value)}`];
@@ -72,9 +128,9 @@ export function serializeCookie(
   if (options.httpOnly !== false) parts.push('HttpOnly');
   if (options.secure) {
     parts.push('Secure');
-    const sameSite = options.sameSite ?? 'None';
+    const sameSite = options.sameSite ?? 'Lax';
     parts.push(`SameSite=${sameSite}`);
-    if (sameSite === 'None') {
+    if (sameSite === 'None' && options.partitioned !== false) {
       parts.push('Partitioned');
     }
   } else {
@@ -94,15 +150,49 @@ export function appendSetCookie(res: Response, cookieValue: string): void {
   }
 }
 
-export function clearCookie(res: Response, name: string, path: string, secure: boolean): void {
+export function clearCookie(
+  res: Response,
+  name: string,
+  path: string,
+  secure: boolean,
+  req?: Request
+): void {
+  if (!secure) {
+    appendSetCookie(
+      res,
+      serializeCookie(name, '', {
+        maxAgeSeconds: 0,
+        path,
+        httpOnly: true,
+        secure: false,
+        sameSite: 'Lax',
+      })
+    );
+    return;
+  }
+  const isPreview = req ? isAiStudioPreviewIframeRequest(req) : false;
+  // Clear matching deployment cookie variant first
   appendSetCookie(
     res,
     serializeCookie(name, '', {
       maxAgeSeconds: 0,
       path,
       httpOnly: true,
-      secure,
-      sameSite: secure ? 'None' : 'Lax',
+      secure: true,
+      sameSite: isPreview ? 'None' : 'Lax',
+      partitioned: isPreview,
+    })
+  );
+  // Also expire the alternate secure variant to clear any pre-migration/transition cookie
+  appendSetCookie(
+    res,
+    serializeCookie(name, '', {
+      maxAgeSeconds: 0,
+      path,
+      httpOnly: true,
+      secure: true,
+      sameSite: isPreview ? 'Lax' : 'None',
+      partitioned: !isPreview,
     })
   );
 }
@@ -222,6 +312,27 @@ export function validateExternalHttpsUrl(rawUrl: string | undefined): string | n
     const parsed = new URL(rawUrl.trim());
     if (parsed.protocol !== 'https:') return null;
     if (parsed.username || parsed.password) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (PRIVATE_HOST_PATTERNS.some((re) => re.test(host))) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Validates external WebSocket URLs (e.g. TRADEDERIV_WS_URL) to enforce wss://
+ * and block embedded credentials, query-string secrets, and private/loopback SSRF targets.
+ */
+export function validateExternalWssUrl(rawUrl: string | undefined): string | null {
+  if (!rawUrl?.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'wss:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (parsed.search && /(secret|token|signature|sig|key|password)=/i.test(parsed.search)) {
+      return null;
+    }
     const host = parsed.hostname.toLowerCase();
     if (PRIVATE_HOST_PATTERNS.some((re) => re.test(host))) return null;
     return parsed.toString();

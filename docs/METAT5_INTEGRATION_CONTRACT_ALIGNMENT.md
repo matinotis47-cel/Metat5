@@ -1,112 +1,163 @@
-# METAT5 ↔ TRADE DERIV Production Integration Alignment
+# METAT5 ↔ TRADE DERIV v2 Authoritative Integration Contract
 
-> **Workspace boundary note:** `docs/METAT5_INTEGRATION_CONTRACT.md` was **not** found in this METAT5 repository. This document records the exact canonical contract implemented on the METAT5 side against the reported TRADE DERIV `/api/metat5/*` interface and explicitly calls out the field-level schema details that must be confirmed against TRADE DERIV's actual contract before claiming live compatibility.
+> **Workspace boundary:** This document records the exact **METAT5** client/adapter implementation inside this repository adapted to the exported **TRADE DERIV v2** contract. Live Render deployments and the separate **TRADE DERIV** repository/database were **not** modified or live-verified from this workspace.
 
 ## 1. Authoritative Architecture
 
 | Role | System | URL |
 |---|---|---|
-| Primary platform, user identity, CFD wallet & funds authority | **TRADE DERIV** | `https://app.dqianalyser.site` |
-| Connected internal CFD trading terminal | **METAT5** | `https://metat5.onrender.com` |
-| Public market data & historical candles **only** | **Official Deriv Public WS** | `wss://api.derivws.com/trading/v1/options/ws/public` |
+| Sole CFD broker, identity, accounts, execution, margin & financial authority | **TRADE DERIV v2** | `https://app.dqianalyser.site` |
+| Customer-facing CFD trading terminal | **METAT5** | `https://metat5.onrender.com` |
+| Public market data & historical candles **only** (no App ID required) | **Official Deriv Public WS** | `wss://api.derivws.com/trading/v1/options/ws/public` |
 
-Non-negotiable invariants enforced in METAT5:
-- Official Deriv OAuth, account balances, cashier APIs, and order execution are **disabled** (`410 Gone` on `provider=deriv_oauth`).
-- TRADE DERIV CFD accounts start strictly at **`0.00`** — never granted synthetic `$10,000` demo capital.
-- Existing METAT5 UI/UX is preserved without redesign or duplicate login screens.
+Invariants:
+- Deprecated `red.derivws.com` and legacy `DERIV_APP_ID` query parameters are removed/overridden.
+- Official Deriv OAuth, account balances, cashier APIs, and trade execution are **disabled** (`410 Gone`).
+- All CFD trading operations are broker-authoritative on TRADE DERIV with zero synthetic balances or silent local/paper fallback.
 
-## 2. Canonical Server-to-Server Contract (`/api/metat5/*`)
+---
 
-### Outbound calls from METAT5 → TRADE DERIV (`TRADE_DERIV_API_BASE_URL`)
+## 2. Canonical HTTP HMAC-SHA256 Authentication
 
-| Operation | Method & Path |
-|---|---|
-| Redeem SSO code | `POST /api/metat5/sso/redeem` |
-| Fetch authoritative CFD account | `GET /api/metat5/internal/account` |
-| List positions | `GET /api/metat5/internal/positions` |
-| List orders | `GET /api/metat5/internal/orders` |
-| Read immutable ledger | `GET /api/metat5/internal/ledger` |
-| Open position | `POST /api/metat5/internal/positions/open` |
-| Modify position SL/TP | `POST /api/metat5/internal/positions/:positionUid/modify` |
-| Close position (full/partial) | `POST /api/metat5/internal/positions/:positionUid/close` |
-| Place pending/market order | `POST /api/metat5/internal/orders` |
-| Reconcile / trade settlement | `POST /api/metat5/internal/reconcile` |
-| Transfer funds (allocation/withdrawal) | `POST /api/metat5/internal/funds/transfer` |
+Every outbound S2S request to TRADE DERIV sends **only** these 4 authentication headers (no `X-TradeDeriv-*` or `X-MetaT5-Service-Key-Id` mirrors):
+- `X-MetaT5-Key-Id`: `METAT5_SERVICE_KEY_ID` (default: `metat5-primary`)
+- `X-MetaT5-Timestamp`: integer Unix seconds (accepted window `±300s`)
+- `X-MetaT5-Nonce`: cryptographically random string matching `^[A-Za-z0-9_-]{16,128}$`, unique per request
+- `X-MetaT5-Signature`: `v1=<lowercase hexadecimal HMAC-SHA256>`
+- `Idempotency-Key`: sent on mutating financial/order endpoints
 
-*(Optional path overrides `TRADE_DERIV_WALLET_BALANCE_PATH`, `TRADE_DERIV_WALLET_SETTLE_PATH`, and `TRADE_DERIV_WALLET_WITHDRAW_VERIFY_PATH` remain supported; by default they point to `/api/metat5/internal/account`, `/api/metat5/internal/reconcile`, and `/api/metat5/internal/funds/transfer`.)*
-
-### Inbound routes exposed by METAT5 (`https://metat5.onrender.com`)
-
-| Route | Auth | Purpose |
-|---|---|---|
-| `POST /api/auth/sso/redeem` | Single-use `sso_code` + `state` | Redeems via `POST /api/metat5/sso/redeem`, sets `HttpOnly; Secure; SameSite=None; Partitioned` cookie (HTTPS), maps user & `trade_deriv_cfd` account; releases local code reservation strictly on `502`/`503`/`504` upstream outage |
-| `GET /api/auth/sso/handoff` | `?sso_code=&state=` or `?ticket=` | Browser redirect handoff; sets `HttpOnly; Secure; SameSite=None; Partitioned` cookie (HTTPS), `Referrer-Policy: no-referrer`, strips query params |
-| `POST /api/auth/sso/exchange` | Signed HS256 JWT assertion | Backward-compatible single-use ticket exchange (`iss`, `aud`, `jti`, `iat`, `<=120s`) |
-| `GET /api/auth/sso/session` | `HttpOnly` `oauth_session` cookie | Silent session hydration with sliding expiry renewal (<12h remaining); preserves cookie and returns `503` on transient DB outage |
-| `POST /api/auth/sso/logout` | Cookie + Origin CSRF check | Revokes session by `id` or `token_jti` and clears cookie |
-| `POST /api/trade-deriv/allocations` | HMAC-SHA256 S2S | Idempotent CFD credit (`initial_cfd_allocation` / `cfd_allocation`) |
-| `POST /api/trade-deriv/withdrawals` | HMAC-SHA256 S2S | Margin-buffer-protected withdrawal (`409` if margin rules violated) |
-| `GET /api/trade-deriv/accounts/:externalUserId` | HMAC-SHA256 S2S | Real-time balance, equity, margin & withdrawable snapshot |
-| `GET /api/trade-deriv/reconciliation/:externalUserId` | HMAC-SHA256 S2S | Local ledger checksum + remote authoritative comparison |
-| `GET /api/trade-deriv/status` | Public (non-secret) | Integration capability flags & canonical route map |
-
-## 3. HMAC-SHA256 Signing Specification
-
+Canonical signing string implemented in `server/services/tradeDerivClient.ts`:
 ```text
-canonical = `${timestamp}.${nonce}.${METHOD.toUpperCase()}.${pathOnly}.${rawBody}`
-signature = hex(HMAC_SHA256(secret, canonical))
+METHOD                = uppercase HTTP method (GET, POST, PATCH, ...)
+EXACT_PATH_WITH_QUERY = exact pathname and query string, preserving ordering and encoding as sent
+bodyHash              = lowercase hex SHA-256(UTF-8 rawBody)
+canonical             = `${METHOD}\n${EXACT_PATH_WITH_QUERY}\n${timestamp}\n${nonce}\n${bodyHash}`
+signature             = `v1=${hex(HMAC_SHA256(METAT5_HMAC_SECRET, canonical))}`
+```
+*(Note: `docs/METAT5_INTEGRATION_CONTRACT.md` is not present in this repository; this file records the contract alignment applied inside METAT5.)*
+
+---
+
+## 3. Direct Customer Login (`POST /api/integrations/metat5/auth/verify-credentials`)
+
+Request JSON:
+```json
+{
+  "email": "customer@example.com",
+  "password": "customer-password",
+  "accountRef": "optional",
+  "isVirtual": false
+}
 ```
 
-Required headers:
-- `X-TradeDeriv-Key-Id` (default: `metat5-primary`)
-- `X-TradeDeriv-Timestamp` (Unix seconds; max clock skew `±300s`)
-- `X-TradeDeriv-Nonce` (unique string, 12–128 chars; replay-rejected)
-- `X-TradeDeriv-Signature` (lowercase hex digest, compared with `timingSafeEqual`)
-- `X-Idempotency-Key` (included on mutating financial calls)
+Mapped response JSON:
+```json
+{
+  "ok": true,
+  "user": {
+    "userId": "...",
+    "email": "...",
+    "fullName": "...",
+    "country": "...",
+    "status": "...",
+    "emailVerified": true
+  },
+  "accounts": [],
+  "primaryAccount": {},
+  "stream": {
+    "token": "...",
+    "expiresAt": "...",
+    "expiresInSeconds": 300
+  }
+}
+```
 
-## 4. Environment Variable Matrix
+Mapping rules:
+- `user.userId` maps to METAT5's stable `externalUserId`.
+- `accounts` and `primaryAccount` map via `normalizeTradeDerivAccount()`, which does **not** assume `cfdAccountId` exists unless returned.
+- `stream` is consumed **server-side only** and never exposed in browser JSON.
+- Submitted plaintext passwords are never logged or persisted.
+- Respects `401` (invalid credentials) and `403` (disabled/suspended account) without creating duplicate users.
 
-| Variable | METAT5 | TRADE DERIV | Notes |
-|---|---|---|---|
-| `METAT5_URL` | Required | Required | `https://metat5.onrender.com` (fallback alias: `APP_URL`) |
-| `METAT5_SSO_ISSUER` | Required | Required | Must match identically (fallback alias: `TRADE_DERIV_SSO_ISSUER`) |
-| `METAT5_SSO_AUDIENCE` | Required | Required | Must match identically (fallback alias: `TRADE_DERIV_SSO_AUDIENCE`) |
-| `METAT5_SSO_SHARED_SECRET` | Required | Required | Min 16 chars; must match identically (fallback alias: `TRADE_DERIV_SSO_JWT_SECRET`) |
-| `METAT5_SSO_TICKET_TTL_SEC` | Required | Required | `120` max enforced |
-| `TRADE_DERIV_API_BASE_URL` | Required | N/A | `https://app.dqianalyser.site` |
-| `TRADE_DERIV_S2S_SECRET` | Required | Required | Min 16 chars; shared HMAC secret |
-| `TRADE_DERIV_S2S_KEY_ID` | Optional | Optional | Default `metat5-primary` |
-| `DERIV_WS_URL` | Required | N/A | `wss://api.derivws.com/trading/v1/options/ws/public` |
-| `ENCRYPTION_KEY` | Required | Independent | 64-char hex AES-256-GCM key; never share or rotate blindly |
-| `STRICT_SSO_VALIDATION` | Required | N/A | `true` in production |
-| `AUTO_GRANT_DEMO_CAPITAL` | Required | N/A | `false` in production |
-| `DATABASE_URL` / `DIRECT_URL` | Required | Independent | Existing Neon URLs preserved |
-| `AUTH_SECRET` / `CRON_SECRET` | Required | Independent | Existing secrets preserved |
-| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | Required | Independent | Platform admin bootstrap |
+---
 
-## 5. Exact Contract Details Requiring Verification Against TRADE DERIV
+## 4. WebSocket Authentication (`wss://app.dqianalyser.site/ws/metat5`)
 
-Because `docs/METAT5_INTEGRATION_CONTRACT.md` is not present in this workspace, confirm these exact fields on the TRADE DERIV side before live cutover:
-1. Exact HMAC header names (`X-TradeDeriv-*` vs any alternate prefix such as `X-MetaT5-*`) and whether the canonical signing string uses `timestamp.nonce.METHOD.path.rawBody` or a different delimiter/order.
-2. Whether `POST /api/metat5/sso/redeem` expects `{ sso_code, state }` signed with `METAT5_SSO_SHARED_SECRET` or `TRADE_DERIV_S2S_SECRET`, and the exact response keys (`sub`/`userId`/`externalUserId`, `iss`, `aud`, `exp`/`expiresAt`, `state`).
-3. Whether `GET /api/metat5/internal/account` accepts `?externalUserId=` or a path parameter, and exact field names for `allocatedBalance`, `reservedMargin`, `freeMargin`, `equity`, `floatingPnl`, and `realizedPnl`.
-4. Exact request/response schemas and HTTP status codes for `/api/metat5/internal/positions/*`, `/api/metat5/internal/orders`, `/api/metat5/internal/reconcile`, and `/api/metat5/internal/funds/transfer`.
-5. Exact coordinated logout webhook/endpoint (if any) when a user signs out on TRADE DERIV or METAT5.
-6. **Direct customer credential login endpoint** (`TRADE_DERIV_AUTH_LOGIN_PATH`): unset by default because no verified path is documented in this workspace. Supply the exact TRADE DERIV endpoint path, request body (`email`, `password`), and status codes (`401` invalid credentials, `403` disabled account) to activate direct broker-federated login in `POST /api/auth/login`. While unset, federated TRADE DERIV accounts receive HTTP `503` on `POST /api/auth/login`, `409` on `POST /api/auth/register`, and `403` on `POST /api/auth/change-password`.
-7. **Broker-authoritative execution & realtime feed contract**: `broker_authoritative` is the default mode and is strictly enforced when `NODE_ENV=production` (even if `TRADE_DERIV_EXECUTION_MODE=local_internal` is mistakenly set). All `trade_deriv_cfd` order placements, modifications, closes, cancellations, and account syncs **fail closed with HTTP `503`** when `TRADE_DERIV_API_BASE_URL` or `TRADE_DERIV_S2S_SECRET` is unset, forward `X-Idempotency-Key` (including `DELETE /api/trading/orders/:id`), preserve upstream HTTP status codes (`409`, `422`, `502`, `503`, `504`), and never fall back to local execution or local tick SL/TP/stop-out mutation. Official Deriv public WS `wss://api.derivws.com/trading/v1/options/ws/public` requires no `app_id` (`appId: null`, `requiresAppId: false`, `endpointVersion: "v1_public"`). Confirm exact response keys (`status`, `positionUid`, `filledPrice`, `closePrice`, `realizedPnl`, `commission`, `swap`, `balanceAfter`) and any TRADE DERIV server-push WebSocket event URL or incremental `TRADE_DERIV_EVENTS_PATH` for sub-second broker-side updates.
+- Stream JWT endpoint: `POST /api/integrations/metat5/stream/token` (and per-account `POST /api/integrations/metat5/accounts/:accountRef/stream-token`), authenticated via the exact `X-MetaT5-*` `v1=` HMAC headers above.
+- WebSocket connects with **zero query parameters** and sends `Origin: https://metat5.onrender.com` (from `METAT5_URL`).
+- First-frame auth message:
+  ```json
+  {
+    "type": "auth",
+    "token": "<short-lived-stream-token>",
+    "sinceSeq": 0
+  }
+  ```
+- Stream JWT verification parameters (`verifyTradeDerivStreamJwt()` — verification only; never mints tokens locally):
+  - Issuer: `trade-deriv-broker`
+  - Audience: `metat5-stream`
+  - Scope: `metat5_stream`
+  - TTL: `300` seconds
+  - Signing key derivation: `HMAC-SHA256(METAT5_HMAC_SECRET, "metat5-broker-stream-v2")`
+- Close code handling:
+  - `4001`: unauthorized/expired token — clears token, re-requests stream JWT, reconnects with backoff.
+  - `4003`: forbidden/account ownership violation — clears token and halts reconnect loop for that stream.
+- Strict account ownership enforcement, 30s `ping`/`pong` heartbeat, proactive renewal 30s before expiry, and `resync` sequence recovery (`sinceSeq`).
 
-## 6. Live Production Probe Findings (2026-12-30)
+---
 
-- **`https://metat5.onrender.com/api/health`** (HTTP `200`):
-  - Running recent code exposing `integrationConfig`, `directBrokerLogin`, `executionMode`, and `canonicalTradeDerivPaths`.
-  - **Config blockers on Render**: `ENCRYPTION_KEY`, `METAT5_SSO_SHARED_SECRET`, `METAT5_SSO_ISSUER`, `METAT5_SSO_AUDIENCE`, `TRADE_DERIV_API_BASE_URL`, `TRADE_DERIV_S2S_SECRET`, and `TRADE_DERIV_AUTH_LOGIN_PATH` are all missing/unset.
-  - **Market-data blocker on Render**: `DERIV_WS_URL` is currently set to deprecated `wss://red.derivws.com/websockets/v3?app_id=1089`, which returns HTTP `530` (`liveDerivQuotesCount: 0`). New code auto-overrides dead `red.derivws.com` to `wss://api.derivws.com/trading/v1/options/ws/public` unless `ALLOW_LEGACY_DERIV_WS=true`.
-- **`https://app.dqianalyser.site/api/health`** (HTTP `200`):
-  - TRADE DERIV's own database reports `ok: false`, `errorCode: "DATABASE_SCHEMA_ERROR"`.
-  - TRADE DERIV's own Deriv feed reports `connected: false` on legacy `wss://red.derivws.com/websockets/v3`.
-  - All probed `/api/metat5/*`, `/api/metat5/v2/*`, `/api/v2/*`, `/api/auth/login`, and OpenAPI doc routes returned `404 {"error":"API endpoint not found"}`.
+## 5. Exported TradeDeriv v2 Broker API Routes (`/api/integrations/metat5`)
 
-## 7. Render Free & Neon Free Constraints
+| Method | Path | Client Method |
+|---|---|---|
+| `GET` | `/api/integrations/metat5/status` | `getStatus()` |
+| `POST` | `/api/integrations/metat5/status` | `updateStatus()` |
+| `GET` | `/api/integrations/metat5/config` | `getConfig()` |
+| `GET` | `/api/integrations/metat5/accounts` | `listAccounts()` |
+| `POST` | `/api/integrations/metat5/auth/verify-credentials` | `verifyCustomerCredentials()` |
+| `POST` | `/api/integrations/metat5/sso/tickets` | `createSsoTicket()` |
+| `POST` | `/api/integrations/metat5/sso/tickets/:ticketId/revoke` | `revokeSsoTicket()` |
+| `POST` | `/api/integrations/metat5/sso/redeem` | `redeemSsoCode()` |
+| `POST` | `/api/integrations/metat5/sso/revoke` | `revokeSsoSession()` |
+| `POST` | `/api/integrations/metat5/stream/token` | `requestStreamToken()` |
+| `POST` | `/api/integrations/metat5/accounts/:accountRef/stream-token` | `requestAccountStreamToken()` |
+| `GET` | `/api/integrations/metat5/instruments` | `getInstruments()` |
+| `GET` | `/api/integrations/metat5/instruments/:symbol` | `getInstrument()` |
+| `GET` | `/api/integrations/metat5/quotes` | `getQuotes()` |
+| `GET` | `/api/integrations/metat5/candles` | `getCandles()` |
+| `GET` | `/api/integrations/metat5/accounts/:accountRef` | `getAccountByRef()` |
+| `GET` | `/api/integrations/metat5/accounts/by-user/:externalUserId` | `getAccountByUser()` / `fetchAuthoritativeCfdAccount()` |
+| `GET` | `/api/integrations/metat5/accounts/:accountRef/snapshot` | `getAccountSnapshot()` / `fetchAuthoritativeCfdAccount()` |
+| `GET` | `/api/integrations/metat5/accounts/:accountRef/positions` | `fetchPositions()` |
+| `GET` | `/api/integrations/metat5/accounts/:accountRef/orders` | `fetchOrders()` |
+| `POST` | `/api/integrations/metat5/accounts/:accountRef/orders` | `createOrder()` (`Idempotency-Key`) |
+| `PATCH` | `/api/integrations/metat5/accounts/:accountRef/orders/:orderId` | `modifyOrder()` (`Idempotency-Key`) |
+| `POST` | `/api/integrations/metat5/accounts/:accountRef/orders/:orderId/cancel` | `cancelOrder()` (`Idempotency-Key`) |
+| `PATCH` | `/api/integrations/metat5/accounts/:accountRef/positions/:positionId` | `modifyPosition()` (`Idempotency-Key`) |
+| `POST` | `/api/integrations/metat5/accounts/:accountRef/positions/:positionId/close` | `closePosition()` (`Idempotency-Key`) |
+| `GET` | `/api/integrations/metat5/accounts/:accountRef/deals` | `fetchDeals()` |
+| `GET` | `/api/integrations/metat5/accounts/:accountRef/events` | `fetchEventsSince()` |
+| `POST` | `/api/integrations/metat5/accounts/:accountRef/risk-check` | `riskCheck()` |
+| `POST` | `/api/integrations/metat5/rollover/swap` | `triggerRolloverSwap()` (`Idempotency-Key`) |
+| `POST` | `/api/integrations/metat5/allocations` | `createAllocation()` (`Idempotency-Key`) |
+| `POST` | `/api/integrations/metat5/withdrawals` | `createWithdrawal()` (`Idempotency-Key`) |
+| `POST` | `/api/integrations/metat5/margin-sync` | `syncMargin()` |
+| `POST` | `/api/integrations/metat5/reconcile` | `reconcile()` / `notifyTradeSettlement()` (`Idempotency-Key`) |
+| `GET` | `/api/integrations/metat5/ledger` | `fetchLedger()` |
+| `GET` | `/api/integrations/metat5/reconciliation/reports` | `fetchReconciliationReports()` |
 
-- Services are deliberately allowed to spin down (Render) and autosuspend (Neon) when idle: no keep-alive pings, `GET /api/health` never wakes PostgreSQL, background 15s strategy DB-polling is OFF unless `ENABLE_BACKGROUND_STRATEGY_ENGINE=true`, and market-data streaming pauses after 30s with zero WebSocket consumers unless `FORCE_ALWAYS_ON_MARKET_DATA=true`.
-- **Important production limitation**: Free-tier spin-down and Neon autosuspend introduce cold-start latency and mean METAT5 **cannot** be relied upon as a continuous 24/7 SL/TP or stop-out engine. All open CFD positions, stop-loss, take-profit, margin, and stop-out protections **must** execute inside TRADE DERIV's authoritative broker-side risk engine.
+---
+
+## 6. Canonical Environment Variables
+
+- `NODE_ENV=production`
+- `TRADEDERIV_BASE_URL=https://app.dqianalyser.site`
+- `TRADEDERIV_WS_URL=wss://app.dqianalyser.site/ws/metat5`
+- `TRADEDERIV_AUTH_LOGIN_PATH=/api/integrations/metat5/auth/verify-credentials`
+- `TRADEDERIV_STREAM_TOKEN_PATH=/api/integrations/metat5/stream/token`
+- `METAT5_SERVICE_KEY_ID=metat5-primary`
+- `METAT5_HMAC_SECRET=<exact match with TradeDeriv>`
+- `METAT5_SSO_SHARED_SECRET=<distinct matching SSO secret if used>`
+- `TRADE_DERIV_S2S_SECRET=<distinct legacy S2S secret only if required>`
+- `DERIV_WS_URL=wss://api.derivws.com/trading/v1/options/ws/public`
+- Existing `DATABASE_URL`, `AUTH_SECRET`, and `ENCRYPTION_KEY` kept unchanged (never rotated).

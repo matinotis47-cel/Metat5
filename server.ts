@@ -8,6 +8,7 @@ import { createApp } from './server/app.ts';
 import { logStartupConfigStatus } from './server/services/configValidation.ts';
 import { marketData } from './server/services/marketData.ts';
 import { strategyEngine } from './server/services/strategyEngine.ts';
+import { tradeDerivWsClient } from './server/services/tradeDerivWsClient.ts';
 import { wsHub } from './server/ws/socketServer.ts';
 
 async function startServer() {
@@ -26,6 +27,8 @@ async function startServer() {
     strategyEngine.start(15_000);
   }
   wsHub.attach(server);
+  // Broker /ws/metat5 streams are opened per authenticated user session using short-lived
+  // account-scoped HS256 stream JWTs (first-frame auth) after SSO or direct login.
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
@@ -83,6 +86,7 @@ async function startServer() {
 
   const shutdown = () => {
     strategyEngine.stop();
+    tradeDerivWsClient.stop();
     marketData.stop();
     wsHub.close();
     server.close(() => {

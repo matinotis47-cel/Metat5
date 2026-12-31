@@ -3,7 +3,12 @@ import zlib from 'node:zlib';
 import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import helmet from 'helmet';
-import { ensureDatabaseReady, isDatabaseInitialized } from '../db/bootstrap.ts';
+import {
+  ensureDatabaseReady,
+  getLastDatabaseError,
+  getLastSchemaStatus,
+  isDatabaseInitialized,
+} from '../db/bootstrap.ts';
 import { getNeonPoolStats } from '../db/neon.ts';
 import { adminRouter } from './routes/admin.ts';
 import { authRouter } from './routes/auth.ts';
@@ -21,6 +26,7 @@ import { store } from './services/store.ts';
 import { strategyEngine } from './services/strategyEngine.ts';
 import { strategyEvaluator } from './services/strategyEvaluator.ts';
 import { getTradeDerivS2SConfig, tradeDerivClient } from './services/tradeDerivClient.ts';
+import { tradeDerivWsClient } from './services/tradeDerivWsClient.ts';
 import { wsHub } from './ws/socketServer.ts';
 
 function safeStringEqual(a: string, b: string): boolean {
@@ -138,7 +144,8 @@ export function createApp() {
       runtime: process.env.VERCEL ? 'vercel_serverless' : 'node_server',
       database: store.isPostgresActive() ? 'neon_postgresql' : 'local_store',
       databaseInitialized: isDatabaseInitialized(),
-      databaseError: null,
+      databaseError: getLastDatabaseError(),
+      schemaStatus: getLastSchemaStatus(),
       config: {
         databaseConfigured: store.isPostgresActive(),
         authSecretConfigured: Boolean((process.env.AUTH_SECRET || process.env.JWT_SECRET)?.trim()),
@@ -154,6 +161,7 @@ export function createApp() {
       autoGrantDefaultCapital: false,
       tradeDerivS2SInboundConfigured: getTradeDerivS2SConfig().secretConfigured,
       tradeDerivS2SOutboundConfigured: getTradeDerivS2SConfig().configured,
+      tradeDerivWs: tradeDerivWsClient.getStatus(),
       integrationConfig: validateIntegrationConfig(),
       resources: {
         metrics: runtimeMetrics.getSnapshot(),

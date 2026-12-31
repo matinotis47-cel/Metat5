@@ -1110,20 +1110,13 @@ const DERIV_PONG_TIMEOUT_MS = 60_000;
 const MAX_CANDLE_CACHE_ENTRIES = 120;
 const IDLE_MARKET_GRACE_MS = 30_000;
 
-function getDerivAppId(): string {
-  const raw = process.env.DERIV_APP_ID?.trim();
-  if (raw && /^[0-9]+$/.test(raw)) return raw;
-  return '1089';
-}
-
 let loggedLegacyDerivOverride = false;
 
 function getDerivWsEndpoint(): string {
   const base = process.env.DERIV_WS_URL?.trim();
-  const appId = getDerivAppId();
   if (base && /^wss:\/\//i.test(base)) {
-    // Live red.derivws.com returns HTTP 530 globally; fall back to v1 public endpoint unless explicitly allowed.
-    if (/red\.derivws\.com/i.test(base) && process.env.ALLOW_LEGACY_DERIV_WS !== 'true') {
+    // Deprecated red.derivws.com returns HTTP 530 globally; always enforce the v1 public endpoint.
+    if (/red\.derivws\.com/i.test(base)) {
       if (!loggedLegacyDerivOverride) {
         loggedLegacyDerivOverride = true;
         console.warn(
@@ -1132,10 +1125,6 @@ function getDerivWsEndpoint(): string {
       }
       return DEFAULT_DERIV_PUBLIC_WS_URL;
     }
-    // Only append app_id when targeting legacy v3 endpoints; v1 public endpoint does not require it.
-    if (/\/websockets\/v3/i.test(base) && !/[?&]app_id=/i.test(base)) {
-      return `${base}${base.includes('?') ? '&' : '?'}app_id=${encodeURIComponent(appId)}`;
-    }
     return base;
   }
   return DEFAULT_DERIV_PUBLIC_WS_URL;
@@ -1143,7 +1132,7 @@ function getDerivWsEndpoint(): string {
 
 function isLegacyDerivUrlOverridden(): boolean {
   const base = process.env.DERIV_WS_URL?.trim() || '';
-  return /red\.derivws\.com/i.test(base) && process.env.ALLOW_LEGACY_DERIV_WS !== 'true';
+  return /red\.derivws\.com/i.test(base);
 }
 
 export interface DerivActiveSymbol {
@@ -1442,7 +1431,6 @@ class MarketDataService extends EventEmitter {
 
   public getDerivStatus() {
     const endpointUrl = getDerivWsEndpoint();
-    const usesLegacyV3 = /\/websockets\/v3/i.test(endpointUrl);
     let endpointHost = 'api.derivws.com';
     try {
       endpointHost = new URL(endpointUrl).host;
@@ -1451,9 +1439,9 @@ class MarketDataService extends EventEmitter {
     }
     return {
       connected: this.derivConnected,
-      appId: usesLegacyV3 ? getDerivAppId() : null,
-      requiresAppId: usesLegacyV3,
-      endpointVersion: usesLegacyV3 ? 'v3_legacy' : 'v1_public',
+      appId: null,
+      requiresAppId: false,
+      endpointVersion: 'v1_public',
       endpointHost,
       endpointUrl,
       legacyOverrideApplied: isLegacyDerivUrlOverridden(),
