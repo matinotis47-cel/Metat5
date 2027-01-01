@@ -366,7 +366,13 @@ const TerminalShell: React.FC = () => {
               className="text-xs font-mono-num text-slate-600 dark:text-[#9CA3AF] hover:text-[#2196F3] flex items-center gap-2"
             >
               <span>
-                #{activeAccount.accountNumber} · {activeAccount.serverName}
+                #{activeAccount.accountNumber} ·{' '}
+                {activeAccount.adapterType === 'trade_deriv_cfd' &&
+                (!activeAccount.serverName || /trade[-_ ]?deriv/i.test(activeAccount.serverName))
+                  ? activeAccount.displayAccountType === 'demo'
+                    ? 'Deriv-Demo'
+                    : 'Deriv-Server-02'
+                  : activeAccount.serverName}
               </span>
               {activeAccount.displayAccountType && (
                 <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-[#2196F3]/20 text-[#2196F3]">

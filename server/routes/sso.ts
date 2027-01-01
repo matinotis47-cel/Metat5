@@ -522,18 +522,31 @@ export async function provisionSsoUserAndSession(params: {
       externalUserId: identity.externalUserId,
       displayName: user.fullName,
       snapshots: identity.accounts,
-      preferredAccountRef: identity.metat5AccountRef ?? identity.accountRef ?? baseCfdAccount.metat5AccountRef ?? undefined,
+      preferredAccountRef:
+        identity.metat5AccountRef ??
+        identity.accountRef ??
+        identity.cfdAccountId ??
+        baseCfdAccount.metat5AccountRef ??
+        undefined,
       reconciliationStatus: 'reconciled',
     });
-    if (multiSso.primaryAccount) {
-      cfdAccount = await tradeDerivCfdAdapter.recalculateAccount(multiSso.primaryAccount);
+    const chosenSso = multiSso.selectedAccount ?? multiSso.primaryAccount;
+    if (chosenSso) {
+      cfdAccount = await tradeDerivCfdAdapter.recalculateAccount(chosenSso);
     }
   }
 
   if (tradeDerivClient.isConfigured()) {
+    const preferredRef =
+      identity.metat5AccountRef ??
+      identity.accountRef ??
+      identity.cfdAccountId ??
+      cfdAccount.metat5AccountRef ??
+      cfdAccount.cfdAccountId ??
+      undefined;
     const remoteMulti = await tradeDerivClient.fetchAuthoritativeCfdAccounts(
       identity.externalUserId,
-      cfdAccount.metat5AccountRef ?? identity.metat5AccountRef ?? identity.accountRef ?? undefined
+      preferredRef
     );
     if (remoteMulti.ok && remoteMulti.accounts.length > 0) {
       const syncedMulti = await store.syncTradeDerivAccountsForUser({
@@ -541,11 +554,12 @@ export async function provisionSsoUserAndSession(params: {
         externalUserId: identity.externalUserId,
         displayName: user.fullName,
         snapshots: remoteMulti.accounts,
-        preferredAccountRef: cfdAccount.metat5AccountRef ?? identity.metat5AccountRef ?? identity.accountRef ?? undefined,
+        preferredAccountRef: preferredRef,
         reconciliationStatus: 'reconciled',
       });
-      if (syncedMulti.primaryAccount) {
-        cfdAccount = await tradeDerivCfdAdapter.recalculateAccount(syncedMulti.primaryAccount);
+      const chosenRemote = syncedMulti.selectedAccount ?? syncedMulti.primaryAccount;
+      if (chosenRemote) {
+        cfdAccount = await tradeDerivCfdAdapter.recalculateAccount(chosenRemote);
       }
       // Also align profile fullName/email if TradeDeriv account snapshot includes fresher metadata
       const metaSnap = remoteMulti.primary;

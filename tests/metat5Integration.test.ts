@@ -588,13 +588,18 @@ describe('METAT5 <-> TRADE DERIV (DERIV SVG LLC) Integration Suite', () => {
     assert.equal(session.revokedAt, null);
   });
 
-  it('verifies AccountManagementScreen renders exact DERIV SVG LLC and real Access Server region without repeating serverName', () => {
+  it('verifies AccountManagementScreen renders exact DERIV SVG LLC and real Access Server region without Transfer button or internal clues', () => {
     const filePath = path.resolve(process.cwd(), 'src/components/auth/AccountManagementScreen.tsx');
     const src = fs.readFileSync(filePath, 'utf8');
     assert.match(src, /DERIV SVG LLC/);
     assert.match(src, /Access Server - \$\{region\}, \$\{mode\}/);
     assert.doesNotMatch(src, /Access Server - \{activeAccount\.serverName\}, Hedge/);
-    assert.match(src, /TransferModal/);
+    assert.doesNotMatch(src, /TransferModal/);
+    assert.doesNotMatch(src, /trade_deriv_authoritative/);
+    assert.doesNotMatch(src, /local_unsynced_zero/);
+    assert.doesNotMatch(src, /Ref unbound/);
+    assert.doesNotMatch(src, /Ref: \{/);
+    assert.doesNotMatch(src, /TRADE-DERIV-CFD/);
   });
 
   it('audits all migrations (0001..0014) for strict ordering, no trading_accounts.adapter_type bug, no unsafe metat5_account_ref backfill, and append-only wallet_transfers safety', () => {

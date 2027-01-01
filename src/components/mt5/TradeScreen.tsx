@@ -302,9 +302,12 @@ export const TradeScreen: React.FC = () => {
                 activeAccount.connectionStatus === 'connecting') && (
                 <div className="mx-3.5 mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-800 dark:text-amber-200 flex items-center justify-between gap-2">
                   <span>
-                    {activeAccount.connectionStatus === 'connecting'
-                      ? 'Syncing with DERIV SVG LLC...'
-                      : 'Syncing / Stale — showing last synced broker balance'}
+                    {activeAccount.connectionStatus === 'connecting' &&
+                    (activeAccount.displayAccountType === 'demo' || /demo/i.test(activeAccount.serverName || ''))
+                      ? 'Initializing Demo account…'
+                      : activeAccount.connectionStatus === 'connecting'
+                        ? 'Syncing with DERIV SVG LLC…'
+                        : 'Updating balance — showing last synced amount'}
                   </span>
                   <button
                     type="button"
@@ -318,21 +321,12 @@ export const TradeScreen: React.FC = () => {
 
             {activeAccount.adapterType === 'trade_deriv_cfd' &&
               activeAccount.balance <= 0 &&
-              (syncDiagnostics?.isPlaceholderAccountNumber ||
-                !activeAccount.metat5AccountRef ||
-                (syncDiagnostics?.fundedAccountId && syncDiagnostics.fundedAccountId !== activeAccount.id)) && (
-                <div className="mx-3.5 mt-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200 flex items-center justify-between gap-2">
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="font-medium truncate">
-                      {syncDiagnostics?.fundedAccountId && syncDiagnostics.fundedAccountId !== activeAccount.id
-                        ? 'Funded CFD account available'
-                        : 'Account balance not bound to funded CFD ref'}
-                    </div>
-                    <div className="font-mono-num text-[10px] opacity-80 truncate">
-                      ref: {activeAccount.metat5AccountRef ?? 'unbound'} · source:{' '}
-                      {syncDiagnostics?.balanceSource ?? activeAccount.balanceSource ?? 'local_unsynced_zero'}
-                    </div>
-                  </div>
+              syncDiagnostics?.fundedAccountId &&
+              syncDiagnostics.fundedAccountId !== activeAccount.id && (
+                <div className="mx-3.5 mt-2 rounded-xl border border-[#2196F3]/30 bg-[#2196F3]/10 px-3 py-2 text-[11px] text-slate-800 dark:text-slate-200 flex items-center justify-between gap-2">
+                  <span className="font-medium truncate">
+                    Funded account available
+                  </span>
                   <button
                     type="button"
                     onClick={() => setAccountManagerOpen(true)}

@@ -628,3 +628,59 @@ test('UI components contain zero visible TradeDeriv or TRADE DERIV branding', ()
   assert.deepEqual(offenders, [], `Found forbidden TradeDeriv UI branding:\n${offenders.join('\n')}`);
 });
 
+test('syncTradeDerivAccountsForUser respects explicit Demo preferredAccountRef and strips TRADE DERIV labels', async () => {
+  const email = `demo-pref-${generateId().slice(0, 6)}@example.test`;
+  const user = await store.createUser({
+    email,
+    fullName: 'DANIEL NGUMI',
+    passwordHash: hashPassword(crypto.randomBytes(16).toString('hex')),
+    roleName: 'trader',
+    status: 'active',
+  });
+  const extUserId = `ext_demopref_${generateId().slice(0, 8)}`;
+  const realRef = `MT5A_${crypto.randomBytes(10).toString('hex')}`;
+  const demoRef = `MT5A_${crypto.randomBytes(10).toString('hex')}`;
+
+  const result = await store.syncTradeDerivAccountsForUser({
+    userId: user.id,
+    externalUserId: extUserId,
+    displayName: 'DANIEL NGUMI',
+    preferredAccountRef: demoRef,
+    snapshots: [
+      {
+        metat5AccountRef: realRef,
+        cfdAccountId: `cfd_real_${generateId().slice(0, 6)}`,
+        accountNumber: '62593243',
+        accountName: 'TRADE DERIV CFDs',
+        serverName: 'Deriv-Server-02',
+        serverRegion: 'SVG',
+        marginMode: 'Hedging',
+        accountEnv: 'real',
+        isVirtual: false,
+        currency: 'USD',
+        allocatedBalance: 71.59,
+      },
+      {
+        metat5AccountRef: demoRef,
+        cfdAccountId: `cfd_demo_${generateId().slice(0, 6)}`,
+        accountNumber: '88001234',
+        accountName: 'DANIEL NGUMI',
+        serverName: 'Deriv-Demo',
+        serverRegion: 'SVG',
+        marginMode: 'Hedging',
+        accountEnv: 'demo',
+        isVirtual: true,
+        currency: 'USD',
+        allocatedBalance: 10000,
+      },
+    ],
+  });
+
+  assert.equal(result.primaryAccount?.metat5AccountRef, realRef, 'Primary unique link must stay on funded Real');
+  assert.equal(result.primaryAccount?.balance, 71.59);
+  assert.equal(result.primaryAccount?.accountName, 'DANIEL NGUMI', 'TRADE DERIV CFDs label must be stripped');
+  assert.equal(result.selectedAccount?.metat5AccountRef, demoRef, 'Explicit Demo preference must be honored');
+  assert.equal(result.selectedAccount?.serverName, 'Deriv-Demo');
+});
+
+

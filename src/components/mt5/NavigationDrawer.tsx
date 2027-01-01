@@ -197,13 +197,14 @@ export const NavigationDrawer: React.FC = () => {
                       : activeAccount.brokerCompany || activeAccount.brokerName}
                   </div>
                   <div className="text-[12px] text-slate-500 dark:text-[#9CA3AF] truncate font-mono-num">
-                    {activeAccount.accountNumber} — {activeAccount.serverName}
+                    {activeAccount.accountNumber} —{' '}
+                    {activeAccount.adapterType === 'trade_deriv_cfd' &&
+                    (!activeAccount.serverName || /trade[-_ ]?deriv/i.test(activeAccount.serverName))
+                      ? activeAccount.displayAccountType === 'demo'
+                        ? 'Deriv-Demo'
+                        : 'Deriv-Server-02'
+                      : activeAccount.serverName}
                   </div>
-                  {(activeAccount.metat5AccountRef || activeAccount.cfdAccountId) && (
-                    <div className="text-[10px] text-slate-400 dark:text-[#6B7280] truncate font-mono-num">
-                      {activeAccount.metat5AccountRef || activeAccount.cfdAccountId}
-                    </div>
-                  )}
                 </div>
               </div>
               <button

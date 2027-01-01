@@ -76,7 +76,7 @@ interface TerminalContextValue {
     token: string | null,
     admin: { id: string; email: string; fullName: string; roleName: string } | null
   ) => void;
-  refreshTradingState: () => Promise<void>;
+  refreshTradingState: (overrideToken?: string, overrideAccountId?: string) => Promise<void>;
   refreshAccounts: () => Promise<void>;
   refreshBrokers: () => Promise<void>;
   selectAccount: (accountId: string) => Promise<void>;
@@ -269,10 +269,14 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const refreshTradingState = useCallback(
-    async (overrideToken?: string) => {
+    async (overrideToken?: string, overrideAccountId?: string) => {
       const tok = overrideToken ?? token;
       if (!tok) return;
-      const res = await fetch('/api/trading/overview', {
+      const targetAccId = overrideAccountId ?? undefined;
+      const overviewUrl = targetAccId
+        ? `/api/trading/overview?accountId=${encodeURIComponent(targetAccId)}`
+        : '/api/trading/overview';
+      const res = await fetch(overviewUrl, {
         credentials: 'include',
         headers: { Authorization: `Bearer ${tok}` },
       });
@@ -561,7 +565,7 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           return found ? { ...found, isSelected: true } : prev;
         });
         await refreshAccounts();
-        await refreshTradingState();
+        await refreshTradingState(undefined, accountId);
       }
     },
     [apiFetch, accounts, refreshAccounts, refreshTradingState]

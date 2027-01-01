@@ -4237,13 +4237,14 @@ class UnifiedStore {
   }): Promise<{
     accounts: TradingAccountRecord[];
     primaryAccount: TradingAccountRecord | null;
+    selectedAccount: TradingAccountRecord | null;
     link: TradeDerivCfdLinkRecord | null;
   }> {
     const validSnaps = params.snapshots.filter(
       (s) => typeof s.allocatedBalance === 'number' && Number.isFinite(s.allocatedBalance) && s.allocatedBalance >= 0
     );
     if (validSnaps.length === 0) {
-      return { accounts: [], primaryAccount: null, link: null };
+      return { accounts: [], primaryAccount: null, selectedAccount: null, link: null };
     }
 
     const now = new Date().toISOString();
@@ -4281,11 +4282,33 @@ class UnifiedStore {
     // If preferredAccountRef pointed to a 0.00 account while another real account is funded,
     // still expose the highest funded account as fundedAccount and primary only if preferred had no funds.
     const primaryIdx = ranked[0].idx;
+    const prefTrimmed = (params.preferredAccountRef || '').trim();
+    const preferredMatchIdx = prefTrimmed
+      ? validSnaps.findIndex((s) => {
+          const r = resolveValidRef(s.metat5AccountRef ?? s.accountRef);
+          return r === prefTrimmed || s.cfdAccountId === prefTrimmed || s.accountNumber === prefTrimmed;
+        })
+      : -1;
+    const preferredSnap = preferredMatchIdx >= 0 ? validSnaps[preferredMatchIdx] : null;
+    const preferredIsDemo = Boolean(
+      preferredSnap && (preferredSnap.isVirtual === true || preferredSnap.accountEnv === 'demo')
+    );
+    const hasFundedReal = validSnaps.some(
+      (s) => s.isVirtual !== true && s.accountEnv !== 'demo' && s.allocatedBalance > 0
+    );
+    // Respect exact user-requested Demo account or funded Real account; only fall back to highest
+    // funded Real account when preferred points to an unfunded 0.00 Real placeholder.
+    const selectedIdx =
+      preferredMatchIdx >= 0 &&
+      (preferredIsDemo || (preferredSnap && preferredSnap.allocatedBalance > 0) || !hasFundedReal)
+        ? preferredMatchIdx
+        : primaryIdx;
     const existingAccounts = await this.listAccountsByUser(params.userId);
     const existingLink = await this.getTradeDerivCfdLinkByExternalUserId(params.externalUserId);
     const usedAccountIds = new Set<string>();
     const syncedAccounts: TradingAccountRecord[] = [];
     let primaryAccount: TradingAccountRecord | null = null;
+    let selectedAccount: TradingAccountRecord | null = null;
     let primaryLink: TradeDerivCfdLinkRecord | null = null;
 
     // Pre-assign matching existing accounts (strictly within userId)
@@ -4403,8 +4426,11 @@ class UnifiedStore {
         accountEnv,
       });
 
+      const rawSnapName = (snap.accountName || snap.label || '').trim();
+      const safeSnapName =
+        rawSnapName && !/trade\s*deriv|TRADE[-_ ]?DERIV/i.test(rawSnapName) ? rawSnapName : '';
       const resolvedAccountName =
-        (snap.accountName || snap.label || '').trim() ||
+        safeSnapName ||
         (snap.fullName || '').trim() ||
         params.displayName.trim() ||
         'Trader';
@@ -4445,6 +4471,7 @@ class UnifiedStore {
           })) ?? existing;
         syncedAccounts.push(updated);
         if (isPrimary) primaryAccount = updated;
+        if (idx === selectedIdx) selectedAccount = updated;
       } else {
         const fallbackNum =
           incomingAcctNum ||
@@ -4492,6 +4519,7 @@ class UnifiedStore {
         });
         syncedAccounts.push(created);
         if (isPrimary) primaryAccount = created;
+        if (idx === selectedIdx) selectedAccount = created;
       }
 
       if (isPrimary && primaryAccount) {
@@ -4521,7 +4549,12 @@ class UnifiedStore {
       }
     }
 
-    return { accounts: syncedAccounts, primaryAccount, link: primaryLink };
+    return {
+      accounts: syncedAccounts,
+      primaryAccount,
+      selectedAccount: selectedAccount ?? primaryAccount,
+      link: primaryLink,
+    };
   }
 
   async listWalletTransfersByAccount(accountId: string): Promise<WalletTransferRecord[]> {

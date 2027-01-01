@@ -10,11 +10,10 @@ import {
   Info,
   X,
   Server,
-  ArrowLeftRight,
 } from 'lucide-react';
 import { useTerminal } from '../../context/TerminalContext';
 import { getBrokerBadge } from '../mt5/NavigationDrawer';
-import { TransferModal } from './TransferModal';
+import type { TradingAccountClient } from '../../types/mt5';
 
 function resolveProfileBrokerName(brokerName?: string, adapterType?: string): string {
   const n = (brokerName || '').toLowerCase();
@@ -24,13 +23,51 @@ function resolveProfileBrokerName(brokerName?: string, adapterType?: string): st
   return brokerName || '';
 }
 
+function isDemoAccount(acc: Pick<TradingAccountClient, 'serverName' | 'displayAccountType'>): boolean {
+  return (
+    acc.displayAccountType === 'demo' ||
+    /demo/i.test(acc.serverName || '')
+  );
+}
+
+function resolveDisplayServerName(acc: TradingAccountClient): string {
+  const raw = (acc.serverName || '').trim();
+  if (
+    acc.adapterType === 'trade_deriv_cfd' &&
+    (!raw || /trade[-_ ]?deriv/i.test(raw))
+  ) {
+    return isDemoAccount(acc) ? 'Deriv-Demo' : 'Deriv-Server-02';
+  }
+  return raw || (isDemoAccount(acc) ? 'Deriv-Demo' : 'Deriv-Server-02');
+}
+
+function resolveDisplayAccountTitle(acc: TradingAccountClient, fallbackName?: string | null): string {
+  const raw = (acc.accountName || '').trim();
+  const safe = raw && !/trade[-_ ]?deriv/i.test(raw) ? raw : '';
+  return (fallbackName || '').trim() || safe || 'Trader';
+}
+
+function isUnlinkedPlaceholderRow(acc: TradingAccountClient): boolean {
+  if (acc.adapterType !== 'trade_deriv_cfd') return false;
+  const hasRef = Boolean(acc.metat5AccountRef || acc.cfdAccountId);
+  const funded = typeof acc.balance === 'number' && Number.isFinite(acc.balance) && acc.balance > 0;
+  if (hasRef || funded) return false;
+  const num = (acc.accountNumber || '').trim();
+  const srv = (acc.serverName || '').trim();
+  return /^TD\d+$/i.test(num) || num === '92559456' || /trade[-_ ]?deriv/i.test(srv);
+}
+
 function resolveAccessServerLine(params: {
   serverRegion?: string | null;
   serverName?: string | null;
   marginMode?: string | null;
+  adapterType?: string | null;
 }): string {
-  const mode = (params.marginMode || 'Hedge').trim() || 'Hedge';
-  const region = (params.serverRegion || '').trim();
+  const rawMode = (params.marginMode || '').trim();
+  const mode = !rawMode || /^hedge$/i.test(rawMode) ? 'Hedging' : rawMode;
+  const rawRegion = (params.serverRegion || '').trim();
+  const region =
+    rawRegion || (params.adapterType === 'trade_deriv_cfd' ? 'SVG' : '');
   if (region && region.toLowerCase() !== (params.serverName || '').trim().toLowerCase()) {
     return `Access Server - ${region}, ${mode}`;
   }
@@ -59,7 +96,6 @@ export const AccountManagementScreen: React.FC = () => {
   const [notifDialogOpen, setNotifDialogOpen] = useState(false);
   const [notifEnabled, setNotifEnabled] = useState(false);
   const [qrModalOpen, setQrModalOpen] = useState(false);
-  const [transferOpen, setTransferOpen] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
 
   const handleSelect = async (id: string) => {
@@ -83,11 +119,11 @@ export const AccountManagementScreen: React.FC = () => {
         await refreshTradingState();
         const st = data.connectionStatus ?? data.account?.connectionStatus;
         if (data.syncStatus === 'not_provisioned') {
-          setSyncMessage(data.message || 'Demo CFD account is not yet provisioned on DERIV SVG LLC.');
+          setSyncMessage(data.message || 'Demo account is still initializing. Please try again shortly.');
         } else if (st === 'connecting') {
-          setSyncMessage('Cloud terminal still completing broker handshake — try Sync again in a few seconds.');
+          setSyncMessage('Account is still initializing — try Sync again in a few seconds.');
         } else if (st === 'disconnected' || st === 'error') {
-          setSyncMessage('Broker rejected or did not respond. Verify login, password, and server name.');
+          setSyncMessage('Unable to refresh account right now. Please try again.');
         } else {
           setSyncMessage(`Synced (${data.positionsCount} open, ${data.ordersCount} pending)`);
         }
@@ -245,9 +281,8 @@ export const AccountManagementScreen: React.FC = () => {
             </button>
           </div>
         )}
-        {/* Active Account Card (Exact Deriv Reference Screenshot) */}
+        {/* Active Account Card (Official MT5 DERIV SVG LLC Profile View) */}
         {activeAccount ? (
-          <>
           <div className="bg-slate-100 dark:bg-[#202328] rounded-[22px] px-5 pt-5 pb-4 text-center space-y-1 relative">
             <div className="flex justify-center pb-1.5">
               {activeAccount.adapterType === 'trade_deriv_cfd' ||
@@ -272,7 +307,7 @@ export const AccountManagementScreen: React.FC = () => {
 
             <div className="flex items-center justify-center gap-2 pt-0.5">
               <span className="text-[16px] font-bold uppercase tracking-[0.02em] text-slate-900 dark:text-white leading-tight">
-                {user?.fullName || activeAccount.accountName}
+                {resolveDisplayAccountTitle(activeAccount, user?.fullName)}
               </span>
               {activeAccount.displayAccountType && (
                 <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-[#2196F3]/20 text-[#2196F3]">
@@ -280,13 +315,6 @@ export const AccountManagementScreen: React.FC = () => {
                 </span>
               )}
             </div>
-            {user?.fullName &&
-              activeAccount.accountName &&
-              activeAccount.accountName.trim().toLowerCase() !== user.fullName.trim().toLowerCase() && (
-                <div className="text-[11.5px] font-medium text-[#8E9299] leading-tight">
-                  {activeAccount.accountName}
-                </div>
-              )}
 
             <div className="text-[13.5px] font-medium text-[#2196F3] leading-snug pt-0.5">
               {resolveProfileBrokerName(activeAccount.brokerName, activeAccount.adapterType)}
@@ -294,7 +322,7 @@ export const AccountManagementScreen: React.FC = () => {
 
             <div className="flex items-center justify-center gap-1.5 text-[13px] text-[#8E9299] font-mono-num pt-1 leading-snug">
               <span>
-                {activeAccount.accountNumber} — {activeAccount.serverName}
+                {activeAccount.accountNumber} — {resolveDisplayServerName(activeAccount)}
               </span>
               <button
                 type="button"
@@ -310,48 +338,31 @@ export const AccountManagementScreen: React.FC = () => {
               <span>
                 {resolveAccessServerLine({
                   serverRegion: activeAccount.serverRegion,
-                  serverName: activeAccount.serverName,
+                  serverName: resolveDisplayServerName(activeAccount),
                   marginMode: activeAccount.marginMode,
+                  adapterType: activeAccount.adapterType,
                 })}
               </span>
-              {activeAccount.connectionStatus === 'connecting' && (
-                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400">
-                  Syncing...
-                </span>
-              )}
-              {(activeAccount.connectionStatus === 'error' ||
-                (syncStale && activeAccount.connectionStatus === 'connected')) && (
-                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400">
-                  Syncing / Stale
-                </span>
-              )}
-              {activeAccount.connectionStatus === 'disconnected' && (
-                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-red-500/20 text-red-400">
-                  Disconnected
-                </span>
-              )}
             </div>
 
-            {(activeAccount.metat5AccountRef || activeAccount.cfdAccountId || activeAccount.lastSyncedAt) && (
-              <div className="text-[10.5px] text-[#8E9299] font-mono-num flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5 pt-0.5">
-                {activeAccount.metat5AccountRef && (
-                  <span>Ref: {activeAccount.metat5AccountRef}</span>
-                )}
-                {!activeAccount.metat5AccountRef && activeAccount.cfdAccountId && (
-                  <span>CFD: {activeAccount.cfdAccountId}</span>
-                )}
-                {activeAccount.balanceSource && (
-                  <span>· {activeAccount.balanceSource}</span>
-                )}
-                {activeAccount.lastSyncedAt && (
-                  <span>
-                    · Synced{' '}
-                    {new Date(activeAccount.lastSyncedAt).toLocaleTimeString([], {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })}
-                  </span>
-                )}
+            {(activeAccount.connectionStatus === 'connecting' ||
+              activeAccount.connectionStatus === 'error' ||
+              (syncStale && activeAccount.connectionStatus === 'connected')) && (
+              <div className="pt-1 flex items-center justify-center gap-2 text-[11px] text-amber-500">
+                <span>
+                  {activeAccount.connectionStatus === 'connecting' && isDemoAccount(activeAccount)
+                    ? 'Initializing Demo account…'
+                    : activeAccount.connectionStatus === 'connecting'
+                      ? 'Syncing…'
+                      : 'Updating balance…'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleSync(activeAccount.id)}
+                  className="text-[#2196F3] font-medium hover:underline"
+                >
+                  Retry
+                </button>
               </div>
             )}
 
@@ -372,7 +383,7 @@ export const AccountManagementScreen: React.FC = () => {
                         minimumFractionDigits: 2,
                         maximumFractionDigits: 2,
                       })
-                    : 'Unavailable'}
+                    : '—'}
                 </span>{' '}
                 <span className="text-[12.5px] text-[#8E9299]">{activeAccount.currency}</span>
               </div>
@@ -387,18 +398,6 @@ export const AccountManagementScreen: React.FC = () => {
               </button>
             </div>
           </div>
-
-          {activeAccount.adapterType === 'trade_deriv_cfd' && (
-            <button
-              type="button"
-              onClick={() => setTransferOpen(true)}
-              className="w-full py-2.5 px-4 rounded-xl bg-[#202328] hover:bg-[#2A2E35] text-white text-[13.5px] font-medium flex items-center justify-center gap-2 border border-white/10"
-            >
-              <ArrowLeftRight className="w-4 h-4 text-[#2196F3]" />
-              <span>Transfer</span>
-            </button>
-          )}
-          </>
         ) : (
           <div className="bg-slate-100 dark:bg-[#1C1F26] rounded-2xl p-8 text-center space-y-3">
             <Server className="w-10 h-10 text-[#6B7280] mx-auto" />
@@ -413,45 +412,38 @@ export const AccountManagementScreen: React.FC = () => {
           </div>
         )}
 
-        {/* Secondary Connected Accounts */}
-        {accounts.length > 1 && (
-          <div className="space-y-2 pt-2">
-            <div className="px-1 text-[11px] uppercase tracking-wide text-[#8E9299]">
-              Other Accounts
-            </div>
-            {accounts
-              .filter((a) => a.id !== activeAccount?.id)
-              .slice()
-              .sort((a, b) => {
-                const aPlaceholder = /^TD\d+$/i.test(a.accountNumber) && !a.metat5AccountRef && (a.balance ?? 0) <= 0;
-                const bPlaceholder = /^TD\d+$/i.test(b.accountNumber) && !b.metat5AccountRef && (b.balance ?? 0) <= 0;
-                if (aPlaceholder !== bPlaceholder) return aPlaceholder ? 1 : -1;
-                const aFunded = (a.balance ?? 0) > 0 ? 1 : 0;
-                const bFunded = (b.balance ?? 0) > 0 ? 1 : 0;
-                if (aFunded !== bFunded) return bFunded - aFunded;
-                const aBound = a.metat5AccountRef ? 1 : 0;
-                const bBound = b.metat5AccountRef ? 1 : 0;
-                if (aBound !== bBound) return bBound - aBound;
-                return (b.balance ?? 0) - (a.balance ?? 0);
-              })
-              .map((acc) => {
+        {/* Secondary Connected Accounts (only real synced accounts; unlinked placeholders excluded) */}
+        {(() => {
+          const otherAccounts = accounts
+            .filter((a) => a.id !== activeAccount?.id && !isUnlinkedPlaceholderRow(a))
+            .slice()
+            .sort((a, b) => {
+              const aDemo = isDemoAccount(a) ? 1 : 0;
+              const bDemo = isDemoAccount(b) ? 1 : 0;
+              if (aDemo !== bDemo) return aDemo - bDemo;
+              const aFunded = (a.balance ?? 0) > 0 ? 1 : 0;
+              const bFunded = (b.balance ?? 0) > 0 ? 1 : 0;
+              if (aFunded !== bFunded) return bFunded - aFunded;
+              return (b.balance ?? 0) - (a.balance ?? 0);
+            });
+          if (otherAccounts.length === 0) return null;
+          return (
+            <div className="space-y-2 pt-2">
+              <div className="px-1 text-[11px] uppercase tracking-wide text-[#8E9299]">
+                Other Accounts
+              </div>
+              {otherAccounts.map((acc) => {
                 const badge = getBrokerBadge(acc.brokerName);
                 const isFunded = typeof acc.balance === 'number' && Number.isFinite(acc.balance) && acc.balance > 0;
-                const isUnlinkedPlaceholder =
-                  /^TD\d+$/i.test(acc.accountNumber) && !acc.metat5AccountRef && !isFunded;
-                const syncedLabel = acc.lastSyncedAt
-                  ? new Date(acc.lastSyncedAt).toLocaleTimeString([], {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })
-                  : null;
+                const displayServer = resolveDisplayServerName(acc);
+                const displayTitle = resolveDisplayAccountTitle(acc, user?.fullName);
                 return (
                   <div
                     key={acc.id}
                     onClick={() => handleSelect(acc.id)}
                     className={`bg-slate-50 dark:bg-[#14171D] rounded-xl px-4 py-3 flex items-center justify-between gap-3 cursor-pointer border ${
                       isFunded ? 'border-[#2196F3]/40' : 'border-transparent'
-                    } ${isUnlinkedPlaceholder ? 'opacity-70' : ''}`}
+                    }`}
                   >
                     <div className="flex items-center gap-3 min-w-0">
                       <div
@@ -461,49 +453,41 @@ export const AccountManagementScreen: React.FC = () => {
                       </div>
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5">
-                          <span className="text-sm font-semibold truncate">{acc.accountName}</span>
+                          <span className="text-sm font-semibold uppercase truncate">{displayTitle}</span>
                           {acc.displayAccountType && (
                             <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-[#2196F3]/20 text-[#2196F3]">
                               {acc.displayAccountType}
                             </span>
                           )}
-                          {isFunded && (
-                            <span className="text-[9px] font-semibold uppercase px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-500">
-                              Funded
-                            </span>
-                          )}
-                          {isUnlinkedPlaceholder && (
-                            <span className="text-[9px] font-medium px-1.5 py-0.5 rounded bg-slate-500/15 text-[#8E9299]">
-                              Unlinked placeholder
-                            </span>
-                          )}
                         </div>
                         <div className="text-xs text-[#8E9299] font-mono-num truncate">
-                          {acc.accountNumber} — {acc.serverName} ·{' '}
-                          <span className={isFunded ? 'text-slate-900 dark:text-white font-semibold' : ''}>
-                            {typeof acc.balance === 'number' && Number.isFinite(acc.balance)
-                              ? acc.balance.toFixed(2)
-                              : 'Unavailable'}{' '}
-                            {acc.currency}
-                          </span>
-                        </div>
-                        <div className="text-[10px] text-[#6B7280] font-mono-num truncate">
-                          {acc.metat5AccountRef ? acc.metat5AccountRef : 'Ref unbound'}
-                          {acc.balanceSource ? ` · ${acc.balanceSource}` : ''}
-                          {syncedLabel ? ` · Synced ${syncedLabel}` : ''}
+                          {acc.accountNumber} — {displayServer}
                         </div>
                       </div>
                     </div>
-                    {busyId === acc.id ? (
-                      <span className="text-xs text-[#2196F3]">...</span>
-                    ) : (
-                      acc.isSelected && <Check className="w-4 h-4 text-[#2196F3]" />
-                    )}
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span
+                        className={`text-xs font-mono-num ${
+                          isFunded ? 'text-slate-900 dark:text-white font-semibold' : 'text-[#8E9299]'
+                        }`}
+                      >
+                        {typeof acc.balance === 'number' && Number.isFinite(acc.balance)
+                          ? acc.balance.toFixed(2)
+                          : '—'}{' '}
+                        {acc.currency}
+                      </span>
+                      {busyId === acc.id ? (
+                        <span className="text-xs text-[#2196F3]">...</span>
+                      ) : (
+                        acc.isSelected && <Check className="w-4 h-4 text-[#2196F3]" />
+                      )}
+                    </div>
                   </div>
                 );
               })}
-          </div>
-        )}
+            </div>
+          );
+        })()}
       </div>
 
       {/* Password Confirmation Dialog (Exact Screenshot 222656) */}
@@ -613,17 +597,10 @@ export const AccountManagementScreen: React.FC = () => {
               <QrCode className="w-36 h-36 stroke-[1.5]" />
             </div>
             <div className="text-xs font-mono-num text-[#9CA3AF]">
-              {activeAccount.accountNumber} · {activeAccount.serverName}
+              {activeAccount.accountNumber} · {resolveDisplayServerName(activeAccount)}
             </div>
           </div>
         </div>
-      )}
-      {/* Transfer Modal */}
-      {transferOpen && activeAccount && (
-        <TransferModal
-          accountId={activeAccount.id}
-          onClose={() => setTransferOpen(false)}
-        />
       )}
     </div>
   );
