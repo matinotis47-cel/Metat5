@@ -21,6 +21,11 @@ import {
 } from 'lucide-react';
 import { useTerminal } from '../../context/TerminalContext';
 import type { CandleBarClient } from '../../types/mt5';
+import {
+  calculateFloatingProfitUsd,
+  clampLotSize,
+  getVolumePrecision,
+} from '../../utils/mt5Math';
 
 const MINUTES_TFS = ['M1', 'M2', 'M3', 'M4', 'M5', 'M6', 'M10', 'M12', 'M15', 'M20', 'M30'];
 const HOURS_TFS = ['H1', 'H2', 'H3', 'H4', 'H6', 'H8', 'H12'];
@@ -212,6 +217,8 @@ export const ChartsScreen: React.FC = () => {
     setSettingsView,
     apiFetch,
     refreshTradingState,
+    refreshAccounts,
+    updatePreferences,
     isDark,
   } = useTerminal();
 
@@ -240,6 +247,7 @@ export const ChartsScreen: React.FC = () => {
   const [oneClickOpen, setOneClickOpen] = useState(user?.preferences?.oneClickTrading ?? false);
   const [oneClickLot, setOneClickLot] = useState(user?.preferences?.defaultLotSize ?? 0.1);
   const [oneClickBusy, setOneClickBusy] = useState(false);
+  const [chartOrderError, setChartOrderError] = useState<string | null>(null);
 
   // Order-on-chart dock (matches screenshot 222413 bottom bar)
   const [chartOrderDockOpen, setChartOrderDockOpen] = useState(false);
@@ -282,6 +290,13 @@ export const ChartsScreen: React.FC = () => {
   const liveQuote = quotes[selectedSymbol];
   const watchlist = user?.watchlistSymbols ?? Object.keys(specs);
   const digits = spec?.digits ?? 5;
+  const lotPrecision = getVolumePrecision(spec?.volumeStep ?? 0.01);
+
+  useEffect(() => {
+    if (spec) {
+      setOneClickLot((prev) => clampLotSize(prev, spec));
+    }
+  }, [spec]);
 
   // Track chart container size once per resize instead of recalculating canvas dimensions on every tick
   useEffect(() => {
@@ -747,10 +762,27 @@ export const ChartsScreen: React.FC = () => {
       }
     }
 
-    // Active position & pending order levels
+    // Active position & pending order levels with live floating PnL
     if (showLevels) {
       for (const pos of activePositions) {
-        const drawLevel = (price: number | null, label: string, color: string) => {
+        const liveClose = liveQuote
+          ? pos.side === 'buy'
+            ? liveQuote.bid
+            : liveQuote.ask
+          : pos.currentPrice;
+        const floatingPnl = calculateFloatingProfitUsd({
+          side: pos.side,
+          volume: pos.volume,
+          openPrice: pos.openPrice,
+          currentPrice: liveClose,
+          spec,
+          quotes,
+        });
+        const totalPosPnl = Number((floatingPnl + pos.swap + pos.commission).toFixed(2));
+        const pnlColor = totalPosPnl >= 0 ? '#2196F3' : '#EF5350';
+        const pnlLabel = `${totalPosPnl >= 0 ? '+' : ''}${totalPosPnl.toFixed(2)}`;
+
+        const drawLevel = (price: number | null, label: string, color: string, pillBg?: string) => {
           if (price === null) return;
           const y = priceToY(price);
           if (y < 0 || y > plotH) return;
@@ -762,12 +794,27 @@ export const ChartsScreen: React.FC = () => {
           ctx.lineTo(plotW, y);
           ctx.stroke();
           ctx.setLineDash([]);
-          ctx.fillStyle = color;
-          ctx.fillText(label, 6, y - 3);
+          if (pillBg) {
+            ctx.font = 'bold 10px "Roboto", monospace';
+            const textW = ctx.measureText(label).width;
+            ctx.fillStyle = pillBg;
+            ctx.fillRect(4, y - 14, textW + 8, 13);
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillText(label, 8, y - 4);
+          } else {
+            ctx.font = '10px "Roboto", sans-serif';
+            ctx.fillStyle = color;
+            ctx.fillText(label, 6, y - 3);
+          }
         };
-        drawLevel(pos.openPrice, `${pos.side.toUpperCase()} ${pos.volume}`, '#2196F3');
-        drawLevel(pos.stopLoss, 'SL', '#EF5350');
-        drawLevel(pos.takeProfit, 'TP', '#26A69A');
+        drawLevel(
+          pos.openPrice,
+          `${pos.side.toUpperCase()} ${pos.volume}  ${pnlLabel}`,
+          pnlColor,
+          pnlColor
+        );
+        drawLevel(pos.stopLoss, pos.stopLoss !== null ? `SL ${pos.stopLoss.toFixed(digits)}` : 'SL', '#EF5350');
+        drawLevel(pos.takeProfit, pos.takeProfit !== null ? `TP ${pos.takeProfit.toFixed(digits)}` : 'TP', '#26A69A');
       }
 
       for (const ord of pendingOrders) {
@@ -1068,6 +1115,7 @@ export const ChartsScreen: React.FC = () => {
     chartOrderType,
     oneClickLot,
     digits,
+    quotes,
   ]);
 
   const handlePointerDown = (e: React.PointerEvent) => {
@@ -1181,8 +1229,10 @@ export const ChartsScreen: React.FC = () => {
       setBrokerLoginOpen(true);
       return;
     }
+    setChartOrderError(null);
     setOneClickBusy(true);
     try {
+      const clampedVol = clampLotSize(oneClickLot, spec);
       const res = await apiFetch('/api/trading/orders', {
         method: 'POST',
         body: JSON.stringify({
@@ -1190,12 +1240,17 @@ export const ChartsScreen: React.FC = () => {
           symbol: selectedSymbol,
           side,
           type: 'market',
-          volume: oneClickLot,
+          volume: clampedVol,
         }),
       });
-      if (res.ok) {
-        await refreshTradingState();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setChartOrderError(data.error || 'Order rejected.');
+        return;
       }
+      await Promise.all([refreshTradingState(), refreshAccounts()]);
+    } catch {
+      setChartOrderError('Network error while sending order.');
     } finally {
       setOneClickBusy(false);
     }
@@ -1206,9 +1261,11 @@ export const ChartsScreen: React.FC = () => {
       setBrokerLoginOpen(true);
       return;
     }
+    setChartOrderError(null);
     setOneClickBusy(true);
     try {
       const side: 'buy' | 'sell' = chartOrderType.startsWith('sell') ? 'sell' : 'buy';
+      const clampedVol = clampLotSize(oneClickLot, spec);
       const res = await apiFetch('/api/trading/orders', {
         method: 'POST',
         body: JSON.stringify({
@@ -1216,17 +1273,22 @@ export const ChartsScreen: React.FC = () => {
           symbol: selectedSymbol,
           side,
           type: chartOrderType,
-          volume: oneClickLot,
+          volume: clampedVol,
           requestedPrice: chartOrderType === 'market' ? undefined : chartOrderPrice ?? undefined,
           stopLoss: chartOrderSl,
           takeProfit: chartOrderTp,
         }),
       });
-      if (res.ok) {
-        await refreshTradingState();
-        setChartOrderDockOpen(false);
-        setActiveTab('trade');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setChartOrderError(data.error || 'Order rejected.');
+        return;
       }
+      await Promise.all([refreshTradingState(), refreshAccounts()]);
+      setChartOrderDockOpen(false);
+      setActiveTab('trade');
+    } catch {
+      setChartOrderError('Network error while placing order.');
     } finally {
       setOneClickBusy(false);
     }
@@ -1434,6 +1496,20 @@ export const ChartsScreen: React.FC = () => {
           <div className="flex items-center gap-0.5">
             <button
               type="button"
+              onClick={() =>
+                void updatePreferences({ showAskLine: !(user?.preferences?.showAskLine ?? true) })
+              }
+              title="Toggle Ask price line"
+              className={`min-h-[32px] px-1.5 rounded text-[11px] font-semibold border transition-colors ${
+                user?.preferences?.showAskLine ?? true
+                  ? 'border-[#EF5350]/60 text-[#EF5350] bg-[#EF5350]/10'
+                  : 'border-slate-300 dark:border-white/15 text-slate-400'
+              }`}
+            >
+              Ask
+            </button>
+            <button
+              type="button"
               onClick={() => setCrosshairActive((v) => !v)}
               title="Crosshair"
               className={`min-h-[44px] min-w-[42px] flex items-center justify-center ${
@@ -1500,21 +1576,19 @@ export const ChartsScreen: React.FC = () => {
             <button
               type="button"
               onClick={() =>
-                setOneClickLot((l) =>
-                  Math.max(spec?.minVolume ?? 0.01, Number((l - (spec?.volumeStep ?? 0.1)).toFixed(2)))
-                )
+                setOneClickLot((l) => clampLotSize(l - (spec?.volumeStep ?? 0.01), spec))
               }
               className="p-1 text-slate-400 hover:text-white"
             >
               <ChevronDown className="w-4 h-4" />
             </button>
             <span className="text-[13px] font-medium text-slate-900 dark:text-white tabular-nums">
-              {oneClickLot}
+              {oneClickLot.toFixed(lotPrecision)}
             </span>
             <button
               type="button"
               onClick={() =>
-                setOneClickLot((l) => Number((l + (spec?.volumeStep ?? 0.1)).toFixed(2)))
+                setOneClickLot((l) => clampLotSize(l + (spec?.volumeStep ?? 0.01), spec))
               }
               className="p-1 text-slate-400 hover:text-white"
             >
@@ -1531,6 +1605,19 @@ export const ChartsScreen: React.FC = () => {
             <span className="text-[14px] font-semibold tabular-nums leading-tight">
               {liveQuote.ask.toFixed(digits)}
             </span>
+          </button>
+        </div>
+      )}
+
+      {chartOrderError && (
+        <div className="px-3 py-1.5 bg-red-950/80 border-b border-red-900 text-[11px] text-red-200 flex items-center justify-between gap-2 shrink-0">
+          <span className="truncate">{chartOrderError}</span>
+          <button
+            type="button"
+            onClick={() => setChartOrderError(null)}
+            className="text-red-300 font-semibold shrink-0"
+          >
+            Dismiss
           </button>
         </div>
       )}

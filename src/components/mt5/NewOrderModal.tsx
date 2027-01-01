@@ -1,6 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, Minus, Plus } from 'lucide-react';
 import { useTerminal } from '../../context/TerminalContext';
+import {
+  calculateAccountLiveMetrics,
+  calculateEstimatedMarginUsd,
+  clampLotSize,
+  getVolumePrecision,
+} from '../../utils/mt5Math';
 
 type ExecutionType = 'market' | 'buy_limit' | 'sell_limit' | 'buy_stop' | 'sell_stop';
 
@@ -10,6 +16,7 @@ export const NewOrderModal: React.FC = () => {
     setNewOrderSymbol,
     specs,
     quotes,
+    positions,
     activeAccount,
     user,
     apiFetch,
@@ -18,7 +25,7 @@ export const NewOrderModal: React.FC = () => {
     setBrokerLoginOpen,
   } = useTerminal();
 
-  const [symbol, setSymbol] = useState(newOrderSymbol || 'EURUSD');
+  const [symbol, setSymbol] = useState(newOrderSymbol || 'Volatility 75 Index');
   const [execType, setExecType] = useState<ExecutionType>('market');
   const [volume, setVolume] = useState<number>(user?.preferences?.defaultLotSize ?? 0.1);
   const [priceStr, setPriceStr] = useState<string>('');
@@ -67,10 +74,19 @@ export const NewOrderModal: React.FC = () => {
   const spec = specs[symbol];
   const quote = quotes[symbol];
   const digits = spec?.digits ?? 5;
+  const lotPrecision = getVolumePrecision(spec?.volumeStep ?? 0.01);
+  const lotStep = spec?.volumeStep ?? 0.01;
+  const lotMin = spec?.minVolume ?? 0.01;
+  const lotMax = spec?.maxVolume ?? 100;
+
+  useEffect(() => {
+    if (spec) {
+      setVolume((prev) => clampLotSize(prev, spec));
+    }
+  }, [symbol, spec]);
 
   const stepLot = (delta: number) => {
-    const next = Number((volume + delta).toFixed(2));
-    setVolume(Math.max(spec?.minVolume ?? 0.01, Math.min(spec?.maxVolume ?? 100, next)));
+    setVolume((prev) => clampLotSize(prev + delta, spec));
   };
 
   const adjustSl = (delta: number) => {
@@ -85,11 +101,32 @@ export const NewOrderModal: React.FC = () => {
     setTpStr((base + delta * step).toFixed(digits));
   };
 
+  const liveFreeMargin = useMemo(() => {
+    if (!activeAccount) return 0;
+    return calculateAccountLiveMetrics({
+      balance: activeAccount.balance,
+      credit: activeAccount.credit,
+      margin: activeAccount.margin,
+      authoritativeEquity: activeAccount.equity,
+      authoritativeFreeMargin: activeAccount.freeMargin,
+      authoritativeMarginLevel: activeAccount.marginLevel,
+      useAuthoritativeWhenFlat: Boolean(activeAccount.walletSyncedAt),
+      positions,
+      quotes,
+      specs,
+    }).freeMargin;
+  }, [activeAccount, positions, quotes, specs]);
+
   const estimatedMargin = useMemo(() => {
     if (!spec || !quote || !activeAccount) return 0;
-    const notional = volume * spec.contractSize * quote.ask;
-    return notional / Math.max(1, activeAccount.leverage);
-  }, [spec, quote, volume, activeAccount]);
+    return calculateEstimatedMarginUsd({
+      volume,
+      price: quote.ask,
+      leverage: activeAccount.leverage,
+      spec,
+      quotes,
+    });
+  }, [spec, quote, volume, activeAccount, quotes]);
 
   const submitOrder = async (side: 'buy' | 'sell') => {
     if (!activeAccount) {
@@ -176,7 +213,7 @@ export const NewOrderModal: React.FC = () => {
           <div className="text-right pr-2 text-xs font-mono-num">
             <div className="text-slate-500 dark:text-[#8E9299]">Free Margin</div>
             <div className="font-semibold text-slate-900 dark:text-white">
-              ${activeAccount.freeMargin.toFixed(2)}
+              ${liveFreeMargin.toFixed(2)}
             </div>
           </div>
         )}
@@ -206,11 +243,13 @@ export const NewOrderModal: React.FC = () => {
           </select>
         </div>
 
-        {/* Lot Size Stepper (MT5 signature row) */}
+        {/* Lot Size Stepper (MT5 signature row, respects exact Deriv min/max/step) */}
         <div className="bg-white dark:bg-[#1A1F29] border border-slate-200 dark:border-slate-800 rounded-xl p-3">
-          <div className="text-[11px] text-slate-500 text-center mb-1.5">Volume (Lots)</div>
+          <div className="text-[11px] text-slate-500 text-center mb-1.5">
+            Volume (Lots · min {lotMin}, step {lotStep})
+          </div>
           <div className="flex items-center justify-between gap-1">
-            {[-0.5, -0.1, -0.01].map((d) => (
+            {[-Number((lotStep * 50).toFixed(lotPrecision)), -Number((lotStep * 10).toFixed(lotPrecision)), -lotStep].map((d) => (
               <button
                 key={d}
                 type="button"
@@ -222,14 +261,14 @@ export const NewOrderModal: React.FC = () => {
             ))}
             <input
               type="number"
-              step="0.01"
-              min="0.01"
-              max="100"
+              step={lotStep}
+              min={lotMin}
+              max={lotMax}
               value={volume}
-              onChange={(e) => setVolume(Math.max(0.01, Number(e.target.value) || 0.01))}
+              onChange={(e) => setVolume(clampLotSize(Number(e.target.value) || lotMin, spec))}
               className="w-20 h-10 text-center text-base font-mono-num font-bold bg-slate-50 dark:bg-slate-900 rounded-lg text-slate-900 dark:text-white"
             />
-            {[0.01, 0.1, 0.5].map((d) => (
+            {[lotStep, Number((lotStep * 10).toFixed(lotPrecision)), Number((lotStep * 50).toFixed(lotPrecision))].map((d) => (
               <button
                 key={d}
                 type="button"

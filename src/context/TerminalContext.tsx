@@ -37,6 +37,8 @@ interface TerminalContextValue {
   accountVisibilityMode: AccountVisibilityMode;
   wsConnected: boolean;
   metaquotesId: string;
+  authHydrating: boolean;
+  ssoHandoffActive: boolean;
 
   activeTab: Mt5Tab;
   setActiveTab: (tab: Mt5Tab) => void;
@@ -122,10 +124,12 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [accountVisibilityMode, setAccountVisibilityMode] =
     useState<AccountVisibilityMode>('hide_classification');
   const [wsConnected, setWsConnected] = useState(false);
+  const [authHydrating, setAuthHydrating] = useState(true);
+  const [ssoHandoffActive, setSsoHandoffActive] = useState(false);
 
   const [activeTab, setActiveTab] = useState<Mt5Tab>('quotes');
   const [settingsView, setSettingsView] = useState<SettingsSubView>('root');
-  const [selectedSymbol, setSelectedSymbol] = useState<string>('Step Index');
+  const [selectedSymbol, setSelectedSymbol] = useState<string>('Volatility 75 Index');
   const [chartTimeframe, setChartTimeframe] = useState<string>('M5');
 
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -415,9 +419,10 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setHistory([]);
     setNotifications([]);
     setJournalLogs([]);
+    setSsoHandoffActive(false);
   }, [token, apiFetch]);
 
-  // Silent TRADE DERIV SSO hydration: handles incoming ?sso_code=&state= (or ?ticket=)
+  // Silent SSO hydration: handles incoming ?sso_code=&state= (or ?ticket= / ?assertion=)
   // and strips sensitive parameters from browser URL immediately (zero UI changes).
   const ssoHydratedRef = useRef(false);
   useEffect(() => {
@@ -441,8 +446,12 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           authenticated?: boolean;
           token?: string;
           user?: UserProfile;
+          ssoHandoff?: boolean;
         };
         if (!cancelled && data.authenticated && data.token && data.user) {
+          if (data.ssoHandoff || data.user.authProvider === 'trade_deriv_oidc') {
+            setSsoHandoffActive(true);
+          }
           await loginWithToken(data.token, data.user);
         }
       } catch {
@@ -450,6 +459,8 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           await new Promise((r) => setTimeout(r, 1200));
           if (!cancelled) await hydrateFromSsoCookie(attempt + 1);
         }
+      } finally {
+        if (!cancelled) setAuthHydrating(false);
       }
     };
 
@@ -458,7 +469,10 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const url = new URL(window.location.href);
         const ssoCode = url.searchParams.get('sso_code')?.trim() || '';
         const state = url.searchParams.get('state')?.trim() || '';
-        const ticket = url.searchParams.get('ticket')?.trim() || '';
+        const ticket =
+          url.searchParams.get('ticket')?.trim() ||
+          url.searchParams.get('assertion')?.trim() ||
+          '';
 
         if (!ssoCode && !ticket) {
           await hydrateFromSsoCookie();
@@ -490,17 +504,22 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
         const data = (await res.json()) as { token?: string; user?: UserProfile };
         if (!cancelled && data.token && data.user) {
+          setSsoHandoffActive(true);
           await loginWithToken(data.token, data.user);
         }
       } catch {
         if (!cancelled) {
           await hydrateFromSsoCookie();
         }
+      } finally {
+        if (!cancelled) setAuthHydrating(false);
       }
     };
 
     if (!token && !ssoHydratedRef.current) {
       void hydrateFromIncomingSsoParams();
+    } else if (token) {
+      setAuthHydrating(false);
     }
 
     const onMessage = (event: MessageEvent) => {
@@ -737,6 +756,8 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         accountVisibilityMode,
         wsConnected,
         metaquotesId,
+        authHydrating,
+        ssoHandoffActive,
         activeTab,
         setActiveTab,
         settingsView,

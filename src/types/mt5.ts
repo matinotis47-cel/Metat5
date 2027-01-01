@@ -70,6 +70,7 @@ export interface UserProfile {
   status: 'active' | 'suspended' | 'pending';
   watchlistSymbols: string[];
   preferences: UserPreferences;
+  authProvider?: string | null;
   lastLoginAt: string | null;
   lastActivityAt: string | null;
   createdAt: string;

@@ -104,7 +104,9 @@ export function resolveSessionCookieAttributes(req: Request): {
   if (!secure) {
     return { secure: false, sameSite: 'Lax', partitioned: false };
   }
-  if (isAiStudioPreviewIframeRequest(req)) {
+  const fetchDest = String(req.headers['sec-fetch-dest'] || '').trim().toLowerCase();
+  const isEmbeddedIframe = fetchDest === 'iframe' || isAiStudioPreviewIframeRequest(req);
+  if (isEmbeddedIframe) {
     return { secure: true, sameSite: 'None', partitioned: true };
   }
   return { secure: true, sameSite: 'Lax', partitioned: false };
@@ -380,7 +382,7 @@ export function renderOAuthCallbackHtml(params: {
 <body>
   <div class="card">
     <h1>${params.ok ? 'Sign-in Complete' : 'Sign-in Failed'}</h1>
-    <p>${params.ok ? 'Your TRADE DERIV identity has been verified for CFD trading in METAT5. Returning to terminal...' : safeError || 'Unable to verify SSO session.'}</p>
+    <p>${params.ok ? 'Your DERIV SVG LLC identity has been verified for CFD trading in METAT5. Returning to terminal...' : safeError || 'Unable to verify SSO session.'}</p>
     <a href="/">Return to Terminal</a>
   </div>
   <script>

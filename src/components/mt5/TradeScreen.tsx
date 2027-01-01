@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { useTerminal } from '../../context/TerminalContext';
 import type { PositionClient } from '../../types/mt5';
+import { calculateAccountLiveMetrics } from '../../utils/mt5Math';
 
 export const TradeScreen: React.FC = () => {
   const {
@@ -41,62 +42,33 @@ export const TradeScreen: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const livePositions = useMemo(() => {
-    const mapped = positions.map((p) => {
-      const q = quotes[p.symbol];
-      const spec = specs[p.symbol];
-      if (!q || !spec) return p;
-      const current = p.side === 'buy' ? q.bid : q.ask;
-      const diff = p.side === 'buy' ? current - p.openPrice : p.openPrice - current;
-      let profitUsd = diff * p.volume * spec.contractSize;
-      if (spec.quoteCurrency === 'JPY') {
-        profitUsd /= quotes['USDJPY']?.bid || 150;
-      } else if (spec.quoteCurrency === 'GBP') {
-        profitUsd *= quotes['GBPUSD']?.bid || 1.27;
-      } else if (spec.quoteCurrency === 'EUR') {
-        profitUsd *= quotes['EURUSD']?.bid || 1.08;
-      } else if (spec.quoteCurrency === 'CHF') {
-        profitUsd /= quotes['USDCHF']?.bid || 0.88;
-      } else if (spec.quoteCurrency === 'CAD') {
-        profitUsd /= quotes['USDCAD']?.bid || 1.38;
-      }
-      return { ...p, currentPrice: current, profit: Number(profitUsd.toFixed(2)) };
+  const metrics = useMemo(() => {
+    const computed = calculateAccountLiveMetrics({
+      balance: activeAccount?.balance ?? 0,
+      credit: activeAccount?.credit ?? 0,
+      margin: activeAccount?.margin ?? 0,
+      authoritativeEquity: activeAccount?.equity,
+      authoritativeFreeMargin: activeAccount?.freeMargin,
+      authoritativeMarginLevel: activeAccount?.marginLevel,
+      useAuthoritativeWhenFlat: Boolean(activeAccount?.walletSyncedAt),
+      positions,
+      quotes,
+      specs,
     });
-
+    let sorted = computed.livePositions;
     if (sortMode === 'symbol') {
-      return [...mapped].sort((a, b) => a.symbol.localeCompare(b.symbol));
+      sorted = [...sorted].sort((a, b) => a.symbol.localeCompare(b.symbol));
+    } else if (sortMode === 'profit') {
+      sorted = [...sorted].sort((a, b) => b.profit - a.profit);
     }
-    if (sortMode === 'profit') {
-      return [...mapped].sort((a, b) => b.profit - a.profit);
-    }
-    return mapped;
-  }, [positions, quotes, specs, sortMode]);
+    return { ...computed, livePositions: sorted };
+  }, [activeAccount, positions, quotes, specs, sortMode]);
 
-  const totalFloating = useMemo(
-    () => livePositions.reduce((s, p) => s + p.profit + p.swap + p.commission, 0),
-    [livePositions]
-  );
-
-  const useAuthoritativeMetrics = Boolean(
-    activeAccount && livePositions.length === 0 && activeAccount.walletSyncedAt
-  );
-  const liveEquity = activeAccount
-    ? useAuthoritativeMetrics
-      ? activeAccount.equity
-      : activeAccount.balance + activeAccount.credit + totalFloating
-    : 0;
-  const liveFreeMargin = activeAccount
-    ? useAuthoritativeMetrics
-      ? activeAccount.freeMargin
-      : liveEquity - activeAccount.margin
-    : 0;
-  const liveMarginLevel = activeAccount
-    ? useAuthoritativeMetrics
-      ? activeAccount.marginLevel
-      : activeAccount.margin > 0
-        ? (liveEquity / activeAccount.margin) * 100
-        : 0
-    : 0;
+  const livePositions = metrics.livePositions;
+  const totalFloating = metrics.totalFloating;
+  const liveEquity = metrics.equity;
+  const liveFreeMargin = metrics.freeMargin;
+  const liveMarginLevel = metrics.marginLevel;
 
   const pendingOrders = useMemo(() => orders.filter((o) => o.status === 'pending'), [orders]);
 
@@ -511,6 +483,11 @@ export const TradeScreen: React.FC = () => {
                 <X className="w-5 h-5" />
               </button>
             </div>
+            {error && (
+              <div className="px-4 py-2.5 bg-red-950/60 border-b border-red-900 text-xs text-red-300">
+                {error}
+              </div>
+            )}
             <div className="divide-y divide-slate-100 dark:divide-white/5">
               <button
                 type="button"
@@ -518,8 +495,9 @@ export const TradeScreen: React.FC = () => {
                 onClick={() => handleClosePosition(actionPos)}
                 className="w-full px-4 py-3.5 text-left text-sm font-semibold text-[#EF5350] hover:bg-white/5"
               >
-                Close position ({actionPos.profit >= 0 ? '+' : ''}
-                {actionPos.profit.toFixed(2)})
+                {busy
+                  ? 'Closing position...'
+                  : `Close position (${actionPos.profit >= 0 ? '+' : ''}${actionPos.profit.toFixed(2)})`}
               </button>
               <button
                 type="button"

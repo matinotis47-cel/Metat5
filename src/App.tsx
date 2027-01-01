@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { TerminalProvider, useTerminal } from './context/TerminalContext';
+import { calculateAccountLiveMetrics } from './utils/mt5Math';
 import { UserAuthScreen } from './components/auth/UserAuthScreen';
 import { AccountManagementScreen } from './components/auth/AccountManagementScreen';
 import { BrokerLoginScreen } from './components/auth/BrokerLoginScreen';
@@ -104,6 +105,8 @@ const TerminalShell: React.FC = () => {
     user,
     activeAccount,
     positions,
+    quotes,
+    specs,
     activeTab,
     setActiveTab,
     setSettingsView,
@@ -119,6 +122,8 @@ const TerminalShell: React.FC = () => {
     resetQuotesAdminTap,
     legalModalOpen,
     setLegalModalOpen,
+    authHydrating,
+    ssoHandoffActive,
   } = useTerminal();
 
   const [desktopRightTab, setDesktopRightTab] = useState<
@@ -133,7 +138,8 @@ const TerminalShell: React.FC = () => {
   const cookieEulaAccepted = user ? readCookieEulaVersion(user.id) === EULA_POLICY_VERSION : false;
   const eulaAccepted = Boolean(
     user &&
-      (serverEulaAccepted ||
+      (ssoHandoffActive ||
+        serverEulaAccepted ||
         localEulaAccepted ||
         cookieEulaAccepted ||
         acceptedEulaKey === userConsentKey)
@@ -167,9 +173,26 @@ const TerminalShell: React.FC = () => {
   };
 
   const totalFloatingPnl = useMemo(
-    () => positions.reduce((sum, p) => sum + p.profit + p.swap + p.commission, 0),
-    [positions]
+    () =>
+      calculateAccountLiveMetrics({
+        balance: activeAccount?.balance ?? 0,
+        credit: activeAccount?.credit ?? 0,
+        margin: activeAccount?.margin ?? 0,
+        positions,
+        quotes,
+        specs,
+      }).totalFloating,
+    [activeAccount, positions, quotes, specs]
   );
+
+  if (!user && authHydrating) {
+    return (
+      <div className="min-h-screen bg-[#000000] text-white flex flex-col items-center justify-center gap-3 p-4">
+        <div className="w-9 h-9 rounded-full border-2 border-[#2196F3]/30 border-t-[#2196F3] animate-spin" />
+        <p className="text-xs text-[#9CA3AF]">Connecting to DERIV SVG LLC terminal...</p>
+      </div>
+    );
+  }
 
   if (!user) {
     return <UserAuthScreen />;

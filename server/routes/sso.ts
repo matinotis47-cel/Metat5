@@ -515,6 +515,29 @@ export async function provisionSsoUserAndSession(params: {
   });
 
   let cfdAccount = baseCfdAccount;
+  const resolvePreferredRefFromList = (list: AuthoritativeCfdAccountSnapshot[]): string | undefined => {
+    const explicit =
+      identity.metat5AccountRef ?? identity.accountRef ?? identity.cfdAccountId ?? undefined;
+    if (explicit) return explicit;
+    if (typeof identity.isVirtual === 'boolean') {
+      const envMatch = list.find((s) => {
+        const isDemo = s.isVirtual === true || s.accountEnv === 'demo' || /demo/i.test(s.serverName || '');
+        return isDemo === identity.isVirtual;
+      });
+      if (envMatch) {
+        return envMatch.metat5AccountRef ?? envMatch.accountRef ?? envMatch.cfdAccountId ?? envMatch.accountNumber;
+      }
+    }
+    if (identity.serverName?.trim()) {
+      const targetSrv = identity.serverName.trim().toLowerCase();
+      const srvMatch = list.find((s) => (s.serverName || '').trim().toLowerCase() === targetSrv);
+      if (srvMatch) {
+        return srvMatch.metat5AccountRef ?? srvMatch.accountRef ?? srvMatch.cfdAccountId ?? srvMatch.accountNumber;
+      }
+    }
+    return baseCfdAccount.metat5AccountRef ?? undefined;
+  };
+
   // First hydrate any multi-account list returned directly by SSO redemption
   if (Array.isArray(identity.accounts) && identity.accounts.length > 0) {
     const multiSso = await store.syncTradeDerivAccountsForUser({
@@ -522,12 +545,7 @@ export async function provisionSsoUserAndSession(params: {
       externalUserId: identity.externalUserId,
       displayName: user.fullName,
       snapshots: identity.accounts,
-      preferredAccountRef:
-        identity.metat5AccountRef ??
-        identity.accountRef ??
-        identity.cfdAccountId ??
-        baseCfdAccount.metat5AccountRef ??
-        undefined,
+      preferredAccountRef: resolvePreferredRefFromList(identity.accounts),
       reconciliationStatus: 'reconciled',
     });
     const chosenSso = multiSso.selectedAccount ?? multiSso.primaryAccount;
@@ -541,6 +559,9 @@ export async function provisionSsoUserAndSession(params: {
       identity.metat5AccountRef ??
       identity.accountRef ??
       identity.cfdAccountId ??
+      (Array.isArray(identity.accounts) && identity.accounts.length > 0
+        ? resolvePreferredRefFromList(identity.accounts)
+        : undefined) ??
       cfdAccount.metat5AccountRef ??
       cfdAccount.cfdAccountId ??
       undefined;
@@ -549,12 +570,18 @@ export async function provisionSsoUserAndSession(params: {
       preferredRef
     );
     if (remoteMulti.ok && remoteMulti.accounts.length > 0) {
+      const finalPreferredRef =
+        identity.metat5AccountRef ??
+        identity.accountRef ??
+        identity.cfdAccountId ??
+        resolvePreferredRefFromList(remoteMulti.accounts) ??
+        preferredRef;
       const syncedMulti = await store.syncTradeDerivAccountsForUser({
         userId: user.id,
         externalUserId: identity.externalUserId,
         displayName: user.fullName,
         snapshots: remoteMulti.accounts,
-        preferredAccountRef: preferredRef,
+        preferredAccountRef: finalPreferredRef,
         reconciliationStatus: 'reconciled',
       });
       const chosenRemote = syncedMulti.selectedAccount ?? syncedMulti.primaryAccount;
@@ -793,11 +820,20 @@ ssoRouter.get('/session', async (req: Request, res: Response) => {
       );
     }
 
+    const isSsoHandoff = cookies.metat5_sso_handoff === '1' || user.authProvider === 'trade_deriv_oidc';
+    const userAccounts = await store.listAccountsByUser(user.id);
+    const selectedAccount =
+      userAccounts.find((a) => a.isSelected && a.isActive) ??
+      userAccounts.find((a) => a.isActive) ??
+      null;
+
     res.json({
       authenticated: true,
       token: activeToken,
       user: sanitizeUser(user),
       provider: user.authProvider ?? 'local',
+      ssoHandoff: isSsoHandoff,
+      selectedAccountId: selectedAccount?.id ?? null,
     });
   } catch (err) {
     console.error('[SSO] Transient session hydration error:', err);
@@ -1035,14 +1071,19 @@ ssoRouter.post('/redeem', async (req: Request, res: Response) => {
   }
 });
 
-// Single-use browser redirect handoff from TRADE DERIV CFDs tab (supports both sso_code+state and signed ticket)
+// Single-use browser redirect handoff from broker CFDs tab (supports sso_code+state, ticket, and assertion)
 ssoRouter.get('/handoff', async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Referrer-Policy', 'no-referrer');
 
   const rawSsoCode = typeof req.query.sso_code === 'string' ? req.query.sso_code.trim() : '';
   const rawState = typeof req.query.state === 'string' ? req.query.state.trim() : null;
-  const rawTicket = typeof req.query.ticket === 'string' ? req.query.ticket.trim() : '';
+  const rawTicket =
+    typeof req.query.ticket === 'string' && req.query.ticket.trim()
+      ? req.query.ticket.trim()
+      : typeof req.query.assertion === 'string'
+        ? req.query.assertion.trim()
+        : '';
   const returnTo = sanitizeSafeReturnPath(req.query.returnTo);
 
   if (!rawSsoCode && !rawTicket) {
@@ -1062,27 +1103,62 @@ ssoRouter.get('/handoff', async (req: Request, res: Response) => {
     return;
   }
 
+  // Optional non-authoritative account selection hints from redirect URL (never override verified userId/balance)
+  const hintRef =
+    (typeof req.query.metat5_account_ref === 'string' && req.query.metat5_account_ref.trim()) ||
+    (typeof req.query.account_ref === 'string' && req.query.account_ref.trim()) ||
+    '';
+  const hintEnv = String(req.query.account_env ?? req.query.accountEnv ?? '').trim().toLowerCase();
+  const hintVirtualRaw = String(req.query.is_virtual ?? req.query.isVirtual ?? '').trim().toLowerCase();
+  const hintServer =
+    (typeof req.query.server_name === 'string' && req.query.server_name.trim()) ||
+    (typeof req.query.serverName === 'string' && req.query.serverName.trim()) ||
+    '';
+
+  const identityWithHints: VerifiedExternalIdentity = {
+    ...redeemed.identity,
+    ...(!redeemed.identity.metat5AccountRef && hintRef ? { metat5AccountRef: hintRef, accountRef: hintRef } : {}),
+    ...(redeemed.identity.isVirtual === undefined &&
+    (hintEnv === 'demo' || hintEnv === 'virtual' || hintVirtualRaw === 'true' || hintVirtualRaw === '1')
+      ? { isVirtual: true }
+      : redeemed.identity.isVirtual === undefined &&
+          (hintEnv === 'real' || hintEnv === 'live' || hintVirtualRaw === 'false' || hintVirtualRaw === '0')
+        ? { isVirtual: false }
+        : {}),
+    ...(!redeemed.identity.serverName && hintServer ? { serverName: hintServer } : {}),
+  };
+
   try {
     const { token, cfdAccount } = await provisionSsoUserAndSession({
-      identity: redeemed.identity,
+      identity: identityWithHints,
       ipAddress: req.ip ?? null,
       userAgent: req.headers['user-agent'] ?? null,
     });
     if (process.env.TRADEDERIV_WS_URL?.trim()) {
       tradeDerivWsClient.ensureUserStream({
-        externalUserId: redeemed.identity.externalUserId,
+        externalUserId: identityWithHints.externalUserId,
         accountRef: cfdAccount.metat5AccountRef ?? undefined,
         cfdAccountId: cfdAccount.cfdAccountId ?? undefined,
         accountNumber: cfdAccount.accountNumber,
       });
     }
+    const cookieAttrs = resolveSessionCookieAttributes(req);
     appendSetCookie(
       res,
       serializeCookie(OAUTH_SESSION_COOKIE, token, {
         maxAgeSeconds: SESSION_TTL_SECONDS,
         path: '/',
         httpOnly: true,
-        ...resolveSessionCookieAttributes(req),
+        ...cookieAttrs,
+      })
+    );
+    appendSetCookie(
+      res,
+      serializeCookie('metat5_sso_handoff', '1', {
+        maxAgeSeconds: 300,
+        path: '/',
+        httpOnly: true,
+        ...cookieAttrs,
       })
     );
     res.redirect(302, returnTo);

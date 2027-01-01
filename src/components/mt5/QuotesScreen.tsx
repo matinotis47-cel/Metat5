@@ -103,6 +103,7 @@ export const QuotesScreen: React.FC = () => {
     updatePreferences,
     apiFetch,
     refreshTradingState,
+    refreshAccounts,
     setBrokerLoginOpen,
     recordQuotesAdminTap,
   } = useTerminal();
@@ -117,6 +118,7 @@ export const QuotesScreen: React.FC = () => {
   const [domSymbol, setDomSymbol] = useState<string | null>(null);
   const [domLot, setDomLot] = useState(0.1);
   const [domBusy, setDomBusy] = useState(false);
+  const [domError, setDomError] = useState<string | null>(null);
 
   const advancedMode = user?.preferences?.advancedQuotes ?? true;
   const showLogos = user?.preferences?.symbolLogos ?? true;
@@ -179,6 +181,7 @@ export const QuotesScreen: React.FC = () => {
       setBrokerLoginOpen(true);
       return;
     }
+    setDomError(null);
     setDomBusy(true);
     try {
       const res = await apiFetch('/api/trading/orders', {
@@ -191,9 +194,14 @@ export const QuotesScreen: React.FC = () => {
           volume: domLot,
         }),
       });
-      if (res.ok) {
-        await refreshTradingState();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setDomError(data.error || 'Order rejected.');
+        return;
       }
+      await Promise.all([refreshTradingState(), refreshAccounts()]);
+    } catch {
+      setDomError('Network error while sending order.');
     } finally {
       setDomBusy(false);
     }
@@ -819,6 +827,11 @@ export const QuotesScreen: React.FC = () => {
                   BUY {activeDomQuote.ask.toFixed(activeSpec.digits)}
                 </button>
               </div>
+              {domError && (
+                <div className="px-3 py-2 rounded-lg bg-red-950/60 border border-red-900 text-xs text-red-300">
+                  {domError}
+                </div>
+              )}
             </div>
           </div>
         </div>

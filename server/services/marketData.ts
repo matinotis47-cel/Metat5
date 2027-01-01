@@ -1244,6 +1244,19 @@ const DERIV_TO_CANONICAL = new Map<string, string>(
     .map((s) => [s.derivSymbol!, s.symbol])
 );
 
+const LOWERCASE_DERIV_MAP = new Map<string, string>(
+  Array.from(DERIV_TO_CANONICAL.entries()).map(([derivCode, canon]) => [
+    derivCode.toLowerCase(),
+    canon,
+  ])
+);
+
+export function isSynthetic24x7DerivSymbol(derivSymbol: string): boolean {
+  return /^(?:R_\d+|1HZ\d+V|BOOM\d+N?|CRASH\d+N?|JD\d+|stpRNG\d*|RB\d+|WLDAUD|WLDEUR|WLDGBP|WLDUSD|WLDXAU|cry[A-Z]+)$/i.test(
+    derivSymbol.trim()
+  );
+}
+
 const DEFAULT_DERIV_PUBLIC_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws/public';
 const DERIV_SUB_PACE_MS = 65;
 const DERIV_PING_INTERVAL_MS = 25_000;
@@ -1265,6 +1278,10 @@ function getDerivWsEndpoint(): string {
         );
       }
       return DEFAULT_DERIV_PUBLIC_WS_URL;
+    }
+    if (/ws\.derivws\.com\/websockets\/v3/i.test(base) && !/[?&]app_id=/i.test(base)) {
+      const appId = process.env.DERIV_APP_ID?.trim() || '1089';
+      return `${base}${base.includes('?') ? '&' : '?'}app_id=${encodeURIComponent(appId)}`;
     }
     return base;
   }
@@ -1332,8 +1349,13 @@ class MarketDataService extends EventEmitter {
   }
 
   public resolveSymbol(symbol: string): string | undefined {
-    if (SYMBOL_SPECS[symbol]) return symbol;
-    return LOWERCASE_SYMBOL_MAP.get(symbol.trim().toLowerCase());
+    const trimmed = symbol.trim();
+    if (!trimmed) return undefined;
+    if (SYMBOL_SPECS[trimmed]) return trimmed;
+    const exactDeriv = DERIV_TO_CANONICAL.get(trimmed);
+    if (exactDeriv) return exactDeriv;
+    const lower = trimmed.toLowerCase();
+    return LOWERCASE_SYMBOL_MAP.get(lower) ?? LOWERCASE_DERIV_MAP.get(lower);
   }
 
   private initializeQuotes(): void {
@@ -1745,14 +1767,16 @@ class MarketDataService extends EventEmitter {
             if (code === 'InvalidSymbol') {
               this.derivUnsupportedSymbols.add(failedSym);
             } else if (code === 'MarketIsClosed') {
-              this.derivMarketClosedSymbols.add(failedSym);
-              const canonical = DERIV_TO_CANONICAL.get(failedSym);
-              if (canonical) {
-                const existing = this.quotes.get(canonical);
-                if (existing && !existing.marketClosed) {
-                  const closedQuote: LiveQuote = { ...existing, marketClosed: true };
-                  this.quotes.set(canonical, closedQuote);
-                  this.emit('tick', closedQuote);
+              if (!isSynthetic24x7DerivSymbol(failedSym)) {
+                this.derivMarketClosedSymbols.add(failedSym);
+                const canonical = DERIV_TO_CANONICAL.get(failedSym);
+                if (canonical) {
+                  const existing = this.quotes.get(canonical);
+                  if (existing && !existing.marketClosed) {
+                    const closedQuote: LiveQuote = { ...existing, marketClosed: true };
+                    this.quotes.set(canonical, closedQuote);
+                    this.emit('tick', closedQuote);
+                  }
                 }
               }
             }
@@ -1790,15 +1814,34 @@ class MarketDataService extends EventEmitter {
           if (!symbolCode) continue;
           const displayName = (item.underlying_symbol_name || item.display_name || symbolCode).trim();
           const pipVal = Number(item.pip_size ?? item.pip);
+          const exchangeIsOpen = Boolean(item.exchange_is_open);
+          const isTradingSuspended = Boolean(item.is_trading_suspended);
           this.derivActiveSymbols.set(symbolCode, {
             symbol: symbolCode,
             displayName,
             market: item.market || 'unknown',
             submarket: item.submarket || 'unknown',
-            exchangeIsOpen: Boolean(item.exchange_is_open),
-            isTradingSuspended: Boolean(item.is_trading_suspended),
+            exchangeIsOpen,
+            isTradingSuspended,
             pip: Number.isFinite(pipVal) && pipVal > 0 ? pipVal : 0.0001,
           });
+          if (!isSynthetic24x7DerivSymbol(symbolCode)) {
+            const canonical = DERIV_TO_CANONICAL.get(symbolCode);
+            const closed = !exchangeIsOpen || isTradingSuspended;
+            if (closed) {
+              this.derivMarketClosedSymbols.add(symbolCode);
+            } else {
+              this.derivMarketClosedSymbols.delete(symbolCode);
+            }
+            if (canonical) {
+              const existing = this.quotes.get(canonical);
+              if (existing && Boolean(existing.marketClosed) !== closed) {
+                const updatedQuote: LiveQuote = { ...existing, marketClosed: closed };
+                this.quotes.set(canonical, updatedQuote);
+                this.emit('tick', updatedQuote);
+              }
+            }
+          }
         }
         return;
       }
@@ -1973,7 +2016,8 @@ class MarketDataService extends EventEmitter {
   public isDerivMarketClosed(symbol: string): boolean {
     const canonical = this.resolveSymbol(symbol);
     const derivSym = canonical ? SYMBOL_SPECS[canonical]?.derivSymbol : undefined;
-    return derivSym ? this.derivMarketClosedSymbols.has(derivSym) : false;
+    if (!derivSym || isSynthetic24x7DerivSymbol(derivSym)) return false;
+    return this.derivMarketClosedSymbols.has(derivSym);
   }
 
   public getQuotes(symbols?: string[]): LiveQuote[] {

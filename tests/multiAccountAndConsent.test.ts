@@ -9,6 +9,11 @@ import { marketData, SYMBOL_SPECS } from '../server/services/marketData.ts';
 import { store } from '../server/services/store.ts';
 import { tradeDerivWsClient } from '../server/services/tradeDerivWsClient.ts';
 import { EULA_POLICY_VERSION } from '../src/types/mt5.ts';
+import {
+  calculateAccountLiveMetrics,
+  calculateFloatingProfitUsd,
+  clampLotSize,
+} from '../src/utils/mt5Math.ts';
 
 const MOCK_BROKER_ORIGIN = 'https://tradederiv-multi-test.example';
 
@@ -681,6 +686,291 @@ test('syncTradeDerivAccountsForUser respects explicit Demo preferredAccountRef a
   assert.equal(result.primaryAccount?.accountName, 'DANIEL NGUMI', 'TRADE DERIV CFDs label must be stripped');
   assert.equal(result.selectedAccount?.metat5AccountRef, demoRef, 'Explicit Demo preference must be honored');
   assert.equal(result.selectedAccount?.serverName, 'Deriv-Demo');
+});
+
+test('First-click SSO handoff binds Demo (Deriv-Demo) and Real (Deriv-Server-02) with HttpOnly cookies and skips login/EULA', async () => {
+  const envKeys = [
+    'TRADEDERIV_BASE_URL',
+    'METAT5_HMAC_SECRET',
+    'METAT5_SSO_SHARED_SECRET',
+    'METAT5_SSO_ISSUER',
+    'METAT5_SSO_AUDIENCE',
+    'METAT5_SSO_STRICT_MODE',
+  ] as const;
+  const savedEnv: Record<string, string | undefined> = {};
+  for (const k of envKeys) savedEnv[k] = process.env[k];
+  const prevFetch = globalThis.fetch;
+
+  const ssoSecret = 'sso-handoff-ticket-test-secret-32-chars-ok';
+  process.env.TRADEDERIV_BASE_URL = MOCK_BROKER_ORIGIN;
+  process.env.METAT5_HMAC_SECRET = 'hmac-handoff-test-secret-32-chars-abcdef';
+  process.env.METAT5_SSO_SHARED_SECRET = ssoSecret;
+  process.env.METAT5_SSO_ISSUER = 'https://app.dqianalyser.site';
+  process.env.METAT5_SSO_AUDIENCE = 'https://metat5.onrender.com';
+  process.env.METAT5_SSO_STRICT_MODE = 'true';
+
+  const extUserId = `td_handoff_${generateId().slice(0, 8)}`;
+  const email = `handoff-${generateId().slice(0, 6)}@example.test`;
+  const realRef = `MT5A_REAL_${generateId().replace(/-/g, '').slice(0, 8).toUpperCase()}`;
+  const demoRef = `MT5A_DEMO_${generateId().replace(/-/g, '').slice(0, 8).toUpperCase()}`;
+
+  const accounts = [
+    {
+      metat5AccountRef: realRef,
+      cfdAccountId: `cfd_r_${generateId().slice(0, 6)}`,
+      accountNumber: '62990001',
+      serverName: 'Deriv-Server-02',
+      serverRegion: 'SVG',
+      accountEnv: 'real',
+      isVirtual: false,
+      currency: 'USD',
+      leverage: 1000,
+      allocatedBalance: 250.0,
+      equity: 250.0,
+      usedMargin: 0,
+      freeMargin: 250.0,
+      marginLevel: 0,
+    },
+    {
+      metat5AccountRef: demoRef,
+      cfdAccountId: `cfd_d_${generateId().slice(0, 6)}`,
+      accountNumber: '88990002',
+      serverName: 'Deriv-Demo',
+      serverRegion: 'SVG',
+      accountEnv: 'demo',
+      isVirtual: true,
+      currency: 'USD',
+      leverage: 1000,
+      allocatedBalance: 10000.0,
+      equity: 10000.0,
+      usedMargin: 0,
+      freeMargin: 10000.0,
+      marginLevel: 0,
+    },
+  ];
+
+  const signTicket = (extra: Record<string, unknown>) => {
+    const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+    const nowSec = Math.floor(Date.now() / 1000);
+    const body = Buffer.from(
+      JSON.stringify({
+        iss: 'https://app.dqianalyser.site',
+        aud: 'https://metat5.onrender.com',
+        sub: extUserId,
+        email,
+        name: 'SSO First Click Trader',
+        jti: `jti_${generateId().replace(/-/g, '')}`,
+        iat: nowSec,
+        exp: nowSec + 120,
+        ...extra,
+      })
+    ).toString('base64url');
+    const sig = crypto.createHmac('sha256', ssoSecret).update(`${header}.${body}`).digest('base64url');
+    return `${header}.${body}.${sig}`;
+  };
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (!urlStr.startsWith(`${MOCK_BROKER_ORIGIN}/`)) {
+      return prevFetch(input, init);
+    }
+    if (urlStr.includes(`/api/integrations/metat5/accounts/by-user/${encodeURIComponent(extUserId)}`)) {
+      return new Response(
+        JSON.stringify({ ok: true, externalUserId: extUserId, email, fullName: 'SSO First Click Trader', accounts }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify({ ok: false, error: 'Unhandled mock URL' }), {
+      status: 404,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  const app = createApp();
+  const server = app.listen(0);
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // Demo first click
+    const demoTicket = signTicket({ is_virtual: true, server_name: 'Deriv-Demo' });
+    const demoRes = await prevFetch(`${baseUrl}/api/auth/sso/handoff?ticket=${encodeURIComponent(demoTicket)}&returnTo=/`, {
+      redirect: 'manual',
+    });
+    assert.equal(demoRes.status, 302);
+    assert.equal(demoRes.headers.get('location'), '/');
+    const demoSetCookies = demoRes.headers.getSetCookie?.() ?? [demoRes.headers.get('set-cookie') ?? ''];
+    const demoJoined = demoSetCookies.join('; ');
+    assert.match(demoJoined, /oauth_session=/);
+    assert.match(demoJoined, /HttpOnly/i);
+    assert.match(demoJoined, /metat5_sso_handoff=1/);
+
+    const demoCookieHeader = demoSetCookies.map((c) => c.split(';')[0]).join('; ');
+    const demoSessionRes = await prevFetch(`${baseUrl}/api/auth/sso/session`, {
+      headers: { Cookie: demoCookieHeader },
+    });
+    assert.equal(demoSessionRes.status, 200);
+    const demoSessionJson = (await demoSessionRes.json()) as any;
+    assert.equal(demoSessionJson.authenticated, true);
+    assert.equal(demoSessionJson.ssoHandoff, true);
+    const demoAccounts = await store.listAccountsByUser(demoSessionJson.user.id);
+    const selectedDemo = demoAccounts.find((a) => a.isSelected);
+    assert.equal(selectedDemo?.serverName, 'Deriv-Demo');
+    assert.equal(selectedDemo?.metat5AccountRef, demoRef);
+
+    // Real first click using assertion alias + account_env hint
+    const realTicket = signTicket({ server_name: 'Deriv-Server-02', is_virtual: false });
+    const realRes = await prevFetch(
+      `${baseUrl}/api/auth/sso/handoff?assertion=${encodeURIComponent(realTicket)}&account_env=real&returnTo=/`,
+      { redirect: 'manual' }
+    );
+    assert.equal(realRes.status, 302);
+    const realSetCookies = realRes.headers.getSetCookie?.() ?? [realRes.headers.get('set-cookie') ?? ''];
+    const realCookieHeader = realSetCookies.map((c) => c.split(';')[0]).join('; ');
+    const realSessionRes = await prevFetch(`${baseUrl}/api/auth/sso/session`, {
+      headers: { Cookie: realCookieHeader },
+    });
+    const realSessionJson = (await realSessionRes.json()) as any;
+    assert.equal(realSessionJson.authenticated, true);
+    assert.equal(realSessionJson.ssoHandoff, true);
+    const realAccounts = await store.listAccountsByUser(realSessionJson.user.id);
+    const selectedReal = realAccounts.find((a) => a.isSelected);
+    assert.equal(selectedReal?.serverName, 'Deriv-Server-02');
+    assert.equal(selectedReal?.metat5AccountRef, realRef);
+  } finally {
+    globalThis.fetch = prevFetch;
+    server.close();
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  }
+});
+
+test('Official Deriv symbol codes resolve canonically and MarketIsClosed only affects non-24/7 pairs', () => {
+  assert.equal(marketData.resolveSymbol('R_75'), 'Volatility 75 Index');
+  assert.equal(marketData.resolveSymbol('1HZ75V'), 'Volatility 75 (1s) Index');
+  assert.equal(marketData.resolveSymbol('r_10'), 'Volatility 10 Index');
+  assert.equal(marketData.resolveSymbol('frxEURUSD'), 'EURUSD');
+  assert.equal(marketData.resolveSymbol('EURUSD'), 'EURUSD');
+
+  // Synthetics must never be marked closed even if a MarketIsClosed frame arrives
+  marketData.handleDerivMessage(
+    JSON.stringify({ msg_type: 'tick', error: { code: 'MarketIsClosed', message: 'Closed' }, echo_req: { ticks: 'R_75' } })
+  );
+  assert.equal(marketData.isDerivMarketClosed('R_75'), false);
+
+  // Non-24/7 Forex pair marks closed on MarketIsClosed and reopens on active_symbols open
+  marketData.handleDerivMessage(
+    JSON.stringify({ msg_type: 'tick', error: { code: 'MarketIsClosed', message: 'Weekend' }, echo_req: { ticks: 'frxEURUSD' } })
+  );
+  assert.equal(marketData.isDerivMarketClosed('EURUSD'), true);
+
+  marketData.handleDerivMessage(
+    JSON.stringify({
+      msg_type: 'active_symbols',
+      active_symbols: [
+        { symbol: 'frxEURUSD', display_name: 'EUR/USD', market: 'forex', submarket: 'major_pairs', exchange_is_open: 1, is_trading_suspended: 0, pip: 0.0001 },
+      ],
+    })
+  );
+  assert.equal(marketData.isDerivMarketClosed('EURUSD'), false);
+});
+
+test('Live tick PnL, Equity, Free Margin, Margin Level, and Deriv lot step clamping match MT5 math', () => {
+  const r75Spec = SYMBOL_SPECS['Volatility 75 Index'];
+  const hz75Spec = SYMBOL_SPECS['Volatility 75 (1s) Index'];
+  const eurSpec = SYMBOL_SPECS['EURUSD'];
+
+  // Verify Deriv lot clamping
+  assert.equal(clampLotSize(0.0001, r75Spec), 0.001);
+  assert.equal(clampLotSize(0.0054, r75Spec), 0.005);
+  assert.equal(clampLotSize(0.01, hz75Spec), 0.05);
+
+  const quotes = {
+    'Volatility 75 Index': { bid: 100500.0, ask: 100514.73 },
+    'Volatility 75 (1s) Index': { bid: 5020.0, ask: 5021.2 },
+    EURUSD: { bid: 1.085, ask: 1.0852 },
+  };
+
+  // Buy R_75 0.01 opened at 100000.00, current Bid = 100500.00 -> +(500 * 0.01 * 1) = +$5.00
+  const buyProfit = calculateFloatingProfitUsd({
+    side: 'buy',
+    volume: 0.01,
+    openPrice: 100000.0,
+    currentPrice: quotes['Volatility 75 Index'].bid,
+    spec: r75Spec,
+    quotes,
+  });
+  assert.equal(buyProfit, 5.0);
+
+  // Sell 1HZ75V 0.1 opened at 5000.00, current Ask = 5021.20 -> -(21.2 * 0.1 * 1) = -$2.12
+  const sellProfit = calculateFloatingProfitUsd({
+    side: 'sell',
+    volume: 0.1,
+    openPrice: 5000.0,
+    currentPrice: quotes['Volatility 75 (1s) Index'].ask,
+    spec: hz75Spec,
+    quotes,
+  });
+  assert.equal(sellProfit, -2.12);
+
+  // Account live metrics with both positions open
+  const metrics = calculateAccountLiveMetrics({
+    balance: 100.0,
+    credit: 0,
+    margin: 25.0,
+    positions: [
+      {
+        id: 'p1',
+        accountId: 'acc-1',
+        ticketNumber: 1,
+        symbol: 'Volatility 75 Index',
+        side: 'buy',
+        volume: 0.01,
+        openPrice: 100000.0,
+        currentPrice: 100000.0,
+        stopLoss: null,
+        takeProfit: null,
+        profit: 0,
+        swap: 0,
+        commission: 0,
+        comment: '',
+        openedAt: new Date().toISOString(),
+      },
+      {
+        id: 'p2',
+        accountId: 'acc-1',
+        ticketNumber: 2,
+        symbol: 'Volatility 75 (1s) Index',
+        side: 'sell',
+        volume: 0.1,
+        openPrice: 5000.0,
+        currentPrice: 5000.0,
+        stopLoss: null,
+        takeProfit: null,
+        profit: 0,
+        swap: 0,
+        commission: 0,
+        comment: '',
+        openedAt: new Date().toISOString(),
+      },
+    ],
+    quotes,
+    specs: {
+      'Volatility 75 Index': r75Spec,
+      'Volatility 75 (1s) Index': hz75Spec,
+      EURUSD: eurSpec,
+    },
+  });
+
+  // Floating = 5.00 + (-2.12) = +2.88; Equity = 102.88; Free Margin = 77.88; Margin Level = (102.88 / 25) * 100 = 411.52%
+  assert.equal(metrics.totalFloating, 2.88);
+  assert.equal(metrics.equity, 102.88);
+  assert.equal(metrics.freeMargin, 77.88);
+  assert.equal(metrics.marginLevel, 411.52);
 });
 
 
