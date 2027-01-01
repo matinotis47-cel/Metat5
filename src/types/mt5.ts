@@ -228,6 +228,10 @@ export interface SymbolSpecClient {
   volumeStep: number;
   baseCurrency: string;
   quoteCurrency: string;
+  brokerCatalogStatus?: 'live' | 'stale' | 'unconfigured' | 'unavailable';
+  brokerOffered?: boolean;
+  brokerTradable?: boolean;
+  brokerSymbol?: string;
 }
 
 export interface LiveQuoteClient {
@@ -242,6 +246,8 @@ export interface LiveQuoteClient {
   timestamp: string;
   direction: 'up' | 'down' | 'flat';
   feedSource: string;
+  isLive?: boolean;
+  stale?: boolean;
   marketClosed?: boolean;
 }
 

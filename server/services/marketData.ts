@@ -2795,7 +2795,15 @@ class MarketDataService extends EventEmitter {
     if (bars.length === 0) return bars;
     const spec = this.getSpec(symbol);
     const live = this.getQuote(symbol);
-    if (!spec || !live || live.feedSource === 'Initializing Live Feed') return bars;
+    if (
+      !spec ||
+      !live ||
+      live.feedSource === 'Initializing Live Feed' ||
+      live.isLive === false ||
+      live.marketClosed
+    ) {
+      return bars;
+    }
 
     const stepSec = TIMEFRAME_SECONDS[timeframe.toUpperCase()] ?? 300;
     const nowSec = Math.floor(Date.now() / 1000);

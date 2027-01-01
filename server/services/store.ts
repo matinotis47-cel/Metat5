@@ -4254,6 +4254,7 @@ class UnifiedStore {
     marginReserved?: number | null;
     connectionStatus?: TradingAccountRecord['connectionStatus'];
     reconciliationStatus?: 'pending' | 'reconciled' | 'drift_detected' | 'halted';
+    sourceUpdatedAt?: string | null;
   }): Promise<{ account: TradingAccountRecord | undefined; link: TradeDerivCfdLinkRecord | undefined }> {
     const existingAcc = await this.getAccountById(params.accountId);
     if (!existingAcc) return { account: undefined, link: undefined };
@@ -4350,15 +4351,27 @@ class UnifiedStore {
       patch.leverage = Math.max(1, Math.min(2000, Math.floor(params.leverage)));
     }
 
-    const hasBalance = typeof params.balance === 'number' && Number.isFinite(params.balance);
+    const existingSyncedMs = existingAcc.walletSyncedAt ? Date.parse(existingAcc.walletSyncedAt) : NaN;
+    const incomingSourceMs = params.sourceUpdatedAt ? Date.parse(params.sourceUpdatedAt) : NaN;
+    const isStaleIncomingSnapshot =
+      Number.isFinite(existingSyncedMs) &&
+      Number.isFinite(incomingSourceMs) &&
+      incomingSourceMs < existingSyncedMs;
+
+    const hasBalance =
+      !isStaleIncomingSnapshot && typeof params.balance === 'number' && Number.isFinite(params.balance);
     const nextBalance = hasBalance ? Number(params.balance!.toFixed(2)) : existingAcc.balance;
 
     if (hasBalance) {
       patch.balance = nextBalance;
     }
 
-    const hasMargin = typeof params.margin === 'number' && Number.isFinite(params.margin);
-    const hasReserved = typeof params.marginReserved === 'number' && Number.isFinite(params.marginReserved);
+    const hasMargin =
+      !isStaleIncomingSnapshot && typeof params.margin === 'number' && Number.isFinite(params.margin);
+    const hasReserved =
+      !isStaleIncomingSnapshot &&
+      typeof params.marginReserved === 'number' &&
+      Number.isFinite(params.marginReserved);
     const nextMargin = hasMargin
       ? Number(Math.max(0, params.margin!).toFixed(2))
       : hasReserved
@@ -4375,7 +4388,8 @@ class UnifiedStore {
       patch.marginReserved = nextReserved;
     }
 
-    const hasEquity = typeof params.equity === 'number' && Number.isFinite(params.equity);
+    const hasEquity =
+      !isStaleIncomingSnapshot && typeof params.equity === 'number' && Number.isFinite(params.equity);
     const nextEquity = hasEquity
       ? Number(params.equity!.toFixed(2))
       : hasBalance
@@ -4385,7 +4399,10 @@ class UnifiedStore {
       patch.equity = nextEquity;
     }
 
-    const hasFreeMargin = typeof params.freeMargin === 'number' && Number.isFinite(params.freeMargin);
+    const hasFreeMargin =
+      !isStaleIncomingSnapshot &&
+      typeof params.freeMargin === 'number' &&
+      Number.isFinite(params.freeMargin);
     const nextFreeMargin = hasFreeMargin
       ? Number(params.freeMargin!.toFixed(2))
       : hasBalance || hasEquity || hasMargin
@@ -4395,7 +4412,10 @@ class UnifiedStore {
       patch.freeMargin = nextFreeMargin;
     }
 
-    const hasMarginLevel = typeof params.marginLevel === 'number' && Number.isFinite(params.marginLevel);
+    const hasMarginLevel =
+      !isStaleIncomingSnapshot &&
+      typeof params.marginLevel === 'number' &&
+      Number.isFinite(params.marginLevel);
     if (hasMarginLevel) {
       patch.marginLevel = Number(params.marginLevel!.toFixed(2));
     } else if ((hasEquity || hasBalance || hasMargin) && nextMargin > 0) {
@@ -4403,7 +4423,9 @@ class UnifiedStore {
     }
 
     const hasWithdrawable =
-      typeof params.withdrawableAmount === 'number' && Number.isFinite(params.withdrawableAmount);
+      !isStaleIncomingSnapshot &&
+      typeof params.withdrawableAmount === 'number' &&
+      Number.isFinite(params.withdrawableAmount);
     if (hasWithdrawable) {
       patch.withdrawableAmount = Number(Math.max(0, params.withdrawableAmount!).toFixed(2));
     } else if (hasBalance || hasReserved || hasMargin) {
@@ -4486,6 +4508,8 @@ class UnifiedStore {
       marginLevel?: number | null;
     }>;
     preferredAccountRef?: string | null;
+    preferredAccountEnv?: 'real' | 'demo';
+    preferredServerName?: string | null;
     reconciliationStatus?: 'pending' | 'reconciled' | 'drift_detected' | 'halted';
   }): Promise<{
     accounts: TradingAccountRecord[];
@@ -4544,18 +4568,43 @@ class UnifiedStore {
       : -1;
     const preferredSnap = preferredMatchIdx >= 0 ? validSnaps[preferredMatchIdx] : null;
     const preferredIsDemo = Boolean(
-      preferredSnap && (preferredSnap.isVirtual === true || preferredSnap.accountEnv === 'demo')
+      params.preferredAccountEnv === 'demo' ||
+        (preferredSnap &&
+          (preferredSnap.isVirtual === true ||
+            preferredSnap.accountEnv === 'demo' ||
+            /demo/i.test(preferredSnap.serverName || '')))
     );
+    const desiredServer = (params.preferredServerName || '').trim().toLowerCase();
+    const envMatchIdx =
+      preferredMatchIdx < 0 && params.preferredAccountEnv
+        ? validSnaps.findIndex((s) => {
+            const isDemo = s.isVirtual === true || s.accountEnv === 'demo' || /demo/i.test(s.serverName || '');
+            const envOk = isDemo === (params.preferredAccountEnv === 'demo');
+            if (!envOk) return false;
+            return desiredServer ? (s.serverName || '').trim().toLowerCase() === desiredServer : true;
+          })
+        : -1;
+    const envFallbackIdx =
+      preferredMatchIdx < 0 && envMatchIdx < 0 && params.preferredAccountEnv
+        ? validSnaps.findIndex((s) => {
+            const isDemo = s.isVirtual === true || s.accountEnv === 'demo' || /demo/i.test(s.serverName || '');
+            return isDemo === (params.preferredAccountEnv === 'demo');
+          })
+        : -1;
     const hasFundedReal = validSnaps.some(
       (s) => s.isVirtual !== true && s.accountEnv !== 'demo' && s.allocatedBalance > 0
     );
-    // Respect exact user-requested Demo account or funded Real account; only fall back to highest
-    // funded Real account when preferred points to an unfunded 0.00 Real placeholder.
+    // Respect exact user-requested Demo account (even at 0.00 balance) or funded Real account;
+    // only fall back to highest funded Real account when no Demo/ref match exists or a 0.00 Real placeholder was preferred.
     const selectedIdx =
       preferredMatchIdx >= 0 &&
       (preferredIsDemo || (preferredSnap && preferredSnap.allocatedBalance > 0) || !hasFundedReal)
         ? preferredMatchIdx
-        : primaryIdx;
+        : envMatchIdx >= 0
+          ? envMatchIdx
+          : envFallbackIdx >= 0
+            ? envFallbackIdx
+            : primaryIdx;
     const existingAccounts = await this.listAccountsByUser(params.userId);
     const existingLink = await this.getTradeDerivCfdLinkByExternalUserId(params.externalUserId);
     if (existingLink && existingLink.userId !== params.userId) {

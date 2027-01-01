@@ -1,8 +1,9 @@
 import { Router } from 'express';
 import { getBrokerAdapter } from '../brokers/registry.ts';
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.ts';
+import { instrumentCatalog } from '../services/instrumentCatalog.ts';
 import { marketData } from '../services/marketData.ts';
-import { store } from '../services/store.ts';
+import { AccountOwnershipMismatchError, store } from '../services/store.ts';
 import type { TradingAccountRecord } from '../../db/schema.ts';
 
 export const marketRouter = Router();
@@ -15,13 +16,55 @@ async function resolveUserBrokerAccount(
   if (accountIdParam) {
     const match = accounts.find((a) => a.id === accountIdParam && a.isActive);
     if (match) return match;
+    const existsGlobal = await store.getAccountById(accountIdParam);
+    if (existsGlobal && existsGlobal.userId !== userId) {
+      throw new AccountOwnershipMismatchError(
+        'Requested account does not belong to the authenticated user.'
+      );
+    }
+    return undefined;
   }
   return accounts.find((a) => a.isSelected && a.isActive) ?? accounts.find((a) => a.isActive);
 }
 
-marketRouter.get('/specs', requireAuth, (_req, res) => {
-  res.setHeader('Cache-Control', 'private, max-age=300');
-  res.json({ specs: marketData.getAllSpecs() });
+marketRouter.get('/instruments', requireAuth, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const force = String(req.query.refresh || '').toLowerCase() === 'true';
+  const catalog = await instrumentCatalog.getCatalog(force);
+  res.json(catalog);
+});
+
+marketRouter.get('/specs', requireAuth, async (_req, res) => {
+  const catalog = await instrumentCatalog.getCatalog();
+  const baseSpecs = marketData.getAllSpecs();
+  const enriched = baseSpecs.map((spec) => {
+    const entry = catalog.entries.length > 0 ? instrumentCatalog.lookupEntry(spec.symbol, spec) : null;
+    if (!entry) {
+      return {
+        ...spec,
+        brokerCatalogStatus: catalog.status,
+        brokerOffered: catalog.entries.length > 0 ? false : undefined,
+        brokerTradable: catalog.entries.length > 0 ? false : undefined,
+        brokerSymbol: undefined,
+      };
+    }
+    return {
+      ...spec,
+      digits: entry.digits ?? spec.digits,
+      contractSize: entry.contractSize ?? spec.contractSize,
+      minVolume: entry.minVolume ?? spec.minVolume,
+      maxVolume: entry.maxVolume ?? spec.maxVolume,
+      volumeStep: entry.volumeStep ?? spec.volumeStep,
+      pipSize: entry.pipSize ?? spec.pipSize,
+      tickSize: entry.tickSize ?? spec.tickSize,
+      brokerCatalogStatus: catalog.status,
+      brokerOffered: entry.offered,
+      brokerTradable: entry.tradable,
+      brokerSymbol: entry.brokerSymbol,
+    };
+  });
+  res.setHeader('Cache-Control', 'private, max-age=30');
+  res.json({ specs: enriched, brokerCatalogStatus: catalog.status, brokerCatalogFetchedAt: catalog.fetchedAt });
 });
 
 marketRouter.get('/deriv-status', requireAuth, (_req, res) => {
@@ -44,7 +87,20 @@ marketRouter.get('/quotes', requireAuth, async (req: AuthenticatedRequest, res) 
     : undefined;
   const accountIdParam = typeof req.query.accountId === 'string' ? req.query.accountId : undefined;
 
-  const account = req.auth?.sub ? await resolveUserBrokerAccount(req.auth.sub, accountIdParam) : undefined;
+  let account: TradingAccountRecord | undefined;
+  try {
+    account = req.auth?.sub ? await resolveUserBrokerAccount(req.auth.sub, accountIdParam) : undefined;
+  } catch (err: any) {
+    if (err instanceof AccountOwnershipMismatchError || err?.code === 'ACCOUNT_OWNERSHIP_MISMATCH') {
+      res.status(403).json({
+        error: err?.message || 'Account ownership mismatch.',
+        code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+      });
+      return;
+    }
+    throw err;
+  }
+
   const targetSymbols =
     symbols && symbols.length > 0
       ? symbols
@@ -89,7 +145,20 @@ marketRouter.get('/candles', requireAuth, async (req: AuthenticatedRequest, res)
       return;
     }
 
-    const account = req.auth?.sub ? await resolveUserBrokerAccount(req.auth.sub, accountIdParam) : undefined;
+    let account: TradingAccountRecord | undefined;
+    try {
+      account = req.auth?.sub ? await resolveUserBrokerAccount(req.auth.sub, accountIdParam) : undefined;
+    } catch (err: any) {
+      if (err instanceof AccountOwnershipMismatchError || err?.code === 'ACCOUNT_OWNERSHIP_MISMATCH') {
+        res.status(403).json({
+          error: err?.message || 'Account ownership mismatch.',
+          code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+        });
+        return;
+      }
+      throw err;
+    }
+
     if (
       account &&
       account.connectionStatus === 'connected' &&

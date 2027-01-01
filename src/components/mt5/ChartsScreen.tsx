@@ -348,9 +348,18 @@ export const ChartsScreen: React.FC = () => {
     return () => clearInterval(id);
   }, [chartTimeframe]);
 
+  const candleRequestSeqRef = useRef(0);
+  const candleAbortRef = useRef<AbortController | null>(null);
+
   const loadCandles = useCallback(
     async (silent = false) => {
       if (!token) return;
+      const reqId = ++candleRequestSeqRef.current;
+      if (candleAbortRef.current) {
+        candleAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      candleAbortRef.current = controller;
       if (!silent) setLoading(true);
       try {
         const accountParam = activeAccount?.id
@@ -360,19 +369,29 @@ export const ChartsScreen: React.FC = () => {
           `/api/market/candles?symbol=${encodeURIComponent(selectedSymbol)}&timeframe=${encodeURIComponent(
             chartTimeframe
           )}&count=220${accountParam}`,
-          { headers: { Authorization: `Bearer ${token}` } }
+          { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal }
         );
+        if (reqId !== candleRequestSeqRef.current) return;
         if (res.ok) {
           const data = (await res.json()) as {
             candles: CandleBarClient[];
             source?: string;
           };
-          setCandles(data.candles);
+          if (reqId !== candleRequestSeqRef.current) return;
+          const ordered = Array.isArray(data.candles)
+            ? [...data.candles]
+                .filter((b) => Number.isFinite(b.time) && Number.isFinite(b.close))
+                .sort((a, b) => a.time - b.time)
+                .filter((b, idx, arr) => idx === 0 || b.time > arr[idx - 1].time)
+            : [];
+          setCandles(ordered);
           if (data.source) setChartSource(data.source);
           if (!silent) setPanOffset(0);
         }
+      } catch (err: any) {
+        if (err?.name === 'AbortError') return;
       } finally {
-        if (!silent) setLoading(false);
+        if (reqId === candleRequestSeqRef.current && !silent) setLoading(false);
       }
     },
     [token, selectedSymbol, chartTimeframe, activeAccount?.id]
@@ -394,21 +413,34 @@ export const ChartsScreen: React.FC = () => {
     return () => {
       clearInterval(refreshId);
       document.removeEventListener('visibilitychange', onVisibility);
+      if (candleAbortRef.current) {
+        candleAbortRef.current.abort();
+        candleAbortRef.current = null;
+      }
     };
   }, [loadCandles]);
 
-  // Real-time tick update + exact candle rollover on active bar
+  // Real-time tick update + exact candle rollover on active bar using tick timestamp
   useEffect(() => {
-    if (!liveQuote || candles.length === 0) return;
+    if (!liveQuote) return;
+    if (liveQuote.symbol !== selectedSymbol) return;
+    if (liveQuote.isLive === false || liveQuote.stale || liveQuote.marketClosed) return;
+    if (!Number.isFinite(liveQuote.bid) || liveQuote.bid <= 0) return;
+
     const stepSec = TF_SECONDS[chartTimeframe] ?? 300;
-    const nowSec = Math.floor(Date.now() / 1000);
-    const alignedNow = alignTimestamp(nowSec, chartTimeframe);
+    const quoteMs = liveQuote.timestamp ? Date.parse(liveQuote.timestamp) : NaN;
+    const tickSec = Number.isFinite(quoteMs) ? Math.floor(quoteMs / 1000) : Math.floor(Date.now() / 1000);
+    const alignedTick = alignTimestamp(tickSec, chartTimeframe);
 
     setCandles((prev) => {
       if (prev.length === 0) return prev;
       const copy = [...prev];
       const last = { ...copy[copy.length - 1] };
-      if (alignedNow === last.time) {
+      if (alignedTick < last.time) {
+        // Out-of-order historical tick: ignore to prevent corrupted bars
+        return prev;
+      }
+      if (alignedTick === last.time) {
         last.close = liveQuote.bid;
         last.high = Math.max(last.high, liveQuote.bid);
         last.low = Math.min(last.low, liveQuote.bid);
@@ -416,9 +448,9 @@ export const ChartsScreen: React.FC = () => {
         copy[copy.length - 1] = last;
         return copy;
       }
-      if (alignedNow > last.time && alignedNow - last.time <= stepSec * 2) {
+      if (alignedTick > last.time && alignedTick - last.time <= stepSec * 4) {
         copy.push({
-          time: alignedNow,
+          time: alignedTick,
           open: last.close,
           high: Math.max(last.close, liveQuote.bid),
           low: Math.min(last.close, liveQuote.bid),
@@ -429,7 +461,16 @@ export const ChartsScreen: React.FC = () => {
       }
       return prev;
     });
-  }, [liveQuote?.bid, liveQuote?.timestamp, chartTimeframe, candles.length]);
+  }, [
+    liveQuote?.symbol,
+    liveQuote?.bid,
+    liveQuote?.timestamp,
+    liveQuote?.isLive,
+    liveQuote?.stale,
+    liveQuote?.marketClosed,
+    selectedSymbol,
+    chartTimeframe,
+  ]);
 
   // Reset chart order preview price when toggling order dock
   useEffect(() => {
@@ -1654,9 +1695,21 @@ export const ChartsScreen: React.FC = () => {
                 · {chartSource}
               </span>
             )}
-            {liveQuote?.marketClosed && (
+            {liveQuote?.marketClosed ? (
               <span className="ml-1.5 text-[10px] font-medium text-amber-500 shrink-0">
                 · Market closed
+              </span>
+            ) : !liveQuote || liveQuote.isLive === false || liveQuote.stale ? (
+              <span className="ml-1.5 text-[10px] font-medium text-amber-500 shrink-0">
+                · Delayed
+              </span>
+            ) : (
+              <span
+                className="ml-1.5 inline-flex items-center gap-1 text-[10px] font-medium text-emerald-500 shrink-0"
+                title="Live tick feed active"
+              >
+                <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                Live
               </span>
             )}
           </button>

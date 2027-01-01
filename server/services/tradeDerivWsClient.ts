@@ -845,6 +845,12 @@ class TradeDerivWsClient {
               )
             : undefined);
 
+        const rawEventTs =
+          (accountSource as Record<string, unknown>)?.updatedAt ??
+          (accountSource as Record<string, unknown>)?.updated_at ??
+          parsedJson.timestamp ??
+          parsedJson.occurredAt;
+        const eventUpdatedAt = typeof rawEventTs === 'string' && rawEventTs.trim() ? rawEventTs : null;
         const targetsPrimaryLink = !matchedAccount || matchedAccount.id === link.accountId;
         if (targetsPrimaryLink) {
           await store.syncTradeDerivAccountSnapshot({
@@ -868,31 +874,38 @@ class TradeDerivWsClient {
             withdrawableAmount:
               withdrawableAmount !== undefined ? Number(withdrawableAmount.toFixed(2)) : undefined,
             connectionStatus: a.connectionStatus ?? a.connection_status ?? 'connected',
+            sourceUpdatedAt: eventUpdatedAt,
           });
         } else if (matchedAccount && matchedAccount.userId === link.userId) {
-          const nowIso = new Date().toISOString();
-          await store.updateAccount(matchedAccount.id, {
-            ...(incomingRef ? { metat5AccountRef: incomingRef, externalAccountRef: incomingRef } : {}),
-            ...(incomingCfdId ? { cfdAccountId: incomingCfdId } : {}),
-            ...(incomingAcctNum ? { accountNumber: incomingAcctNum } : {}),
-            ...(a.serverName || a.server_name ? { serverName: a.serverName ?? a.server_name } : {}),
-            ...(a.serverRegion || a.server_region ? { serverRegion: a.serverRegion ?? a.server_region } : {}),
-            ...(a.marginMode || a.margin_mode ? { marginMode: a.marginMode ?? a.margin_mode } : {}),
-            ...(a.currency ? { currency: a.currency.toUpperCase().slice(0, 8) } : {}),
-            ...(a.leverage !== undefined ? { leverage: a.leverage } : {}),
-            ...(balance !== undefined ? { balance: Number(balance.toFixed(2)) } : {}),
-            ...(a.equity !== undefined ? { equity: Number(a.equity.toFixed(2)) } : {}),
-            ...(usedMargin !== undefined ? { margin: Number(usedMargin.toFixed(2)) } : {}),
-            ...(freeMargin !== undefined ? { freeMargin: Number(freeMargin.toFixed(2)) } : {}),
-            ...(marginLevel !== undefined ? { marginLevel: Number(marginLevel.toFixed(2)) } : {}),
-            ...(reservedMargin !== undefined ? { marginReserved: Number(reservedMargin.toFixed(2)) } : {}),
-            ...(withdrawableAmount !== undefined
-              ? { withdrawableAmount: Number(withdrawableAmount.toFixed(2)) }
-              : {}),
-            connectionStatus: a.connectionStatus ?? a.connection_status ?? 'connected',
-            walletSyncedAt: nowIso,
-            lastSyncedAt: nowIso,
-          });
+          const existingMs = matchedAccount.walletSyncedAt ? Date.parse(matchedAccount.walletSyncedAt) : NaN;
+          const incomingMs = eventUpdatedAt ? Date.parse(eventUpdatedAt) : NaN;
+          const isStaleEvent =
+            Number.isFinite(existingMs) && Number.isFinite(incomingMs) && incomingMs < existingMs;
+          if (!isStaleEvent) {
+            const nowIso = new Date().toISOString();
+            await store.updateAccount(matchedAccount.id, {
+              ...(incomingRef ? { metat5AccountRef: incomingRef, externalAccountRef: incomingRef } : {}),
+              ...(incomingCfdId ? { cfdAccountId: incomingCfdId } : {}),
+              ...(incomingAcctNum ? { accountNumber: incomingAcctNum } : {}),
+              ...(a.serverName || a.server_name ? { serverName: a.serverName ?? a.server_name } : {}),
+              ...(a.serverRegion || a.server_region ? { serverRegion: a.serverRegion ?? a.server_region } : {}),
+              ...(a.marginMode || a.margin_mode ? { marginMode: a.marginMode ?? a.margin_mode } : {}),
+              ...(a.currency ? { currency: a.currency.toUpperCase().slice(0, 8) } : {}),
+              ...(a.leverage !== undefined ? { leverage: a.leverage } : {}),
+              ...(balance !== undefined ? { balance: Number(balance.toFixed(2)) } : {}),
+              ...(a.equity !== undefined ? { equity: Number(a.equity.toFixed(2)) } : {}),
+              ...(usedMargin !== undefined ? { margin: Number(usedMargin.toFixed(2)) } : {}),
+              ...(freeMargin !== undefined ? { freeMargin: Number(freeMargin.toFixed(2)) } : {}),
+              ...(marginLevel !== undefined ? { marginLevel: Number(marginLevel.toFixed(2)) } : {}),
+              ...(reservedMargin !== undefined ? { marginReserved: Number(reservedMargin.toFixed(2)) } : {}),
+              ...(withdrawableAmount !== undefined
+                ? { withdrawableAmount: Number(withdrawableAmount.toFixed(2)) }
+                : {}),
+              connectionStatus: a.connectionStatus ?? a.connection_status ?? 'connected',
+              walletSyncedAt: nowIso,
+              lastSyncedAt: nowIso,
+            });
+          }
         }
       }
       if (
@@ -905,6 +918,7 @@ class TradeDerivWsClient {
             if (!remote.ok) return;
             const snap = remote.snapshot;
             await store.syncTradeDerivAccountSnapshot({
+              userId: link.userId,
               accountId: link.accountId,
               externalUserId: eventExternalUserId,
               metat5AccountRef: snap.metat5AccountRef ?? snap.accountRef,
@@ -925,6 +939,7 @@ class TradeDerivWsClient {
               withdrawableAmount: snap.availableBalance ?? snap.freeMargin,
               marginReserved: snap.reservedMargin ?? snap.usedMargin,
               connectionStatus: 'connected',
+              sourceUpdatedAt: snap.updatedAt ?? null,
             });
           })
           .catch(() => {});

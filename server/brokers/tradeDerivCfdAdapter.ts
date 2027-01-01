@@ -6,6 +6,7 @@ import type {
   TradingHistoryRecord,
 } from '../../db/schema.ts';
 import { generateTicketNumber } from '../services/crypto.ts';
+import { instrumentCatalog } from '../services/instrumentCatalog.ts';
 import { marketData } from '../services/marketData.ts';
 import { store } from '../services/store.ts';
 import { tradeDerivClient, getTradeDerivS2SConfig } from '../services/tradeDerivClient.ts';
@@ -122,6 +123,13 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
         `Market quote for ${symbol} is stale (>60s old). Order rejected until live pricing resumes.`
       );
     }
+    if (quote.marketClosed) {
+      throw new BrokerExecutionError(
+        `Market is currently closed for ${symbol}.`,
+        422,
+        { code: 'MARKET_CLOSED' }
+      );
+    }
     if (!Number.isFinite(volume) || volume < spec.minVolume || volume > spec.maxVolume) {
       throw new Error(`Volume must be between ${spec.minVolume} and ${spec.maxVolume} lots.`);
     }
@@ -232,10 +240,20 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
         );
       }
 
+      const resolvedInstrument = await instrumentCatalog.resolveForExecution(symbol);
+      if (!resolvedInstrument.allowed) {
+        throw new BrokerExecutionError(
+          resolvedInstrument.reason || `Instrument "${symbol}" is not offered by the broker.`,
+          422,
+          { code: resolvedInstrument.code || 'INSTRUMENT_NOT_OFFERED', diagnostics: buildDiag('instrument_not_offered') }
+        );
+      }
+
       const payload: Record<string, unknown> = {
         externalUserId: account.tradeDerivUserId,
         accountNumber: account.accountNumber,
-        symbol,
+        symbol: resolvedInstrument.brokerSymbol,
+        terminalSymbol: symbol,
         side,
         type,
         volume,
@@ -611,9 +629,13 @@ export class TradeDerivCfdAdapter implements IBrokerAdapter {
       if (Number.isFinite(Number(d.swap))) {
         realizedSwap = Number(Number(d.swap).toFixed(2));
       }
-      // If broker response omitted balanceAfter, pull authoritative balance from TRADE DERIV instead of computing locally
+      // If broker response omitted balanceAfter, pull authoritative balance for THIS EXACT accountRef
       if (brokerConfirmedBalanceAfter === null) {
-        const syncedSnap = await tradeDerivClient.fetchAuthoritativeCfdAccount(account.tradeDerivUserId);
+        const exactRef = account.metat5AccountRef || account.externalAccountRef || undefined;
+        const syncedSnap = await tradeDerivClient.fetchAuthoritativeCfdAccount(
+          account.tradeDerivUserId,
+          exactRef
+        );
         if (syncedSnap.ok) {
           brokerConfirmedBalanceAfter = Number(syncedSnap.snapshot.allocatedBalance.toFixed(2));
         }

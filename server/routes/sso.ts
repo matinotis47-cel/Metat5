@@ -576,6 +576,33 @@ export async function provisionSsoUserAndSession(params: {
     return baseCfdAccount.metat5AccountRef ?? undefined;
   };
 
+  const preferredAccountEnv: 'real' | 'demo' | undefined =
+    identity.isVirtual === true
+      ? 'demo'
+      : identity.isVirtual === false
+        ? 'real'
+        : identity.serverName && /demo/i.test(identity.serverName)
+          ? 'demo'
+          : undefined;
+  const explicitIncomingRef =
+    identity.metat5AccountRef ?? identity.accountRef ?? identity.cfdAccountId ?? undefined;
+
+  const snapMatchesExplicitRefOrEnv = (s: AuthoritativeCfdAccountSnapshot): boolean => {
+    if (explicitIncomingRef) {
+      return (
+        s.metat5AccountRef === explicitIncomingRef ||
+        s.accountRef === explicitIncomingRef ||
+        s.cfdAccountId === explicitIncomingRef ||
+        s.accountNumber === explicitIncomingRef
+      );
+    }
+    if (preferredAccountEnv) {
+      const isDemo = s.isVirtual === true || s.accountEnv === 'demo' || /demo/i.test(s.serverName || '');
+      return isDemo === (preferredAccountEnv === 'demo');
+    }
+    return true;
+  };
+
   // First hydrate any multi-account list returned directly by SSO redemption
   if (Array.isArray(identity.accounts) && identity.accounts.length > 0) {
     const multiSso = await store.syncTradeDerivAccountsForUser({
@@ -584,19 +611,27 @@ export async function provisionSsoUserAndSession(params: {
       displayName: user.fullName,
       snapshots: identity.accounts,
       preferredAccountRef: resolvePreferredRefFromList(identity.accounts),
+      preferredAccountEnv,
+      preferredServerName: identity.serverName ?? null,
       reconciliationStatus: 'reconciled',
     });
     const chosenSso = multiSso.selectedAccount ?? multiSso.primaryAccount;
-    if (chosenSso) {
+    const ssoMatchesRequested =
+      !chosenSso ||
+      (!preferredAccountEnv && !explicitIncomingRef) ||
+      (explicitIncomingRef
+        ? chosenSso.metat5AccountRef === explicitIncomingRef ||
+          chosenSso.cfdAccountId === explicitIncomingRef ||
+          chosenSso.accountNumber === explicitIncomingRef
+        : (chosenSso.actualAccountType === 'demo') === (preferredAccountEnv === 'demo'));
+    if (chosenSso && ssoMatchesRequested) {
       cfdAccount = await tradeDerivCfdAdapter.recalculateAccount(chosenSso);
     }
   }
 
   if (tradeDerivClient.isConfigured()) {
     const preferredRef =
-      identity.metat5AccountRef ??
-      identity.accountRef ??
-      identity.cfdAccountId ??
+      explicitIncomingRef ??
       (Array.isArray(identity.accounts) && identity.accounts.length > 0
         ? resolvePreferredRefFromList(identity.accounts)
         : undefined) ??
@@ -609,9 +644,7 @@ export async function provisionSsoUserAndSession(params: {
     );
     if (remoteMulti.ok && remoteMulti.accounts.length > 0) {
       const finalPreferredRef =
-        identity.metat5AccountRef ??
-        identity.accountRef ??
-        identity.cfdAccountId ??
+        explicitIncomingRef ??
         resolvePreferredRefFromList(remoteMulti.accounts) ??
         preferredRef;
       const syncedMulti = await store.syncTradeDerivAccountsForUser({
@@ -620,10 +653,14 @@ export async function provisionSsoUserAndSession(params: {
         displayName: user.fullName,
         snapshots: remoteMulti.accounts,
         preferredAccountRef: finalPreferredRef,
+        preferredAccountEnv,
+        preferredServerName: identity.serverName ?? null,
         reconciliationStatus: 'reconciled',
       });
+      const remoteHasRequested = remoteMulti.accounts.some(snapMatchesExplicitRefOrEnv);
       const chosenRemote = syncedMulti.selectedAccount ?? syncedMulti.primaryAccount;
-      if (chosenRemote) {
+      // Only update selected terminal account if remote list actually included the requested account/env
+      if (chosenRemote && remoteHasRequested) {
         cfdAccount = await tradeDerivCfdAdapter.recalculateAccount(chosenRemote);
       }
       // Also align profile fullName/email if TradeDeriv account snapshot includes fresher metadata
@@ -1077,7 +1114,16 @@ ssoRouter.post('/redeem', async (req: Request, res: Response) => {
     state: parsed.data.state ?? null,
   });
   if (!redeemed.ok) {
-    res.status(redeemed.status).json({ error: redeemed.error });
+    const code =
+      redeemed.status === 503
+        ? 'SSO_NOT_CONFIGURED'
+        : redeemed.status === 401
+          ? 'SSO_CODE_INVALID_OR_EXPIRED'
+          : redeemed.status === 409
+            ? 'SSO_CODE_REPLAYED'
+            : 'SSO_REDEEM_FAILED';
+    console.warn(`[SSO] /redeem rejected status=${redeemed.status} code=${code}`);
+    res.status(redeemed.status).json({ error: redeemed.error, code });
     return;
   }
 
@@ -1151,6 +1197,15 @@ ssoRouter.get('/handoff', async (req: Request, res: Response) => {
     ? await redeemTradeDerivSsoCodeAtomic({ ssoCode: rawSsoCode, state: rawState })
     : await redeemSingleUseSsoTicket(rawTicket);
   if (!redeemed.ok) {
+    const code =
+      redeemed.status === 503
+        ? 'SSO_NOT_CONFIGURED'
+        : redeemed.status === 401
+          ? 'SSO_CODE_INVALID_OR_EXPIRED'
+          : redeemed.status === 409
+            ? 'SSO_CODE_REPLAYED'
+            : 'SSO_HANDOFF_FAILED';
+    console.warn(`[SSO] /handoff rejected status=${redeemed.status} code=${code}`);
     res.status(redeemed.status).send(
       renderOAuthCallbackHtml({ ok: false, error: redeemed.error })
     );

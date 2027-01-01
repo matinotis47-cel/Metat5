@@ -1139,12 +1139,23 @@ function extractAccountSnapshotsFromPayload(
   return parsed;
 }
 
+export interface AccountSnapshotPreference {
+  preferredAccountRef?: string | null;
+  isVirtual?: boolean;
+  accountEnv?: 'real' | 'demo';
+  serverName?: string | null;
+}
+
 export function pickBestAccountSnapshot(
   snapshots: AuthoritativeCfdAccountSnapshot[],
-  preferredAccountRef?: string | null
+  preferred?: string | null | AccountSnapshotPreference
 ): AuthoritativeCfdAccountSnapshot | null {
   if (snapshots.length === 0) return null;
-  const pref = (preferredAccountRef || '').trim();
+  const prefOpts: AccountSnapshotPreference =
+    typeof preferred === 'string' || preferred === null || preferred === undefined
+      ? { preferredAccountRef: preferred }
+      : preferred;
+  const pref = (prefOpts.preferredAccountRef || '').trim();
   if (pref) {
     const matched = snapshots.find(
       (s) =>
@@ -1155,6 +1166,45 @@ export function pickBestAccountSnapshot(
     );
     if (matched) return matched;
   }
+  const desiredDemo =
+    prefOpts.accountEnv === 'demo'
+      ? true
+      : prefOpts.accountEnv === 'real'
+        ? false
+        : typeof prefOpts.isVirtual === 'boolean'
+          ? prefOpts.isVirtual
+          : undefined;
+  const desiredServer = (prefOpts.serverName || '').trim().toLowerCase();
+
+  const matchesEnv = (s: AuthoritativeCfdAccountSnapshot, wantDemo: boolean) => {
+    const isDemo = s.isVirtual === true || s.accountEnv === 'demo' || /demo/i.test(s.serverName || '');
+    return isDemo === wantDemo;
+  };
+
+  if (desiredDemo !== undefined) {
+    const envMatches = snapshots.filter((s) => matchesEnv(s, desiredDemo));
+    if (envMatches.length > 0) {
+      if (desiredServer) {
+        const srvMatch = envMatches.find((s) => (s.serverName || '').trim().toLowerCase() === desiredServer);
+        if (srvMatch) return srvMatch;
+      }
+      return [...envMatches].sort((a, b) => {
+        const aFunded = a.allocatedBalance > 0 ? 1 : 0;
+        const bFunded = b.allocatedBalance > 0 ? 1 : 0;
+        if (aFunded !== bFunded) return bFunded - aFunded;
+        const aRef = a.metat5AccountRef ? 1 : 0;
+        const bRef = b.metat5AccountRef ? 1 : 0;
+        if (aRef !== bRef) return bRef - aRef;
+        return b.allocatedBalance - a.allocatedBalance;
+      })[0];
+    }
+  }
+
+  if (desiredServer) {
+    const srvMatch = snapshots.find((s) => (s.serverName || '').trim().toLowerCase() === desiredServer);
+    if (srvMatch) return srvMatch;
+  }
+
   const ranked = [...snapshots].sort((a, b) => {
     const aReal = a.isVirtual === true || a.accountEnv === 'demo' ? 0 : 1;
     const bReal = b.isVirtual === true || b.accountEnv === 'demo' ? 0 : 1;
@@ -1846,72 +1896,106 @@ class TradeDerivS2SClient {
       acctObj.marginLevel ?? acctObj.margin_level ?? d.marginLevel ?? d.margin_level
     );
     const parsedAccounts = extractAccountSnapshotsFromPayload(d, externalUserId);
-    const primaryFromList = pickBestAccountSnapshot(
-      parsedAccounts,
-      allocatedBalance !== undefined && allocatedBalance > 0 ? validMetat5Ref : undefined
+    const explicitIdentityKey = validMetat5Ref ?? cfdAccountId ?? accountNumber;
+    const explicitDemoRequested = rawIsVirtual === true || accountEnv === 'demo';
+    const hasFundedRealInList = parsedAccounts.some(
+      (s) => s.isVirtual !== true && s.accountEnv !== 'demo' && s.allocatedBalance > 0
     );
-    const usePrimaryFromList =
+    const preferUnfundedRealPlaceholder =
+      !explicitDemoRequested &&
+      (allocatedBalance === undefined || allocatedBalance === 0) &&
+      hasFundedRealInList;
+    const primaryFromList = pickBestAccountSnapshot(parsedAccounts, {
+      preferredAccountRef: preferUnfundedRealPlaceholder ? undefined : explicitIdentityKey,
+      accountEnv: preferUnfundedRealPlaceholder ? 'real' : accountEnv,
+      isVirtual: preferUnfundedRealPlaceholder ? false : rawIsVirtual,
+      serverName: preferUnfundedRealPlaceholder ? undefined : serverName,
+    });
+    const listMatchedExactRef = Boolean(
       primaryFromList &&
-      ((allocatedBalance === undefined || allocatedBalance === 0) && primaryFromList.allocatedBalance > 0 ||
-        !validMetat5Ref && Boolean(primaryFromList.metat5AccountRef));
+        explicitIdentityKey &&
+        !preferUnfundedRealPlaceholder &&
+        (primaryFromList.metat5AccountRef === explicitIdentityKey ||
+          primaryFromList.accountRef === explicitIdentityKey ||
+          primaryFromList.cfdAccountId === explicitIdentityKey ||
+          primaryFromList.accountNumber === explicitIdentityKey)
+    );
+    const primaryFromListIsDemo = Boolean(
+      primaryFromList &&
+        (primaryFromList.isVirtual === true ||
+          primaryFromList.accountEnv === 'demo' ||
+          /demo/i.test(primaryFromList.serverName || ''))
+    );
+    // Preserve an explicitly returned Demo account (even with 0.00 balance!) or funded exact ref match;
+    // never let a funded Real account replace an explicit Demo handoff, while preferring funded Real
+    // over an unfunded 0.00 Real placeholder.
+    const usePrimaryFromList =
+      Boolean(primaryFromList) &&
+      (listMatchedExactRef ||
+        (preferUnfundedRealPlaceholder && !primaryFromListIsDemo) ||
+        (explicitDemoRequested && primaryFromListIsDemo && (allocatedBalance === undefined || !validMetat5Ref)) ||
+        (!explicitDemoRequested &&
+          !validMetat5Ref &&
+          (Boolean(primaryFromList?.metat5AccountRef) || allocatedBalance === undefined)));
+    const chosenList = usePrimaryFromList && primaryFromList ? primaryFromList : null;
 
-    const resolvedPrimaryRef = usePrimaryFromList
-      ? primaryFromList.metat5AccountRef ?? validMetat5Ref
-      : validMetat5Ref ?? primaryFromList?.metat5AccountRef;
-    const resolvedCfdAccountId = usePrimaryFromList
-      ? primaryFromList.cfdAccountId ?? cfdAccountId
+    const resolvedPrimaryRef = chosenList
+      ? chosenList.metat5AccountRef ?? validMetat5Ref
+      : validMetat5Ref ?? (!explicitDemoRequested || primaryFromListIsDemo ? primaryFromList?.metat5AccountRef : undefined);
+    const resolvedCfdAccountId = chosenList
+      ? chosenList.cfdAccountId ?? cfdAccountId
       : cfdAccountId ?? primaryFromList?.cfdAccountId;
-    const resolvedAccountNumber = usePrimaryFromList
-      ? primaryFromList.accountNumber ?? accountNumber
+    const resolvedAccountNumber = chosenList
+      ? chosenList.accountNumber ?? accountNumber
       : accountNumber ?? primaryFromList?.accountNumber;
-    const resolvedAccountName = usePrimaryFromList
-      ? primaryFromList.accountName ?? readOptionalString(acctObj.accountName ?? acctObj.account_name ?? acctObj.label)
+    const resolvedAccountName = chosenList
+      ? chosenList.accountName ?? readOptionalString(acctObj.accountName ?? acctObj.account_name ?? acctObj.label)
       : readOptionalString(acctObj.accountName ?? acctObj.account_name ?? acctObj.label) ?? primaryFromList?.accountName;
-    const resolvedServerName = usePrimaryFromList
-      ? primaryFromList.serverName ?? serverName
+    const resolvedServerName = chosenList
+      ? chosenList.serverName ?? serverName
       : serverName ?? primaryFromList?.serverName;
-    const resolvedServerRegion = usePrimaryFromList
-      ? primaryFromList.serverRegion ?? serverRegion
+    const resolvedServerRegion = chosenList
+      ? chosenList.serverRegion ?? serverRegion
       : serverRegion ?? primaryFromList?.serverRegion;
-    const resolvedMarginMode = usePrimaryFromList
-      ? primaryFromList.marginMode ?? marginMode
+    const resolvedMarginMode = chosenList
+      ? chosenList.marginMode ?? marginMode
       : marginMode ?? primaryFromList?.marginMode;
-    const resolvedAccountEnv = usePrimaryFromList
-      ? primaryFromList.accountEnv ?? accountEnv
+    const resolvedAccountEnv = chosenList
+      ? chosenList.accountEnv ?? accountEnv
       : accountEnv ?? primaryFromList?.accountEnv;
-    const resolvedIsVirtual = usePrimaryFromList
-      ? primaryFromList.isVirtual ?? rawIsVirtual
+    const resolvedIsVirtual = chosenList
+      ? chosenList.isVirtual ?? rawIsVirtual
       : rawIsVirtual ?? primaryFromList?.isVirtual;
-    const resolvedCurrency = usePrimaryFromList
-      ? primaryFromList.currency ?? (currencyRaw ? currencyRaw.toUpperCase().slice(0, 8) : undefined)
+    const resolvedCurrency = chosenList
+      ? chosenList.currency ?? (currencyRaw ? currencyRaw.toUpperCase().slice(0, 8) : undefined)
       : (currencyRaw ? currencyRaw.toUpperCase().slice(0, 8) : undefined) ?? primaryFromList?.currency;
-    const resolvedLeverage = usePrimaryFromList
-      ? primaryFromList.leverage ?? (rawLeverage !== undefined && rawLeverage > 0 ? Math.min(2000, Math.floor(rawLeverage)) : undefined)
+    const resolvedLeverage = chosenList
+      ? chosenList.leverage ?? (rawLeverage !== undefined && rawLeverage > 0 ? Math.min(2000, Math.floor(rawLeverage)) : undefined)
       : (rawLeverage !== undefined && rawLeverage > 0 ? Math.min(2000, Math.floor(rawLeverage)) : undefined) ?? primaryFromList?.leverage;
-    const resolvedBalance = usePrimaryFromList
-      ? primaryFromList.allocatedBalance
+    const resolvedBalance = chosenList
+      ? chosenList.allocatedBalance
       : allocatedBalance !== undefined && allocatedBalance >= 0
         ? allocatedBalance
         : primaryFromList?.allocatedBalance;
-    const resolvedEquity = usePrimaryFromList
-      ? primaryFromList.equity ?? primaryFromList.allocatedBalance
+    const resolvedEquity = chosenList
+      ? chosenList.equity ?? chosenList.allocatedBalance
       : equity ?? primaryFromList?.equity;
-    const resolvedMargin = usePrimaryFromList
-      ? primaryFromList.usedMargin ?? primaryFromList.reservedMargin ?? (margin !== undefined && margin >= 0 ? margin : undefined)
+    const resolvedMargin = chosenList
+      ? chosenList.usedMargin ?? chosenList.reservedMargin ?? (margin !== undefined && margin >= 0 ? margin : undefined)
       : margin !== undefined && margin >= 0 ? margin : primaryFromList?.usedMargin;
-    const resolvedFreeMargin = usePrimaryFromList
-      ? primaryFromList.freeMargin ?? primaryFromList.availableBalance ?? freeMargin
+    const resolvedFreeMargin = chosenList
+      ? chosenList.freeMargin ?? chosenList.availableBalance ?? freeMargin
       : freeMargin ?? primaryFromList?.freeMargin;
-    const resolvedMarginLevel = usePrimaryFromList
-      ? primaryFromList.marginLevel ?? marginLevel
+    const resolvedMarginLevel = chosenList
+      ? chosenList.marginLevel ?? marginLevel
       : marginLevel ?? primaryFromList?.marginLevel;
-    const resolvedWithdrawable = usePrimaryFromList
-      ? primaryFromList.availableBalance ?? primaryFromList.freeMargin ?? withdrawableAmount
+    const resolvedWithdrawable = chosenList
+      ? chosenList.availableBalance ?? chosenList.freeMargin ?? withdrawableAmount
       : withdrawableAmount !== undefined && withdrawableAmount >= 0
         ? withdrawableAmount
         : primaryFromList?.availableBalance;
-    const resolvedMarginReserved = usePrimaryFromList
-      ? primaryFromList.reservedMargin ?? primaryFromList.usedMargin ?? marginReserved
+    const resolvedMarginReserved = chosenList
+      ? chosenList.reservedMargin ?? chosenList.usedMargin ?? marginReserved
       : marginReserved !== undefined && marginReserved >= 0
         ? marginReserved
         : primaryFromList?.reservedMargin;

@@ -152,6 +152,11 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const fetchEpochRef = useRef(0);
   const lastUserIdRef = useRef<string | null>(null);
   const lastExternalUserIdRef = useRef<string | null>(null);
+  const wsLastSeqRef = useRef<number | null>(null);
+  const selectedSymbolRef = useRef<string>(selectedSymbol);
+  selectedSymbolRef.current = selectedSymbol;
+  const watchlistSymbolsRef = useRef<string[]>(user?.watchlistSymbols ?? []);
+  watchlistSymbolsRef.current = user?.watchlistSymbols ?? [];
 
   const clearCachedBrowserAccountState = useCallback(() => {
     try {
@@ -181,6 +186,7 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       wsRef.current = null;
     }
     wsConnectedRef.current = false;
+    wsLastSeqRef.current = null;
     setWsConnected(false);
     lastInitialMarketKeyRef.current = null;
     activeAccountIdRef.current = null;
@@ -672,37 +678,71 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     let cancelled = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
+    const sendActiveSubscriptions = (ws: WebSocket | null) => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const merged = Array.from(
+        new Set([selectedSymbolRef.current, ...watchlistSymbolsRef.current].filter(Boolean))
+      );
+      if (merged.length > 0) {
+        try {
+          ws.send(JSON.stringify({ type: 'subscribe', symbols: merged }));
+        } catch {
+          // ignore transient send error
+        }
+      }
+    };
+
     const connectWs = () => {
       if (cancelled) return;
+      const epochAtConnect = fetchEpochRef.current;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`;
+      const sinceParam =
+        wsLastSeqRef.current !== null ? `&sinceSeq=${encodeURIComponent(String(wsLastSeqRef.current))}` : '';
+      const wsUrl = `${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}${sinceParam}`;
       let opened = false;
       try {
         const ws = new WebSocket(wsUrl);
         wsRef.current = ws;
 
         ws.onopen = () => {
+          if (cancelled || fetchEpochRef.current !== epochAtConnect) {
+            ws.close();
+            return;
+          }
           opened = true;
           wsFailuresRef.current = 0;
           wsConnectedRef.current = true;
           setWsConnected(true);
+          sendActiveSubscriptions(ws);
         };
 
         ws.onmessage = (ev) => {
+          if (cancelled || fetchEpochRef.current !== epochAtConnect) return;
           try {
             const msg = JSON.parse(ev.data as string);
+            if (typeof msg.seq === 'number' && Number.isFinite(msg.seq)) {
+              if (wsLastSeqRef.current === null || msg.seq > wsLastSeqRef.current) {
+                wsLastSeqRef.current = msg.seq;
+              }
+            }
             if (msg.type === 'init') {
               if (Array.isArray(msg.quotes)) {
-                const map: Record<string, LiveQuoteClient> = {};
-                for (const q of msg.quotes) map[q.symbol] = q;
-                setQuotes(map);
+                setQuotes((prev) => {
+                  const map: Record<string, LiveQuoteClient> = { ...prev };
+                  for (const q of msg.quotes) map[q.symbol] = q;
+                  return map;
+                });
               }
               if (msg.accountClassificationVisibility) {
                 setAccountVisibilityMode(msg.accountClassificationVisibility);
               }
             } else if (msg.type === 'tick' && msg.quote) {
               setQuotes((prev) => ({ ...prev, [msg.quote.symbol]: msg.quote }));
-            } else if (msg.type === 'trade:update' || msg.type === 'ea:update') {
+            } else if (
+              msg.type === 'trade:update' ||
+              msg.type === 'ea:update' ||
+              msg.type === 'trade:resync_required'
+            ) {
               void refreshTradingState();
               void refreshAccounts();
             } else if (msg.type === 'account:equity') {
@@ -731,7 +771,7 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         ws.onclose = () => {
           wsConnectedRef.current = false;
           setWsConnected(false);
-          if (!cancelled) {
+          if (!cancelled && fetchEpochRef.current === epochAtConnect) {
             if (!opened) {
               wsFailuresRef.current += 1;
               // Serverless deployments (e.g. Vercel) do not terminate WebSockets; stop retrying after 3 failed handshakes
@@ -739,8 +779,9 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 return;
               }
             }
-            const delay = Math.min(60_000, Math.round(3000 * 2 ** Math.min(4, wsFailuresRef.current)));
-            reconnectTimer = setTimeout(connectWs, delay);
+            const base = Math.min(60_000, Math.round(2500 * 2 ** Math.min(4, wsFailuresRef.current)));
+            const jitter = Math.floor(Math.random() * Math.max(250, Math.round(base * 0.2)));
+            reconnectTimer = setTimeout(connectWs, Math.min(60_000, base + jitter));
           }
         };
 
@@ -774,6 +815,22 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
     };
   }, [token, loadMarketQuotesOnly, refreshTradingState, refreshAccounts, refreshBrokers]);
+
+  // Keep WS symbol subscription synchronized with the actively viewed symbol & watchlist
+  useEffect(() => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const merged = Array.from(
+      new Set([selectedSymbol, ...(user?.watchlistSymbols ?? [])].filter(Boolean))
+    );
+    if (merged.length > 0) {
+      try {
+        ws.send(JSON.stringify({ type: 'subscribe', symbols: merged }));
+      } catch {
+        // ignore transient send error
+      }
+    }
+  }, [selectedSymbol, user?.watchlistSymbols, wsConnected]);
 
   useEffect(() => {
     if (!token || !activeAccount || activeAccount.connectionStatus !== 'connecting') {
