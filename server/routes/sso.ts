@@ -22,12 +22,45 @@ import {
 } from '../services/oauthHelpers.ts';
 import { resolveSsoConfig } from '../services/configValidation.ts';
 import { generateId, hashPassword, signToken, verifyToken } from '../services/crypto.ts';
-import { store } from '../services/store.ts';
+import { AccountOwnershipMismatchError, store } from '../services/store.ts';
 import { tradeDerivClient, type AuthoritativeCfdAccountSnapshot } from '../services/tradeDerivClient.ts';
 import { tradeDerivWsClient } from '../services/tradeDerivWsClient.ts';
 import { tradeDerivCfdAdapter } from '../brokers/tradeDerivCfdAdapter.ts';
 
 export const ssoRouter = Router();
+
+/**
+ * Revokes any pre-existing oauth_session cookie in the DB, stops the prior user's
+ * TradeDeriv WS stream when switching users, and clears old session/handoff cookies
+ * before issuing a fresh session for the incoming user.
+ */
+export async function revokePreviousSessionAndClearCookies(
+  req: Request,
+  res: Response,
+  incomingExternalUserId?: string | null
+): Promise<boolean> {
+  const cookies = parseCookies(req.headers.cookie);
+  const existingToken = cookies[OAUTH_SESSION_COOKIE];
+  if (existingToken) {
+    const payload = verifyToken(existingToken);
+    if (payload?.jti) {
+      await store.revokeSession(payload.jti).catch(() => {});
+    }
+    if (payload?.sub) {
+      const prevUser = await store.getUserById(payload.sub).catch(() => undefined);
+      if (
+        prevUser?.externalUserId &&
+        prevUser.externalUserId !== (incomingExternalUserId ?? null)
+      ) {
+        tradeDerivWsClient.stopUserStream(prevUser.externalUserId);
+      }
+    }
+  }
+  if (cookies.metat5_sso_handoff) {
+    clearCookie(res, 'metat5_sso_handoff', '/', isSecureRequest(req), req);
+  }
+  return Boolean(existingToken);
+}
 
 export type SsoProviderId = 'trade_deriv_oidc';
 
@@ -427,10 +460,11 @@ export async function provisionSsoUserAndSession(params: {
     if (byEmail) {
       if (
         byEmail.externalUserId &&
-        (byEmail.authProvider === 'trade_deriv_oidc' || byEmail.authProvider === 'trade_deriv') &&
         byEmail.externalUserId !== identity.externalUserId
       ) {
-        throw new Error('This email address is already linked to a different DERIV SVG LLC identity.');
+        throw new AccountOwnershipMismatchError(
+          'This email address is already linked to a different DERIV SVG LLC identity.'
+        );
       }
       user =
         (await store.updateUser(byEmail.id, {
@@ -440,6 +474,10 @@ export async function provisionSsoUserAndSession(params: {
           ssoLinkedAt: now,
         })) ?? byEmail;
     }
+  } else if (user.externalUserId && user.externalUserId !== identity.externalUserId) {
+    throw new AccountOwnershipMismatchError(
+      'Matched user profile is already linked to a different DERIV SVG LLC identity.'
+    );
   }
 
   if (!user) {
@@ -892,6 +930,7 @@ ssoRouter.post('/exchange', async (req: Request, res: Response) => {
   }
 
   try {
+    await revokePreviousSessionAndClearCookies(req, res, redeemed.identity.externalUserId);
     const { token, user, cfdAccount } = await provisionSsoUserAndSession({
       identity: redeemed.identity,
       ipAddress: req.ip ?? null,
@@ -923,6 +962,13 @@ ssoRouter.post('/exchange', async (req: Request, res: Response) => {
       officialDerivTradingEnabled: false,
     });
   } catch (err: any) {
+    if (err instanceof AccountOwnershipMismatchError || err?.code === 'ACCOUNT_OWNERSHIP_MISMATCH') {
+      res.status(403).json({
+        error: err?.message || 'Account ownership mismatch.',
+        code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+      });
+      return;
+    }
     res.status(403).json({ error: err?.message || 'SSO login rejected.' });
   }
 });
@@ -1036,6 +1082,7 @@ ssoRouter.post('/redeem', async (req: Request, res: Response) => {
   }
 
   try {
+    await revokePreviousSessionAndClearCookies(req, res, redeemed.identity.externalUserId);
     const { token, user, cfdAccount } = await provisionSsoUserAndSession({
       identity: redeemed.identity,
       ipAddress: req.ip ?? null,
@@ -1067,6 +1114,13 @@ ssoRouter.post('/redeem', async (req: Request, res: Response) => {
       officialDerivTradingEnabled: false,
     });
   } catch (err: any) {
+    if (err instanceof AccountOwnershipMismatchError || err?.code === 'ACCOUNT_OWNERSHIP_MISMATCH') {
+      res.status(403).json({
+        error: err?.message || 'Account ownership mismatch.',
+        code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+      });
+      return;
+    }
     res.status(403).json({ error: err?.message || 'SSO login rejected.' });
   }
 });
@@ -1129,6 +1183,7 @@ ssoRouter.get('/handoff', async (req: Request, res: Response) => {
   };
 
   try {
+    await revokePreviousSessionAndClearCookies(req, res, identityWithHints.externalUserId);
     const { token, cfdAccount } = await provisionSsoUserAndSession({
       identity: identityWithHints,
       ipAddress: req.ip ?? null,
@@ -1219,6 +1274,7 @@ export async function handleOAuthCallback(req: Request, res: Response): Promise<
       redirectUri,
       codeVerifier: stateCheck.codeVerifier,
     });
+    await revokePreviousSessionAndClearCookies(req, res, identity.externalUserId);
     const { token } = await provisionSsoUserAndSession({
       identity,
       ipAddress: req.ip ?? null,
@@ -1237,7 +1293,9 @@ export async function handleOAuthCallback(req: Request, res: Response): Promise<
     res.status(200).send(renderOAuthCallbackHtml({ ok: true, provider: identity.provider }));
   } catch (err: any) {
     console.error('[SSO Callback] Error:', err?.message || err);
-    res.status(400).send(
+    const isOwnershipErr =
+      err instanceof AccountOwnershipMismatchError || err?.code === 'ACCOUNT_OWNERSHIP_MISMATCH';
+    res.status(isOwnershipErr ? 403 : 400).send(
       renderOAuthCallbackHtml({
         ok: false,
         error: err?.message ? String(err.message).slice(0, 140) : 'Unable to complete sign-in.',

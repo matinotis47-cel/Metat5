@@ -203,14 +203,27 @@ const modifyPositionSchema = z.object({
 tradingRouter.get('/overview', requireAuth, async (req: AuthenticatedRequest, res) => {
   await marketData.ensureFreshQuotes();
   const userId = req.auth!.sub;
-  const requestedAccId = typeof req.query.accountId === 'string' ? req.query.accountId : null;
+  const requestedAccId = typeof req.query.accountId === 'string' ? req.query.accountId.trim() : null;
+  if (requestedAccId) {
+    const requestedAcc = await store.getAccountById(requestedAccId);
+    if (requestedAcc && requestedAcc.userId !== userId) {
+      res.status(403).json({
+        error: 'Account does not belong to the authenticated user.',
+        code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+      });
+      return;
+    }
+    if (!requestedAcc) {
+      res.status(404).json({ error: 'Trading account not found' });
+      return;
+    }
+  }
   const userAccounts = await store.listAccountsByUser(userId);
   const adminSettings = await store.getAdminSettings();
 
-  let active =
-    (requestedAccId ? userAccounts.find((a) => a.id === requestedAccId) : undefined) ??
-    userAccounts.find((a) => a.isSelected) ??
-    userAccounts[0];
+  let active = requestedAccId
+    ? userAccounts.find((a) => a.id === requestedAccId)
+    : (userAccounts.find((a) => a.isSelected) ?? userAccounts[0]);
 
   if (!active) {
     const notifications = await store.listNotifications(userId);
@@ -227,13 +240,20 @@ tradingRouter.get('/overview', requireAuth, async (req: AuthenticatedRequest, re
   }
 
   let hydratedAccounts = userAccounts;
-  const userRecord =
-    active.tradeDerivUserId || active.adapterType !== 'trade_deriv_cfd'
-      ? null
-      : await store.getUserById(userId);
+  const userRecord = await store.getUserById(userId);
+  if (
+    active.tradeDerivUserId &&
+    userRecord?.externalUserId &&
+    active.tradeDerivUserId !== userRecord.externalUserId
+  ) {
+    res.status(403).json({
+      error: 'Account identity does not match the authenticated DERIV SVG LLC user.',
+      code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+    });
+    return;
+  }
   const resolvedExtUserId =
     active.tradeDerivUserId ??
-    userAccounts.find((a) => a.tradeDerivUserId)?.tradeDerivUserId ??
     userRecord?.externalUserId ??
     null;
 
@@ -262,7 +282,8 @@ tradingRouter.get('/overview', requireAuth, async (req: AuthenticatedRequest, re
           reconciliationStatus: 'reconciled',
         });
         hydratedAccounts = await store.listAccountsByUser(userId);
-        const refreshedActive = hydratedAccounts.find((a) => a.id === active.id);
+        const currentActiveId = active.id;
+        const refreshedActive = hydratedAccounts.find((a) => a.id === currentActiveId);
         const activeIsStalePlaceholder =
           !requestedAccId &&
           (!refreshedActive ||
@@ -327,8 +348,15 @@ tradingRouter.post(
       const canonicalSymbol = marketData.resolveSymbol(body.symbol) ?? body.symbol.toUpperCase();
       const account = await store.getAccountById(body.accountId);
       activeOrderAccount = account;
-      if (!account || account.userId !== req.auth!.sub) {
+      if (!account) {
         res.status(404).json({ error: 'Trading account not found' });
+        return;
+      }
+      if (account.userId !== req.auth!.sub) {
+        res.status(403).json({
+          error: 'Account does not belong to the authenticated user.',
+          code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+        });
         return;
       }
       if (!account.isActive || account.connectionStatus === 'disconnected') {
@@ -399,13 +427,23 @@ tradingRouter.patch(
   async (req: AuthenticatedRequest, res) => {
     try {
       const position = await store.getPositionById(req.params.id);
-      if (!position || position.userId !== req.auth!.sub) {
+      if (!position) {
         res.status(404).json({ error: 'Open position not found' });
         return;
       }
+      if (position.userId !== req.auth!.sub) {
+        res.status(403).json({
+          error: 'Position does not belong to the authenticated user.',
+          code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+        });
+        return;
+      }
       const account = await store.getAccountById(position.accountId);
-      if (!account) {
-        res.status(404).json({ error: 'Account not found' });
+      if (!account || account.userId !== req.auth!.sub) {
+        res.status(403).json({
+          error: 'Account does not belong to the authenticated user.',
+          code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+        });
         return;
       }
       const { stopLoss, takeProfit, idempotencyKey } = req.body as z.infer<typeof modifyPositionSchema>;
@@ -438,13 +476,23 @@ tradingRouter.post('/positions/:id/close', requireAuth, async (req: Authenticate
   try {
     await marketData.ensureFreshQuotes();
     const position = await store.getPositionById(req.params.id);
-    if (!position || position.userId !== req.auth!.sub) {
+    if (!position) {
       res.status(404).json({ error: 'Open position not found' });
       return;
     }
+    if (position.userId !== req.auth!.sub) {
+      res.status(403).json({
+        error: 'Position does not belong to the authenticated user.',
+        code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+      });
+      return;
+    }
     const account = await store.getAccountById(position.accountId);
-    if (!account) {
-      res.status(404).json({ error: 'Account not found' });
+    if (!account || account.userId !== req.auth!.sub) {
+      res.status(403).json({
+        error: 'Account does not belong to the authenticated user.',
+        code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+      });
       return;
     }
     const requestedVolume =
@@ -495,8 +543,15 @@ tradingRouter.post('/positions/:id/close', requireAuth, async (req: Authenticate
 tradingRouter.delete('/orders/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const order = await store.getOrderById(req.params.id);
-    if (!order || order.userId !== req.auth!.sub) {
+    if (!order) {
       res.status(404).json({ error: 'Order not found' });
+      return;
+    }
+    if (order.userId !== req.auth!.sub) {
+      res.status(403).json({
+        error: 'Order does not belong to the authenticated user.',
+        code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+      });
       return;
     }
     if (order.status !== 'pending') {
@@ -504,8 +559,11 @@ tradingRouter.delete('/orders/:id', requireAuth, async (req: AuthenticatedReques
       return;
     }
     const account = await store.getAccountById(order.accountId);
-    if (!account) {
-      res.status(404).json({ error: 'Account not found' });
+    if (!account || account.userId !== req.auth!.sub) {
+      res.status(403).json({
+        error: 'Account does not belong to the authenticated user.',
+        code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+      });
       return;
     }
     const headerIdem = String(req.headers['x-idempotency-key'] || '').trim();
@@ -690,12 +748,26 @@ tradingRouter.get('/transfers/context', requireAuth, async (req: AuthenticatedRe
     const userId = req.auth!.sub;
     const requestedAccId = typeof req.query.accountId === 'string' ? req.query.accountId.trim() : '';
     const userAccounts = await store.listAccountsByUser(userId);
-    const active =
-      (requestedAccId ? userAccounts.find((a) => a.id === requestedAccId) : undefined) ??
-      userAccounts.find((a) => a.isSelected && a.adapterType === 'trade_deriv_cfd') ??
-      userAccounts.find((a) => a.adapterType === 'trade_deriv_cfd') ??
-      userAccounts.find((a) => a.isSelected) ??
-      userAccounts[0];
+    if (requestedAccId) {
+      const existingRequested = await store.getAccountById(requestedAccId);
+      if (existingRequested && existingRequested.userId !== userId) {
+        res.status(403).json({
+          error: 'Account does not belong to the authenticated user.',
+          code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+        });
+        return;
+      }
+      if (!existingRequested) {
+        res.status(404).json({ error: 'Trading account not found' });
+        return;
+      }
+    }
+    const active = requestedAccId
+      ? userAccounts.find((a) => a.id === requestedAccId)
+      : (userAccounts.find((a) => a.isSelected && a.adapterType === 'trade_deriv_cfd') ??
+         userAccounts.find((a) => a.adapterType === 'trade_deriv_cfd') ??
+         userAccounts.find((a) => a.isSelected) ??
+         userAccounts[0]);
 
     if (!active) {
       res.json({
@@ -730,6 +802,7 @@ tradingRouter.get('/transfers/context', requireAuth, async (req: AuthenticatedRe
               ? resolved.snapshot.walletBalance
               : null;
           const synced = await store.syncTradeDerivAccountSnapshot({
+            userId,
             accountId: active.id,
             externalUserId,
             metat5AccountRef: resolved.metat5AccountRef,
@@ -990,6 +1063,7 @@ tradingRouter.post(
 
       // Persist newly resolved authoritative refs before calling transfer endpoint
       await store.syncTradeDerivAccountSnapshot({
+        userId,
         accountId: cfdAccount.id,
         externalUserId,
         metat5AccountRef: refRes.metat5AccountRef,
@@ -1117,6 +1191,7 @@ tradingRouter.post(
             ? refreshedRemote.snapshot.walletBalance
             : null;
         const synced = await store.syncTradeDerivAccountSnapshot({
+          userId,
           accountId: cfdAccount.id,
           externalUserId,
           metat5AccountRef: refreshedRemote.snapshot.metat5AccountRef ?? refRes.metat5AccountRef,

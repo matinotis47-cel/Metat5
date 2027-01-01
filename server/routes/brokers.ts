@@ -6,7 +6,7 @@ import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.ts';
 import { validateBody } from '../middleware/validate.ts';
 import { encryptCredentials, generateTicketNumber } from '../services/crypto.ts';
 import { marketData } from '../services/marketData.ts';
-import { store } from '../services/store.ts';
+import { AccountOwnershipMismatchError, store } from '../services/store.ts';
 import { tradeDerivClient } from '../services/tradeDerivClient.ts';
 
 export const brokersRouter = Router();
@@ -148,6 +148,25 @@ brokersRouter.post(
 
       const accountNumber = connResult.accountNumber || initialAccountNumber;
       const accountName = body.accountName?.trim() || `${broker.name} (${accountNumber})`;
+
+      if (connResult.externalAccountRef) {
+        const globalRefOwner = await store.findAccountByExternalAccountRef(connResult.externalAccountRef);
+        if (globalRefOwner && globalRefOwner.userId !== userId) {
+          res.status(403).json({
+            error: 'This external account reference is already linked to a different user.',
+            code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+          });
+          return;
+        }
+        const globalMetat5Owner = await store.findAccountByMetat5Ref(connResult.externalAccountRef);
+        if (globalMetat5Owner && globalMetat5Owner.userId !== userId) {
+          res.status(403).json({
+            error: 'This account reference is already linked to a different user.',
+            code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+          });
+          return;
+        }
+      }
 
       const existingLocal = userAccounts.find(
         (a) =>
@@ -417,11 +436,29 @@ brokersRouter.post(
 brokersRouter.post('/accounts/:id/sync', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const account = await store.getAccountById(req.params.id);
-    if (!account || account.userId !== req.auth!.sub) {
+    if (!account) {
       res.status(404).json({ error: 'Trading account not found' });
       return;
     }
+    if (account.userId !== req.auth!.sub) {
+      res.status(403).json({
+        error: 'Account does not belong to the authenticated user.',
+        code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+      });
+      return;
+    }
     const owner = await store.getUserById(req.auth!.sub);
+    if (
+      account.tradeDerivUserId &&
+      owner?.externalUserId &&
+      account.tradeDerivUserId !== owner.externalUserId
+    ) {
+      res.status(403).json({
+        error: 'Account identity does not match the authenticated DERIV SVG LLC user.',
+        code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+      });
+      return;
+    }
     const resolvedExtUserId =
       account.tradeDerivUserId ?? owner?.externalUserId ?? null;
     let hydratedAccountsCount = 0;
@@ -573,14 +610,28 @@ brokersRouter.post('/accounts/:id/sync', requireAuth, async (req: AuthenticatedR
       },
     });
   } catch (err: any) {
+    if (err instanceof AccountOwnershipMismatchError || err?.code === 'ACCOUNT_OWNERSHIP_MISMATCH') {
+      res.status(403).json({
+        error: err?.message || 'Account ownership mismatch.',
+        code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+      });
+      return;
+    }
     res.status(400).json({ error: err?.message || 'Failed to synchronize trading account.' });
   }
 });
 
 brokersRouter.post('/accounts/:id/select', requireAuth, async (req: AuthenticatedRequest, res) => {
   const account = await store.getAccountById(req.params.id);
-  if (!account || account.userId !== req.auth!.sub) {
+  if (!account) {
     res.status(404).json({ error: 'Trading account not found' });
+    return;
+  }
+  if (account.userId !== req.auth!.sub) {
+    res.status(403).json({
+      error: 'Account does not belong to the authenticated user.',
+      code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+    });
     return;
   }
   const selected = await store.selectAccount(req.auth!.sub, account.id);
@@ -601,8 +652,15 @@ brokersRouter.post('/accounts/:id/select', requireAuth, async (req: Authenticate
 
 brokersRouter.delete('/accounts/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
   const account = await store.getAccountById(req.params.id);
-  if (!account || account.userId !== req.auth!.sub) {
+  if (!account) {
     res.status(404).json({ error: 'Trading account not found' });
+    return;
+  }
+  if (account.userId !== req.auth!.sub) {
+    res.status(403).json({
+      error: 'Account does not belong to the authenticated user.',
+      code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+    });
     return;
   }
   await store.deleteAccount(account.id);

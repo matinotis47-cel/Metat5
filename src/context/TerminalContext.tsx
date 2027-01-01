@@ -149,6 +149,53 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const lastQuotesTapAtRef = useRef(0);
   const activeAccountIdRef = useRef<string | null>(null);
   activeAccountIdRef.current = activeAccount?.id ?? null;
+  const fetchEpochRef = useRef(0);
+  const lastUserIdRef = useRef<string | null>(null);
+  const lastExternalUserIdRef = useRef<string | null>(null);
+
+  const clearCachedBrowserAccountState = useCallback(() => {
+    try {
+      const shouldClearKey = (key: string) =>
+        /(selected.?account|active.?account|account.?id|accounts|balance|equity|margin|position|order|history|terminal|metat5.?cache|mt5.?cache)/i.test(
+          key
+        ) &&
+        !key.startsWith('mt5_terms_accepted_v1:') &&
+        !key.startsWith('metat5:eula:');
+      for (const storage of [window.localStorage, window.sessionStorage]) {
+        const toRemove: string[] = [];
+        for (let i = 0; i < storage.length; i++) {
+          const k = storage.key(i);
+          if (k && shouldClearKey(k)) toRemove.push(k);
+        }
+        for (const k of toRemove) storage.removeItem(k);
+      }
+    } catch {
+      // Ignore storage access errors in restricted WebViews
+    }
+  }, []);
+
+  const resetClientTerminalState = useCallback(() => {
+    fetchEpochRef.current += 1;
+    if (wsRef.current) {
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+    wsConnectedRef.current = false;
+    setWsConnected(false);
+    lastInitialMarketKeyRef.current = null;
+    activeAccountIdRef.current = null;
+    setAccounts([]);
+    setActiveAccount(null);
+    setSyncDiagnostics(null);
+    setSyncStale(false);
+    setPositions([]);
+    setOrders([]);
+    setHistory([]);
+    setNotifications([]);
+    setJournalLogs([]);
+    setBrokers([]);
+    clearCachedBrowserAccountState();
+  }, [clearCachedBrowserAccountState]);
 
   const resetQuotesAdminTap = useCallback(() => {
     quotesTapCountRef.current = 0;
@@ -189,6 +236,15 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               user?: UserProfile;
             };
             if (ssoData.authenticated && ssoData.token && ssoData.user) {
+              if (
+                lastUserIdRef.current &&
+                (lastUserIdRef.current !== ssoData.user.id ||
+                  lastExternalUserIdRef.current !== (ssoData.user.externalUserId ?? null))
+              ) {
+                resetClientTerminalState();
+              }
+              lastUserIdRef.current = ssoData.user.id;
+              lastExternalUserIdRef.current = ssoData.user.externalUserId ?? null;
               setToken(ssoData.token);
               setUser(ssoData.user);
               const retryHeaders = new Headers(init.headers);
@@ -205,7 +261,7 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
       return res;
     },
-    [token, adminToken]
+    [token, adminToken, resetClientTerminalState]
   );
 
   // Sync theme to document root (Pure Black default matching uploaded Android MT5 screenshots)
@@ -238,15 +294,18 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     async (overrideToken?: string) => {
       const tok = overrideToken ?? token;
       if (!tok) return;
+      const epoch = fetchEpochRef.current;
       const res = await fetch('/api/brokers/accounts', {
         credentials: 'include',
         headers: { Authorization: `Bearer ${tok}` },
       });
+      if (fetchEpochRef.current !== epoch) return;
       if (res.ok) {
         const data = (await res.json()) as {
           accounts: TradingAccountClient[];
           accountClassificationVisibility: AccountVisibilityMode;
         };
+        if (fetchEpochRef.current !== epoch) return;
         setAccounts(data.accounts);
         setAccountVisibilityMode(data.accountClassificationVisibility);
         const sel = data.accounts.find((a) => a.isSelected) ?? data.accounts[0] ?? null;
@@ -260,12 +319,15 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     async (overrideToken?: string) => {
       const tok = overrideToken ?? token;
       if (!tok) return;
+      const epoch = fetchEpochRef.current;
       const res = await fetch('/api/brokers', {
         credentials: 'include',
         headers: { Authorization: `Bearer ${tok}` },
       });
+      if (fetchEpochRef.current !== epoch) return;
       if (res.ok) {
         const data = (await res.json()) as { brokers: BrokerItem[] };
+        if (fetchEpochRef.current !== epoch) return;
         setBrokers(data.brokers);
       }
     },
@@ -276,6 +338,7 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     async (overrideToken?: string, overrideAccountId?: string) => {
       const tok = overrideToken ?? token;
       if (!tok) return;
+      const epoch = fetchEpochRef.current;
       const targetAccId = overrideAccountId ?? undefined;
       const overviewUrl = targetAccId
         ? `/api/trading/overview?accountId=${encodeURIComponent(targetAccId)}`
@@ -284,6 +347,7 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         credentials: 'include',
         headers: { Authorization: `Bearer ${tok}` },
       });
+      if (fetchEpochRef.current !== epoch) return;
       if (res.ok) {
         const data = (await res.json()) as {
           account: TradingAccountClient | null;
@@ -294,6 +358,7 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           notifications: NotificationClient[];
           journalLogs: JournalLogClient[];
         };
+        if (fetchEpochRef.current !== epoch) return;
         if (data.account) {
           const hydrated = data.account;
           setActiveAccount(hydrated);
@@ -307,6 +372,8 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               hydrated.connectionStatus === 'disconnected' ||
               hydrated.balanceSource === 'stale_cached'
           );
+        } else {
+          setActiveAccount(null);
         }
         setSyncDiagnostics(data.syncDiagnostics ?? null);
         setPositions(data.positions);
@@ -382,6 +449,14 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const loginWithToken = useCallback(
     async (newToken: string, newUser: UserProfile) => {
+      const prevUserId = lastUserIdRef.current;
+      const prevExtId = lastExternalUserIdRef.current;
+      const nextExtId = newUser.externalUserId ?? null;
+      if (prevUserId !== newUser.id || prevExtId !== nextExtId) {
+        resetClientTerminalState();
+      }
+      lastUserIdRef.current = newUser.id;
+      lastExternalUserIdRef.current = nextExtId;
       setToken(newToken);
       setUser(newUser);
       if (newUser.watchlistSymbols && newUser.watchlistSymbols.length > 0) {
@@ -389,13 +464,13 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
       lastInitialMarketKeyRef.current = `${newToken}:initial`;
       await Promise.all([
-        loadMarketInitial(newToken),
+        loadMarketInitial(newToken, null),
         refreshBrokers(newToken),
         refreshAccounts(newToken),
         refreshTradingState(newToken),
       ]);
     },
-    [loadMarketInitial, refreshBrokers, refreshAccounts, refreshTradingState]
+    [resetClientTerminalState, loadMarketInitial, refreshBrokers, refreshAccounts, refreshTradingState]
   );
 
   const logout = useCallback(async () => {
@@ -403,24 +478,16 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
     }
     await fetch('/api/auth/sso/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
-    if (wsRef.current) {
-      wsRef.current.close();
-      wsRef.current = null;
-    }
+    resetClientTerminalState();
+    lastUserIdRef.current = null;
+    lastExternalUserIdRef.current = null;
     setToken(null);
     setAdminToken(null);
     setAdminProfile(null);
     setAdminDashboardOpen(false);
     setUser(null);
-    setAccounts([]);
-    setActiveAccount(null);
-    setPositions([]);
-    setOrders([]);
-    setHistory([]);
-    setNotifications([]);
-    setJournalLogs([]);
     setSsoHandoffActive(false);
-  }, [token, apiFetch]);
+  }, [token, apiFetch, resetClientTerminalState]);
 
   // Silent SSO hydration: handles incoming ?sso_code=&state= (or ?ticket= / ?assertion=)
   // and strips sensitive parameters from browser URL immediately (zero UI changes).
@@ -490,6 +557,7 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const cleaned = `${url.pathname}${url.search}${url.hash}` || '/';
         window.history.replaceState({}, document.title, cleaned);
 
+        resetClientTerminalState();
         const endpoint = ssoCode ? '/api/auth/sso/redeem' : '/api/auth/sso/exchange';
         const body = ssoCode ? { sso_code: ssoCode, state: state || undefined } : { assertion: ticket };
         const res = await fetch(endpoint, {
@@ -516,7 +584,14 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
     };
 
-    if (!token && !ssoHydratedRef.current) {
+    const currentUrl = new URL(window.location.href);
+    const hasIncomingSsoParam = Boolean(
+      currentUrl.searchParams.get('sso_code')?.trim() ||
+        currentUrl.searchParams.get('ticket')?.trim() ||
+        currentUrl.searchParams.get('assertion')?.trim()
+    );
+
+    if (hasIncomingSsoParam || (!token && !ssoHydratedRef.current)) {
       void hydrateFromIncomingSsoParams();
     } else if (token) {
       setAuthHydrating(false);
@@ -533,7 +608,7 @@ export const TerminalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       cancelled = true;
       window.removeEventListener('message', onMessage);
     };
-  }, [token, loginWithToken]);
+  }, [token, loginWithToken, resetClientTerminalState]);
 
   const setAdminSession = useCallback(
     (

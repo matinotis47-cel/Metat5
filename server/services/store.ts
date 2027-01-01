@@ -53,6 +53,15 @@ import { getKnownBrokers, getKnownServers } from '../brokers/catalog.ts';
 import { generateId } from './crypto.ts';
 import { XMT_SCALPER_META } from './eaBinary.ts';
 
+export class AccountOwnershipMismatchError extends Error {
+  readonly status = 403;
+  readonly code = 'ACCOUNT_OWNERSHIP_MISMATCH';
+  constructor(message = 'Account ownership mismatch: this account belongs to a different user.') {
+    super(message);
+    this.name = 'AccountOwnershipMismatchError';
+  }
+}
+
 interface StoreState {
   roles: RoleRecord[];
   permissions: Array<{ code: string; description: string }>;
@@ -1971,12 +1980,23 @@ class UnifiedStore {
   async selectAccount(userId: string, accountId: string): Promise<TradingAccountRecord | undefined> {
     this.invalidateCache('account:');
     if (this.pool) {
+      const checkRes = await this.pool.query(
+        'SELECT id, user_id FROM trading_accounts WHERE id = $1',
+        [accountId]
+      );
+      if (!checkRes.rows[0] || checkRes.rows[0].user_id !== userId) {
+        return undefined;
+      }
       await this.pool.query('UPDATE trading_accounts SET is_selected = FALSE WHERE user_id = $1', [userId]);
       await this.pool.query(
         'UPDATE trading_accounts SET is_selected = TRUE, updated_at = NOW() WHERE id = $1 AND user_id = $2',
         [accountId, userId]
       );
       return this.getAccountById(accountId);
+    }
+    const target = this.state.accounts.find((a) => a.id === accountId && a.userId === userId);
+    if (!target) {
+      return undefined;
     }
     let selected: TradingAccountRecord | undefined;
     for (const acc of this.state.accounts) {
@@ -3442,6 +3462,125 @@ class UnifiedStore {
     return { broker, server };
   }
 
+  async findAccountByMetat5Ref(metat5AccountRef: string): Promise<TradingAccountRecord | undefined> {
+    const clean = metat5AccountRef.trim();
+    if (!clean) return undefined;
+    if (this.pool) {
+      const res = await this.pool.query(
+        `SELECT ta.*, bp.name AS broker_name, bp.company AS broker_company, bp.adapter_type, bs.server_name, bs.region AS bs_server_region
+         FROM trading_accounts ta
+         JOIN broker_providers bp ON ta.broker_id = bp.id
+         JOIN broker_servers bs ON ta.server_id = bs.id
+         WHERE ta.metat5_account_ref = $1
+         LIMIT 1`,
+        [clean]
+      );
+      return res.rows[0] ? this.mapPgAccount(res.rows[0]) : undefined;
+    }
+    const found = this.state.accounts.find((a) => a.metat5AccountRef === clean);
+    return found ? this.enrichFallbackAccount(found) : undefined;
+  }
+
+  async findAccountByCfdAccountId(cfdAccountId: string): Promise<TradingAccountRecord | undefined> {
+    const clean = cfdAccountId.trim();
+    if (!clean) return undefined;
+    if (this.pool) {
+      const res = await this.pool.query(
+        `SELECT ta.*, bp.name AS broker_name, bp.company AS broker_company, bp.adapter_type, bs.server_name, bs.region AS bs_server_region
+         FROM trading_accounts ta
+         JOIN broker_providers bp ON ta.broker_id = bp.id
+         JOIN broker_servers bs ON ta.server_id = bs.id
+         WHERE ta.cfd_account_id = $1
+         LIMIT 1`,
+        [clean]
+      );
+      return res.rows[0] ? this.mapPgAccount(res.rows[0]) : undefined;
+    }
+    const found = this.state.accounts.find((a) => a.cfdAccountId === clean);
+    return found ? this.enrichFallbackAccount(found) : undefined;
+  }
+
+  async findAccountByExternalAccountRef(externalAccountRef: string): Promise<TradingAccountRecord | undefined> {
+    const clean = externalAccountRef.trim();
+    if (!clean) return undefined;
+    if (this.pool) {
+      const res = await this.pool.query(
+        `SELECT ta.*, bp.name AS broker_name, bp.company AS broker_company, bp.adapter_type, bs.server_name, bs.region AS bs_server_region
+         FROM trading_accounts ta
+         JOIN broker_providers bp ON ta.broker_id = bp.id
+         JOIN broker_servers bs ON ta.server_id = bs.id
+         WHERE ta.external_account_ref = $1
+         LIMIT 1`,
+        [clean]
+      );
+      return res.rows[0] ? this.mapPgAccount(res.rows[0]) : undefined;
+    }
+    const found = this.state.accounts.find((a) => a.externalAccountRef === clean);
+    return found ? this.enrichFallbackAccount(found) : undefined;
+  }
+
+  async getTradeDerivCfdLinkByMetat5Ref(metat5AccountRef: string): Promise<TradeDerivCfdLinkRecord | undefined> {
+    const clean = metat5AccountRef.trim();
+    if (!clean) return undefined;
+    if (this.pool) {
+      const res = await this.pool.query(
+        'SELECT * FROM trade_deriv_cfd_links WHERE metat5_account_ref = $1 LIMIT 1',
+        [clean]
+      );
+      return res.rows[0] ? this.mapPgTradeDerivLink(res.rows[0]) : undefined;
+    }
+    return this.state.tradeDerivCfdLinks.find((l) => l.metat5AccountRef === clean);
+  }
+
+  private async assertTradeDerivAccountOwnership(params: {
+    userId: string;
+    externalUserId: string;
+    metat5AccountRef?: string | null;
+    cfdAccountId?: string | null;
+    excludeAccountId?: string | null;
+  }): Promise<void> {
+    const cleanRef = (params.metat5AccountRef || '').trim();
+    const cleanCfdId = (params.cfdAccountId || '').trim();
+
+    if (cleanRef) {
+      const ownerByRef = await this.findAccountByMetat5Ref(cleanRef);
+      if (
+        ownerByRef &&
+        ownerByRef.id !== params.excludeAccountId &&
+        (ownerByRef.userId !== params.userId ||
+          (ownerByRef.tradeDerivUserId && ownerByRef.tradeDerivUserId !== params.externalUserId))
+      ) {
+        throw new AccountOwnershipMismatchError(
+          `Account reference ${cleanRef} is already linked to a different user.`
+        );
+      }
+      const linkByRef = await this.getTradeDerivCfdLinkByMetat5Ref(cleanRef);
+      if (
+        linkByRef &&
+        linkByRef.accountId !== params.excludeAccountId &&
+        (linkByRef.userId !== params.userId || linkByRef.externalUserId !== params.externalUserId)
+      ) {
+        throw new AccountOwnershipMismatchError(
+          `Account reference ${cleanRef} is already bound to a different user.`
+        );
+      }
+    }
+
+    if (cleanCfdId) {
+      const ownerByCfd = await this.findAccountByCfdAccountId(cleanCfdId);
+      if (
+        ownerByCfd &&
+        ownerByCfd.id !== params.excludeAccountId &&
+        (ownerByCfd.userId !== params.userId ||
+          (ownerByCfd.tradeDerivUserId && ownerByCfd.tradeDerivUserId !== params.externalUserId))
+      ) {
+        throw new AccountOwnershipMismatchError(
+          `CFD account ID ${cleanCfdId} is already linked to a different user.`
+        );
+      }
+    }
+  }
+
   async getTradeDerivCfdLinkByExternalUserId(externalUserId: string): Promise<TradeDerivCfdLinkRecord | undefined> {
     if (this.pool) {
       const res = await this.pool.query(
@@ -3515,6 +3654,7 @@ class UnifiedStore {
     const userAccounts = await this.listAccountsByUser(params.userId);
     const eligible = userAccounts.filter(
       (a) =>
+        a.userId === params.userId &&
         (!a.tradeDerivUserId || a.tradeDerivUserId === params.externalUserId) &&
         (a.adapterType === 'trade_deriv_cfd' ||
           a.brokerName.toLowerCase().includes('deriv') ||
@@ -3525,16 +3665,33 @@ class UnifiedStore {
       if (exactRef) return exactRef;
     }
     if (params.cfdAccountId) {
-      const exactCfd = eligible.find((a) => a.cfdAccountId === params.cfdAccountId);
+      const exactCfd = eligible.find(
+        (a) =>
+          a.cfdAccountId === params.cfdAccountId &&
+          (!params.metat5AccountRef || !a.metat5AccountRef || a.metat5AccountRef === params.metat5AccountRef)
+      );
       if (exactCfd) return exactCfd;
     }
     if (params.accountNumber) {
-      const exactNum = eligible.find((a) => a.accountNumber === params.accountNumber);
+      const exactNum = eligible.find(
+        (a) =>
+          a.accountNumber === params.accountNumber &&
+          (!params.metat5AccountRef || !a.metat5AccountRef || a.metat5AccountRef === params.metat5AccountRef) &&
+          (!params.cfdAccountId || !a.cfdAccountId || a.cfdAccountId === params.cfdAccountId)
+      );
       if (exactNum) return exactNum;
+    }
+    if (params.metat5AccountRef) {
+      return eligible.find(
+        (a) =>
+          a.adapterType === 'trade_deriv_cfd' &&
+          !a.metat5AccountRef &&
+          (!a.tradeDerivUserId || a.tradeDerivUserId === params.externalUserId)
+      );
     }
     return (
       eligible.find((a) => a.tradeDerivUserId === params.externalUserId) ??
-      eligible.find((a) => a.adapterType === 'trade_deriv_cfd') ??
+      eligible.find((a) => a.adapterType === 'trade_deriv_cfd' && !a.metat5AccountRef) ??
       undefined
     );
   }
@@ -3544,6 +3701,21 @@ class UnifiedStore {
     if (this.pool) {
       const existingByAcc = await this.getTradeDerivCfdLinkByAccountId(link.accountId);
       const existingByExt = await this.getTradeDerivCfdLinkByExternalUserId(link.externalUserId);
+      const existingByRef = link.metat5AccountRef
+        ? await this.getTradeDerivCfdLinkByMetat5Ref(link.metat5AccountRef)
+        : undefined;
+      for (const candidate of [existingByAcc, existingByExt, existingByRef]) {
+        if (candidate && candidate.userId !== link.userId) {
+          throw new AccountOwnershipMismatchError(
+            'Cannot link DERIV SVG LLC account: existing link belongs to a different user.'
+          );
+        }
+        if (candidate && candidate.externalUserId !== link.externalUserId) {
+          throw new AccountOwnershipMismatchError(
+            'Cannot link DERIV SVG LLC account: existing link belongs to a different external identity.'
+          );
+        }
+      }
       const existing = existingByExt ?? existingByAcc;
       if (existing) {
         const res = await this.pool.query(
@@ -3634,6 +3806,19 @@ class UnifiedStore {
       return saved ?? link;
     }
 
+    const memConflicts = this.state.tradeDerivCfdLinks.filter(
+      (l) =>
+        l.externalUserId === link.externalUserId ||
+        l.accountId === link.accountId ||
+        (link.metat5AccountRef && l.metat5AccountRef === link.metat5AccountRef)
+    );
+    for (const conflict of memConflicts) {
+      if (conflict.userId !== link.userId || conflict.externalUserId !== link.externalUserId) {
+        throw new AccountOwnershipMismatchError(
+          'Cannot link DERIV SVG LLC account: existing link belongs to a different user.'
+        );
+      }
+    }
     const mem = this.state.tradeDerivCfdLinks.find(
       (l) => l.externalUserId === link.externalUserId || l.accountId === link.accountId
     );
@@ -3705,18 +3890,47 @@ class UnifiedStore {
       (typeof params.freeMargin === 'number' && Number.isFinite(params.freeMargin)) ||
       (typeof params.marginLevel === 'number' && Number.isFinite(params.marginLevel));
 
+    await this.assertTradeDerivAccountOwnership({
+      userId: params.userId,
+      externalUserId: params.externalUserId,
+      metat5AccountRef: cleanRef,
+      cfdAccountId: cleanCfdId,
+    });
+
     const existingLink = await this.getTradeDerivCfdLinkByExternalUserId(params.externalUserId);
-    const existingAcc = existingLink
+    if (existingLink && existingLink.userId !== params.userId) {
+      throw new AccountOwnershipMismatchError(
+        'This DERIV SVG LLC identity is already linked to a different user.'
+      );
+    }
+    let existingAcc = existingLink
       ? await this.getAccountById(existingLink.accountId)
       : await this.findBindableTradeDerivAccount({
           userId: params.userId,
           externalUserId: params.externalUserId,
+          metat5AccountRef: cleanRef,
+          cfdAccountId: cleanCfdId,
           accountNumber: cleanAccountNumber,
         });
 
     if (existingAcc) {
+      if (
+        existingAcc.userId !== params.userId ||
+        (existingAcc.tradeDerivUserId && existingAcc.tradeDerivUserId !== params.externalUserId)
+      ) {
+        throw new AccountOwnershipMismatchError(
+          'Existing trading account belongs to a different user or DERIV SVG LLC identity.'
+        );
+      }
       const nextMetat5Ref = cleanRef || existingAcc.metat5AccountRef || existingLink?.metat5AccountRef || null;
       const nextCfdId = cleanCfdId || existingAcc.cfdAccountId || existingLink?.cfdAccountId || null;
+      await this.assertTradeDerivAccountOwnership({
+        userId: params.userId,
+        externalUserId: params.externalUserId,
+        metat5AccountRef: nextMetat5Ref,
+        cfdAccountId: nextCfdId,
+        excludeAccountId: existingAcc.id,
+      });
       const nextAccountNumber = cleanAccountNumber || existingAcc.accountNumber;
       const nextExternalRef = cleanRef || existingAcc.externalAccountRef || nextMetat5Ref || params.externalUserId;
       const nextRegion = cleanServerRegion || existingAcc.serverRegion || existingLink?.serverRegion || null;
@@ -4018,6 +4232,7 @@ class UnifiedStore {
    * trading_accounts and trade_deriv_cfd_links without fabricating placeholders.
    */
   async syncTradeDerivAccountSnapshot(params: {
+    userId?: string;
     accountId: string;
     externalUserId: string;
     metat5AccountRef?: string | null;
@@ -4042,9 +4257,31 @@ class UnifiedStore {
   }): Promise<{ account: TradingAccountRecord | undefined; link: TradeDerivCfdLinkRecord | undefined }> {
     const existingAcc = await this.getAccountById(params.accountId);
     if (!existingAcc) return { account: undefined, link: undefined };
+    if (params.userId && existingAcc.userId !== params.userId) {
+      throw new AccountOwnershipMismatchError(
+        'Cannot synchronize snapshot: account does not belong to this user.'
+      );
+    }
+    if (existingAcc.tradeDerivUserId && existingAcc.tradeDerivUserId !== params.externalUserId) {
+      throw new AccountOwnershipMismatchError(
+        'Cannot synchronize snapshot: account is bound to a different DERIV SVG LLC user.'
+      );
+    }
+    const existingLinkByAcc = await this.getTradeDerivCfdLinkByAccountId(params.accountId);
+    const existingLinkByExt = await this.getTradeDerivCfdLinkByExternalUserId(params.externalUserId);
+    if (existingLinkByAcc && existingLinkByAcc.userId !== existingAcc.userId) {
+      throw new AccountOwnershipMismatchError(
+        'Cannot synchronize snapshot: existing account link belongs to a different user.'
+      );
+    }
+    if (existingLinkByExt && existingLinkByExt.userId !== existingAcc.userId) {
+      throw new AccountOwnershipMismatchError(
+        'Cannot synchronize snapshot: DERIV SVG LLC identity is linked to a different user.'
+      );
+    }
     const existingLink =
-      (await this.getTradeDerivCfdLinkByAccountId(params.accountId)) ||
-      (await this.getTradeDerivCfdLinkByExternalUserId(params.externalUserId));
+      existingLinkByAcc ??
+      (existingLinkByExt && existingLinkByExt.accountId === existingAcc.id ? existingLinkByExt : undefined);
 
     const incomingRefCheck = params.metat5AccountRef?.trim()
       ? validateMetat5AccountRef(params.metat5AccountRef.trim(), { externalUserId: params.externalUserId })
@@ -4061,6 +4298,13 @@ class UnifiedStore {
       (existingLinkRefCheck && existingLinkRefCheck.ok ? existingLinkRefCheck.value : null) ||
       null;
     const nextCfdId = params.cfdAccountId?.trim() || existingAcc.cfdAccountId || existingLink?.cfdAccountId || null;
+    await this.assertTradeDerivAccountOwnership({
+      userId: existingAcc.userId,
+      externalUserId: params.externalUserId,
+      metat5AccountRef: nextMetat5Ref,
+      cfdAccountId: nextCfdId,
+      excludeAccountId: existingAcc.id,
+    });
     const nextAccountNumber = params.accountNumber?.trim() || existingAcc.accountNumber;
     const nextExternalRef = nextMetat5Ref || existingAcc.externalAccountRef || params.externalUserId;
     const nextName = params.fullName?.trim() || existingAcc.accountName;
@@ -4314,23 +4558,60 @@ class UnifiedStore {
         : primaryIdx;
     const existingAccounts = await this.listAccountsByUser(params.userId);
     const existingLink = await this.getTradeDerivCfdLinkByExternalUserId(params.externalUserId);
+    if (existingLink && existingLink.userId !== params.userId) {
+      throw new AccountOwnershipMismatchError(
+        'This DERIV SVG LLC identity is already linked to a different user.'
+      );
+    }
+
+    // Fail closed before mutating anything if any incoming ref/cfdId belongs to another user
+    for (const snap of validSnaps) {
+      const ref = resolveValidRef(snap.metat5AccountRef ?? snap.accountRef);
+      const cfdId = (snap.cfdAccountId || '').trim() || null;
+      await this.assertTradeDerivAccountOwnership({
+        userId: params.userId,
+        externalUserId: params.externalUserId,
+        metat5AccountRef: ref,
+        cfdAccountId: cfdId,
+      });
+    }
+
     const usedAccountIds = new Set<string>();
     const syncedAccounts: TradingAccountRecord[] = [];
     let primaryAccount: TradingAccountRecord | null = null;
     let selectedAccount: TradingAccountRecord | null = null;
     let primaryLink: TradeDerivCfdLinkRecord | null = null;
 
-    // Pre-assign matching existing accounts (strictly within userId)
+    // Pre-assign matching existing accounts (strictly within userId & compatible externalUserId/refs)
     const matchedIds = new Map<number, TradingAccountRecord>();
     for (let i = 0; i < validSnaps.length; i++) {
       const snap = validSnaps[i];
       const ref = resolveValidRef(snap.metat5AccountRef ?? snap.accountRef);
       const cfdId = (snap.cfdAccountId || '').trim() || null;
       const acctNum = (snap.accountNumber || '').trim() || null;
+      const compatible = (a: TradingAccountRecord) =>
+        !usedAccountIds.has(a.id) &&
+        a.userId === params.userId &&
+        (!a.tradeDerivUserId || a.tradeDerivUserId === params.externalUserId);
       const match =
-        (ref ? existingAccounts.find((a) => !usedAccountIds.has(a.id) && a.metat5AccountRef === ref) : undefined) ??
-        (cfdId ? existingAccounts.find((a) => !usedAccountIds.has(a.id) && a.cfdAccountId === cfdId) : undefined) ??
-        (acctNum ? existingAccounts.find((a) => !usedAccountIds.has(a.id) && a.accountNumber === acctNum) : undefined);
+        (ref ? existingAccounts.find((a) => compatible(a) && a.metat5AccountRef === ref) : undefined) ??
+        (cfdId
+          ? existingAccounts.find(
+              (a) =>
+                compatible(a) &&
+                a.cfdAccountId === cfdId &&
+                (!ref || !a.metat5AccountRef || a.metat5AccountRef === ref)
+            )
+          : undefined) ??
+        (acctNum
+          ? existingAccounts.find(
+              (a) =>
+                compatible(a) &&
+                a.accountNumber === acctNum &&
+                (!ref || !a.metat5AccountRef || a.metat5AccountRef === ref) &&
+                (!cfdId || !a.cfdAccountId || a.cfdAccountId === cfdId)
+            )
+          : undefined);
       if (match) {
         matchedIds.set(i, match);
         usedAccountIds.add(match.id);
@@ -4344,6 +4625,8 @@ class UnifiedStore {
           ? existingAccounts.find(
               (a) =>
                 !usedAccountIds.has(a.id) &&
+                a.userId === params.userId &&
+                (!a.tradeDerivUserId || a.tradeDerivUserId === params.externalUserId) &&
                 a.id === existingLink.accountId &&
                 !a.metat5AccountRef &&
                 /^TD\d+$/i.test(a.accountNumber)
@@ -4352,6 +4635,8 @@ class UnifiedStore {
         existingAccounts.find(
           (a) =>
             !usedAccountIds.has(a.id) &&
+            a.userId === params.userId &&
+            (!a.tradeDerivUserId || a.tradeDerivUserId === params.externalUserId) &&
             a.adapterType === 'trade_deriv_cfd' &&
             !a.metat5AccountRef &&
             !a.cfdAccountId &&

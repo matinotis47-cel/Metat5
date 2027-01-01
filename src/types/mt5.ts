@@ -71,6 +71,7 @@ export interface UserProfile {
   watchlistSymbols: string[];
   preferences: UserPreferences;
   authProvider?: string | null;
+  externalUserId?: string | null;
   lastLoginAt: string | null;
   lastActivityAt: string | null;
   createdAt: string;

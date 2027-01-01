@@ -822,14 +822,33 @@ class TradeDerivWsClient {
         const incomingRef = a.metat5AccountRef ?? a.metat5_account_ref ?? a.accountRef ?? a.account_ref;
         const incomingCfdId = a.cfdAccountId ?? a.cfd_account_id;
         const incomingAcctNum = a.accountNumber ?? a.account_number;
+        const compatible = (acc: (typeof userAccounts)[number]) =>
+          acc.userId === link.userId &&
+          (!acc.tradeDerivUserId || acc.tradeDerivUserId === eventExternalUserId);
         const matchedAccount =
-          (incomingRef ? userAccounts.find((acc) => acc.metat5AccountRef === incomingRef) : undefined) ??
-          (incomingCfdId ? userAccounts.find((acc) => acc.cfdAccountId === incomingCfdId) : undefined) ??
-          (incomingAcctNum ? userAccounts.find((acc) => acc.accountNumber === incomingAcctNum) : undefined);
+          (incomingRef ? userAccounts.find((acc) => compatible(acc) && acc.metat5AccountRef === incomingRef) : undefined) ??
+          (incomingCfdId
+            ? userAccounts.find(
+                (acc) =>
+                  compatible(acc) &&
+                  acc.cfdAccountId === incomingCfdId &&
+                  (!incomingRef || !acc.metat5AccountRef || acc.metat5AccountRef === incomingRef)
+              )
+            : undefined) ??
+          (incomingAcctNum
+            ? userAccounts.find(
+                (acc) =>
+                  compatible(acc) &&
+                  acc.accountNumber === incomingAcctNum &&
+                  (!incomingRef || !acc.metat5AccountRef || acc.metat5AccountRef === incomingRef) &&
+                  (!incomingCfdId || !acc.cfdAccountId || acc.cfdAccountId === incomingCfdId)
+              )
+            : undefined);
 
         const targetsPrimaryLink = !matchedAccount || matchedAccount.id === link.accountId;
         if (targetsPrimaryLink) {
           await store.syncTradeDerivAccountSnapshot({
+            userId: link.userId,
             accountId: link.accountId,
             externalUserId: eventExternalUserId,
             metat5AccountRef: incomingRef ?? undefined,
@@ -850,7 +869,7 @@ class TradeDerivWsClient {
               withdrawableAmount !== undefined ? Number(withdrawableAmount.toFixed(2)) : undefined,
             connectionStatus: a.connectionStatus ?? a.connection_status ?? 'connected',
           });
-        } else if (matchedAccount) {
+        } else if (matchedAccount && matchedAccount.userId === link.userId) {
           const nowIso = new Date().toISOString();
           await store.updateAccount(matchedAccount.id, {
             ...(incomingRef ? { metat5AccountRef: incomingRef, externalAccountRef: incomingRef } : {}),

@@ -11,10 +11,10 @@ import {
   resolveSessionCookieAttributes,
   serializeCookie,
 } from '../services/oauthHelpers.ts';
-import { store } from '../services/store.ts';
+import { AccountOwnershipMismatchError, store } from '../services/store.ts';
 import { tradeDerivClient } from '../services/tradeDerivClient.ts';
 import { tradeDerivWsClient } from '../services/tradeDerivWsClient.ts';
-import { provisionSsoUserAndSession } from './sso.ts';
+import { provisionSsoUserAndSession, revokePreviousSessionAndClearCookies } from './sso.ts';
 
 export const authRouter = Router();
 
@@ -109,6 +109,7 @@ authRouter.post('/register', validateBody(registerSchema), async (req, res) => {
       status: 'active',
     });
 
+    await revokePreviousSessionAndClearCookies(req, res, null);
     const jti = generateId();
     const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24).toISOString();
     await store.createSession({
@@ -212,6 +213,7 @@ authRouter.post('/login', validateBody(loginSchema), async (req, res) => {
         return;
       }
 
+      await revokePreviousSessionAndClearCookies(req, res, authRes.externalUserId);
       const pa = authRes.primaryAccount;
       const { token, user, cfdAccount } = await provisionSsoUserAndSession({
         identity: {
@@ -318,6 +320,7 @@ authRouter.post('/login', validateBody(loginSchema), async (req, res) => {
       return;
     }
 
+    await revokePreviousSessionAndClearCookies(req, res, user.externalUserId ?? null);
     const jti = generateId();
     const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24).toISOString();
     await store.createSession({
@@ -362,7 +365,14 @@ authRouter.post('/login', validateBody(loginSchema), async (req, res) => {
       })
     );
     res.json({ token, user: sanitizeUser(user) });
-  } catch (err) {
+  } catch (err: any) {
+    if (err instanceof AccountOwnershipMismatchError || err?.code === 'ACCOUNT_OWNERSHIP_MISMATCH') {
+      res.status(403).json({
+        error: err?.message || 'Account ownership mismatch.',
+        code: 'ACCOUNT_OWNERSHIP_MISMATCH',
+      });
+      return;
+    }
     console.error('[Auth] Login error:', err);
     res.status(500).json({ error: 'Login failed' });
   }
